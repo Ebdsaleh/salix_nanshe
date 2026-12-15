@@ -43,7 +43,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo   model-full  Explicit CPU llama.cpp build plus all CTests in separate build dir
  echo   model-probe Run single-turn GGUF completion: nanshe model-probe "MODEL.gguf" "prompt"
  echo   model-chat  Granite 3.3 text-only instruction probe: nanshe model-chat "MODEL.gguf" "prompt"
- echo   model-loopback  One real local Windows named-pipe Granite exchange, CPU only
+ echo   model-loopback  One local CPU pipe exchange: model-loopback active_model [prompt]
  echo   coverage   Not wired yet: fails explicitly rather than claiming coverage
  echo Set NANSHE_ROOT if checkout is not in the expected ERIDU directory.
  echo Optional: NANSHE_CONFIG=Release, NANSHE_CUDA=ON, NANSHE_BUILD, NANSHE_LOG_DIR.
@@ -268,19 +268,25 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
      exit /b 2
  )
  if "%~2"=="" (
-     echo [NANSHE] ERROR: Provide a Granite 3.3 GGUF file.
+     echo [NANSHE] ERROR: Provide active_model or a Granite 3.3 GGUF file path.
      exit /b 2
  )
- if "%~3"=="" (
-     echo [NANSHE] ERROR: Provide one bounded user prompt.
+ rem Resolve the exact active_model alias; retain explicit GGUF path support.
+ set "NANSHE_LOOPBACK_MODEL=%~2"
+ if /I "%~2"=="active_model" set "NANSHE_LOOPBACK_MODEL=%NANSHE_MODEL%"
+ if not defined NANSHE_LOOPBACK_MODEL (
+     echo [NANSHE] ERROR: active_model has no NANSHE_MODEL configured.
      exit /b 2
  )
- if not exist "%~2" (
-     echo [NANSHE] ERROR: GGUF file does not exist: "%~2"
+ if not exist "%NANSHE_LOOPBACK_MODEL%" (
+     echo [NANSHE] ERROR: GGUF file does not exist: "%NANSHE_LOOPBACK_MODEL%"
      exit /b 2
  )
+ rem Keep a convenient safe example; optional third argument overrides it.
+ set "NANSHE_LOOPBACK_PROMPT=Hello, please introduce yourself."
+ if not "%~3"=="" set "NANSHE_LOOPBACK_PROMPT=%~3"
  echo [NANSHE] LOCAL CPU Granite model loopback: single request, no tools.
- "%NANSHE_MODEL_LOOPBACK_EXE%" "%~2" "%~3"
+ "%NANSHE_MODEL_LOOPBACK_EXE%" "%NANSHE_LOOPBACK_MODEL%" "%NANSHE_LOOPBACK_PROMPT%"
  exit /b %ERRORLEVEL%
 
 :coverage
