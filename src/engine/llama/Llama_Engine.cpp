@@ -1,140 +1,216 @@
-/* src/engine/llama/Llama_Engine.cpp */
+// Llama.cpp bridge: bounded single-turn CPU inference (no agent tools).
 #include <engine/llama/Llama_Engine.h>
 #include <llama.h>
-#include <iostream>
+
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <string>
 #include <vector>
 
 namespace nanshe::engine::llama {
+namespace {
 
-    struct Llama_Engine::Pimpl {
-        llama_model* _ai_model = nullptr;
-        llama_context* _compute_context = nullptr;
-        const struct llama_vocab* _vocab = nullptr;
-    };
+constexpr std::size_t MaxInputBytes = 1024;
+constexpr int32_t ContextTokens = 2048;
+constexpr int32_t BatchTokens = 512;
+constexpr int32_t MaxGeneratedTokens = 128;
+constexpr std::size_t MaxOutputBytes = 65536;
 
-    Llama_Engine::Llama_Engine() : pimpl(std::make_unique<Pimpl>()) {
-        llama_backend_init();
+// Backend has one process lifetime, not one init/free pair per engine instance.
+struct BackendLifetime {
+    BackendLifetime() { llama_backend_init(); }
+    ~BackendLifetime() { llama_backend_free(); }
+};
+void ensure_backend() {
+    static BackendLifetime backend;
+    (void) backend;
+}
+
+struct Batch {
+    explicit Batch(int32_t capacity) : value(llama_batch_init(capacity, 0, 1)) {}
+    ~Batch() { llama_batch_free(value); }
+    Batch(const Batch&) = delete;
+    Batch& operator=(const Batch&) = delete;
+    llama_batch value;
+    bool valid() const {
+        return value.token != nullptr && value.pos != nullptr &&
+               value.n_seq_id != nullptr && value.seq_id != nullptr &&
+               value.logits != nullptr;
     }
+};
 
-    Llama_Engine::~Llama_Engine() {
+using Sampler = std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)>;
+
+std::string token_piece(const llama_vocab* vocab, llama_token token) {
+    char small[256];
+    const int32_t written = llama_token_to_piece(
+        vocab, token, small, static_cast<int32_t>(sizeof(small)), 0, false);
+    if (written >= 0) {
+        return std::string(small, static_cast<std::size_t>(written));
+    }
+    const auto needed = static_cast<std::size_t>(-static_cast<std::int64_t>(written));
+    if (needed == 0 || needed > MaxOutputBytes) return {};
+    std::vector<char> buffer(needed);
+    const int32_t count = llama_token_to_piece(
+        vocab, token, buffer.data(), static_cast<int32_t>(buffer.size()), 0, false);
+    if (count < 0 || static_cast<std::size_t>(count) > buffer.size()) return {};
+    return std::string(buffer.data(), static_cast<std::size_t>(count));
+}
+
+} // namespace
+
+struct Llama_Engine::Pimpl {
+    llama_model* model = nullptr;
+    llama_context* context = nullptr;
+    const llama_vocab* vocab = nullptr;
+};
+
+Llama_Engine::Llama_Engine() : pimpl(std::make_unique<Pimpl>()) {
+    ensure_backend();
+}
+
+Llama_Engine::~Llama_Engine() {
+    unload_model_asset();
+}
+
+bool Llama_Engine::load_model_asset(const std::string& asset_path) {
+    unload_model_asset();
+    if (asset_path.empty()) return false;
+
+    llama_model_params model_params = llama_model_default_params();
+    model_params.n_gpu_layers = 0; // First native gate: CPU only, no CUDA fallback ambiguity.
+    pimpl->model = llama_model_load_from_file(asset_path.c_str(), model_params);
+    if (!pimpl->model) return false;
+
+    pimpl->vocab = llama_model_get_vocab(pimpl->model);
+    if (!pimpl->vocab) {
         unload_model_asset();
-        llama_backend_free();
+        return false;
     }
 
-    bool Llama_Engine::load_model_asset(const std::string& asset_path) {
-        if (asset_path.empty()) return false;
+    llama_context_params context_params = llama_context_default_params();
+    context_params.n_ctx = ContextTokens;
+    context_params.n_batch = BatchTokens;
+    context_params.n_ubatch = BatchTokens;
+    context_params.n_threads = 4;
+    pimpl->context = llama_init_from_model(pimpl->model, context_params);
+    if (!pimpl->context) {
+        unload_model_asset();
+        return false;
+    }
+    return true;
+}
 
-        llama_model_params model_parameters = llama_model_default_params();
-        pimpl->_ai_model = llama_model_load_from_file(asset_path.c_str(), model_parameters);
+void Llama_Engine::unload_model_asset() {
+    if (pimpl->context) {
+        llama_free(pimpl->context);
+        pimpl->context = nullptr;
+    }
+    if (pimpl->model) {
+        llama_model_free(pimpl->model);
+        pimpl->model = nullptr;
+    }
+    pimpl->vocab = nullptr;
+}
 
-        if (pimpl->_ai_model == nullptr) return false;
-
-        pimpl->_vocab = llama_model_get_vocab(pimpl->_ai_model);
-
-        llama_context_params context_parameters = llama_context_default_params();
-        context_parameters.n_ctx = 2048;
-        context_parameters.n_threads = 4;
-        
-        pimpl->_compute_context = llama_init_from_model(pimpl->_ai_model, context_parameters);
-        return pimpl->_compute_context != nullptr;
+std::string Llama_Engine::predict_next_sequence(const std::string& input) {
+    if (!pimpl->context || !pimpl->vocab) return "Error: Engine not ready.";
+    if (input.empty() || input.size() > MaxInputBytes) {
+        return "Error: Prompt must contain 1 to 1024 UTF-8 bytes.";
     }
 
-    void Llama_Engine::unload_model_asset() {
-        if (pimpl->_compute_context) {
-            llama_free(pimpl->_compute_context);
-            pimpl->_compute_context = nullptr;
+    // The token count can exceed the number of characters for special models;
+    // respect llama_tokenize's negative required-capacity return value.
+    std::vector<llama_token> tokens(input.size() + 8U);
+    const auto tokenize = [&](std::vector<llama_token>& output) {
+        return llama_tokenize(
+            pimpl->vocab, input.data(), static_cast<int32_t>(input.size()),
+            output.data(), static_cast<int32_t>(output.size()), true, false);
+    };
+    int32_t count = tokenize(tokens);
+    if (count < 0) {
+        const auto required = -static_cast<std::int64_t>(count);
+        if (required <= 0 || required > ContextTokens) {
+            return "Error: Prompt token count exceeds model context.";
         }
-        if (pimpl->_ai_model) {
-            llama_model_free(pimpl->_ai_model);
-            pimpl->_ai_model = nullptr;
-        }
-        pimpl->_vocab = nullptr;
+        tokens.resize(static_cast<std::size_t>(required));
+        count = tokenize(tokens);
+    }
+    if (count <= 0 || static_cast<std::size_t>(count) > tokens.size()) {
+        return "Error: Cannot tokenize prompt.";
+    }
+    tokens.resize(static_cast<std::size_t>(count));
+
+    const auto n_ctx = llama_n_ctx(pimpl->context);
+    if (n_ctx == 0 || static_cast<std::uint64_t>(count) +
+                          MaxGeneratedTokens >= n_ctx) {
+        return "Error: Prompt leaves insufficient context.";
     }
 
-   
-    std::string Llama_Engine::predict_next_sequence(const std::string& input_text) {
-        if (!pimpl->_compute_context || !pimpl->_vocab) return "Error: Engine not ready.";
+    // No history or KV state is shared across separate requests.
+    llama_memory_clear(llama_get_memory(pimpl->context), true);
+    Batch batch(BatchTokens);
+    if (!batch.valid()) return "Error: Cannot allocate decode batch.";
 
-        // 1. TOKENIZATION: Map text to internal "AI integers"
-        std::vector<llama_token> tokens_list(input_text.length() + 1);
-        int n_tokens = llama_tokenize(pimpl->_vocab, input_text.c_str(), input_text.length(), 
-                                     tokens_list.data(), tokens_list.size(), true, false);
-        tokens_list.resize(n_tokens);
-
-        // 2. BATCH PREP: Assembler-grade memory mapping for the decode process
-        llama_batch batch = llama_batch_init(2048, 0, 1);
-        for (int i = 0; i < n_tokens; ++i) {
-            batch.token[i] = tokens_list[i];
-            batch.pos[i]   = i;
-            batch.n_seq_id[i] = 1;
-            batch.seq_id[i][0] = 0;
-            batch.logits[i] = (i == n_tokens - 1); // Only calculate logits for the end
+    for (std::size_t offset = 0; offset < tokens.size();) {
+        const auto take = std::min<std::size_t>(
+            BatchTokens, tokens.size() - offset);
+        for (std::size_t i = 0; i < take; ++i) {
+            const auto index = offset + i;
+            batch.value.token[i] = tokens[index];
+            batch.value.pos[i] = static_cast<llama_pos>(index);
+            batch.value.n_seq_id[i] = 1;
+            batch.value.seq_id[i][0] = 0;
+            batch.value.logits[i] = (index + 1 == tokens.size()) ? 1 : 0;
         }
-        batch.n_tokens = n_tokens;
-
-        // 3. INITIAL DECODE: Feed the prompt to the backend
-        if (llama_decode(pimpl->_compute_context, batch) != 0) {
-            llama_batch_free(batch);
-            return "Error: Hardware decode failure.";
+        batch.value.n_tokens = static_cast<int32_t>(take);
+        if (llama_decode(pimpl->context, batch.value) != 0) {
+            return "Error: Cannot decode prompt.";
         }
-
-        // 4. GENERATION LOOP: Predict tokens until the model hits EOT (End of Text)
-        std::string result_text = "";
-        int max_tokens = 256; 
-        
-        for (int n_cur = 0; n_cur < max_tokens; n_cur++) {
-            // SAMPLING: Pick the most probable next token (Greedy approach)
-            struct llama_sampler * smpl = llama_sampler_init_greedy();
-            llama_token new_token = llama_sampler_sample(smpl, pimpl->_compute_context, -1);
-            llama_sampler_free(smpl);
-
-            // CHECK: Did the model finish the sentence?
-            if (llama_vocab_is_eog(pimpl->_vocab, new_token)) break;
-
-            // DETOKENIZATION: Map the integer back to a human string fragment
-            char piece_buf[128];
-            int n_char = llama_token_to_piece(pimpl->_vocab, new_token, piece_buf, sizeof(piece_buf), 0, true);
-            result_text.append(piece_buf, n_char);
-
-            // FEEDBACK: Prepare for the next "lap" using the KV cache
-            batch.token[0] = new_token;
-            batch.pos[0]   = n_tokens + n_cur;
-            batch.n_seq_id[0] = 1;
-            batch.seq_id[0][0] = 0;
-            batch.logits[0] = true;
-            batch.n_tokens = 1;
-            
-            if (llama_decode(pimpl->_compute_context, batch) != 0) break;
-        }
-
-        llama_batch_free(batch);
-        return result_text;
+        offset += take;
     }
 
-   size_t Llama_Engine::get_memory_footprint() const {
-        if (!pimpl->_ai_model || !pimpl->_compute_context) return 0;
+    Sampler sampler(llama_sampler_init_greedy(), &llama_sampler_free);
+    if (!sampler) return "Error: Sampler unavailable.";
 
-        // 1. Get the size of the model weights (Returns uint64_t)
-        uint64_t model_bytes = llama_model_size(pimpl->_ai_model);
+    std::string result;
+    for (int32_t generated = 0; generated < MaxGeneratedTokens; ++generated) {
+        const llama_token token = llama_sampler_sample(
+            sampler.get(), pimpl->context, -1);
+        if (token < 0) return "Error: Invalid token sampled.";
+        if (llama_vocab_is_eog(pimpl->vocab, token)) break;
 
-        // 2. Get the context size (The KV Cache + Work Buffers)
-        // In your 2026 version, llama_state_get_size is the standard for 
-        // querying the total bytes allocated for the context.
-        uint64_t context_bytes = llama_state_get_size(pimpl->_compute_context);
+        const std::string piece = token_piece(pimpl->vocab, token);
+        if (piece.size() > MaxOutputBytes - result.size()) {
+            return "Error: Response exceeds maximum size.";
+        }
+        result += piece;
 
-        // Cast the sum to size_t for the IEngine interface
-        return static_cast<size_t>(model_bytes + context_bytes);
-    }
-
-
-
-    void Llama_Engine::clear_compute_state() {
-        if (pimpl->_compute_context) {
-            // MODERN API: As found in your Image 009646
-            // We grab the memory handle and clear the sequence (-1 = ALL)
-            auto mem = llama_get_memory(pimpl->_compute_context);
-            llama_memory_seq_rm(mem, -1, -1, -1);
+        if (generated + 1 == MaxGeneratedTokens) break;
+        batch.value.n_tokens = 1;
+        batch.value.token[0] = token;
+        batch.value.pos[0] = static_cast<llama_pos>(tokens.size()) + generated;
+        batch.value.n_seq_id[0] = 1;
+        batch.value.seq_id[0][0] = 0;
+        batch.value.logits[0] = 1;
+        if (llama_decode(pimpl->context, batch.value) != 0) {
+            return "Error: Cannot decode next token.";
         }
     }
+    return result;
+}
+
+std::size_t Llama_Engine::get_memory_footprint() const {
+    // Lower bound only: excludes context, backend buffers and possible GPU memory.
+    return pimpl->model ? static_cast<std::size_t>(llama_model_size(pimpl->model)) : 0;
+}
+
+void Llama_Engine::clear_compute_state() {
+    if (pimpl->context) {
+        llama_memory_clear(llama_get_memory(pimpl->context), true);
+    }
+}
 
 } // namespace nanshe::engine::llama
