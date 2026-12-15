@@ -60,3 +60,34 @@ on a locally supplied GGUF. It does NOT install a service, use CUDA, expose
 network listeners, add tools or keep a chat history. The command should
 not be attempted with unknown/untrusted model files. This probe and the
 separate model runtime have not yet passed an ERIDU compiler gate.
+
+## CPU-only model compiler gate - 15 December 2026
+
+**CUDA is not required. A GGUF model is not required to build or run CTests.**
+The normal `nanshe full` command remains the 31-test Windows core/transport
+workflow. The opt-in `nanshe model-full` command builds bundled llama.cpp
+for CPU inference, using `GGML_CUDA=OFF`, and adds one no-model contract test
+(32 expected if the entire compilation succeeds). Only `model-probe` later
+requires an owner-provided `.gguf` file to perform real generation.
+
+Original ERIDU RED at source `bac0082`: CMake configured, but MSVC reported
+`ggml-opt.cpp(280): error C3861: 'strlcpy': identifier not found`.
+Source `a692d52` replaces that call with the vendored library's own
+`ggml_set_name`, which bounds and terminates the name. This is a source
+candidate only; do not record the CPU llama.cpp build as GREEN until a new
+ERIDU run confirms it. The CMake assembler policy and ccache messages in the
+original output were warnings, not the build-stopping error.
+
+Retest from an existing clean `test` checkout in VS2022 x64 Developer CMD:
+
+```bat
+git pull --ff-only
+git log -1 --oneline
+call scripts\windows\prepare-nanshe.bat
+call scripts\windows\nanshe.bat model-full
+call scripts\windows\nanshe.bat status
+```
+
+The build is incremental and stays in the isolated `out\win-x64-Debug-llama`
+directory; no reset, clean, toolchain installation or model download is needed.
+Save the original console and test logs even if compilation fails again.
