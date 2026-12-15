@@ -7,6 +7,7 @@
 #error WindowsNamedPipeTransport is Windows-only.
 #endif
 
+#include <cstdint>
 #include <string>
 #include <core/IEngine.h>
 #include <transport/FrameProtocol.h>
@@ -31,8 +32,11 @@ private:
     nanshe::core::IEngine& engine_;
 };
 
+// Response header wait may be extended for local CPU inference (maximum 120s).
+// Writes, payload reads and server operations retain their existing short limits.
 bool query_named_pipe(const std::wstring& name, const std::string& prompt,
-                      PipeResponse& response);
+                      PipeResponse& response,
+                      std::uint32_t response_timeout_ms = 5000);
 
 } // namespace nanshe::platform::windows
 #endif

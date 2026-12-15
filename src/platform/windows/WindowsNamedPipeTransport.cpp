@@ -75,7 +75,8 @@ bool current_user_security(PSECURITY_DESCRIPTOR& descriptor) {
 
 // Each individual overlapped operation has its own completion event and deadline.
 // On timeout, cancellation is drained before the stack OVERLAPPED goes out of scope.
-bool transfer(HANDLE pipe, bool writing, void* data, DWORD count, DWORD& done) {
+bool transfer(HANDLE pipe, bool writing, void* data, DWORD count, DWORD& done,
+              DWORD timeout_ms = IoTimeoutMs) {
     done = 0;
     Handle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     if (!event.valid()) return false;
@@ -88,7 +89,7 @@ bool transfer(HANDLE pipe, bool writing, void* data, DWORD count, DWORD& done) {
     if (ok) return done != 0;
     if (GetLastError() != ERROR_IO_PENDING) return false;
 
-    const DWORD outcome = WaitForSingleObject(event.get(), IoTimeoutMs);
+    const DWORD outcome = WaitForSingleObject(event.get(), timeout_ms);
     if (outcome != WAIT_OBJECT_0) {
         CancelIoEx(pipe, &operation);
         DWORD ignored = 0;
@@ -98,17 +99,22 @@ bool transfer(HANDLE pipe, bool writing, void* data, DWORD count, DWORD& done) {
     return GetOverlappedResult(pipe, &operation, &done, FALSE) != FALSE && done != 0;
 }
 
-bool transfer_exact(HANDLE pipe, bool writing, void* data, std::size_t size) {
+bool transfer_exact(HANDLE pipe, bool writing, void* data, std::size_t size,
+                    DWORD timeout_ms = IoTimeoutMs) {
     auto* buffer = static_cast<std::uint8_t*>(data);
     std::size_t offset = 0;
-    const ULONGLONG deadline = GetTickCount64() + IoTimeoutMs;
+    const ULONGLONG deadline = GetTickCount64() + timeout_ms;
 
     while (offset < size) {
         if (GetTickCount64() >= deadline) return false;
         const auto remaining = static_cast<DWORD>(
             std::min<std::size_t>(size - offset, 4096));
         DWORD done = 0;
-        if (!transfer(pipe, writing, buffer + offset, remaining, done)) return false;
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) return false;
+        const DWORD remaining_time = static_cast<DWORD>(deadline - now);
+        if (!transfer(pipe, writing, buffer + offset, remaining, done,
+                      remaining_time)) return false;
         offset += done;
     }
     return true;
@@ -210,8 +216,11 @@ bool NamedPipeServer::serve_once(const std::wstring& name) const {
 }
 
 bool query_named_pipe(const std::wstring& name, const std::string& prompt,
-                      PipeResponse& response) {
-    if (!local_nanshe_name(name) || prompt.size() > MaxPromptBytes) return false;
+                      PipeResponse& response, std::uint32_t response_timeout_ms) {
+    // Only the first response header wait can be longer for CPU inference.
+    // All frame writes and body reads retain the short I/O deadline.
+    if (!local_nanshe_name(name) || prompt.size() > MaxPromptBytes ||
+        response_timeout_ms == 0 || response_timeout_ms > 120000) return false;
 
     const ULONGLONG deadline = GetTickCount64() + IoTimeoutMs;
     HANDLE raw = INVALID_HANDLE_VALUE;
@@ -235,7 +244,8 @@ bool query_named_pipe(const std::wstring& name, const std::string& prompt,
                         prompt.size())) return false;
 
     FrameBytes incoming{};
-    if (!transfer_exact(pipe.get(), false, incoming.data(), incoming.size())) return false;
+    if (!transfer_exact(pipe.get(), false, incoming.data(), incoming.size(),
+                        response_timeout_ms)) return false;
 
     FrameHeader info{};
     auto status = decode_header(incoming, FrameType::Response, info);
