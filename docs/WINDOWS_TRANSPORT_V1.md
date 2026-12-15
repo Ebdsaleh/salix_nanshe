@@ -1,0 +1,49 @@
+# Nanshe Windows named-pipe transport v1 (experimental)
+
+Status: development wire contract; NOT a deployed Windows service or agent transport.
+Design: local Windows-only named pipe, single in-process request handler for one connection.
+Named pipe: `\\\\.\\pipe\\salix-nanshe-v1` (default). Test names begin with
+`\\\\.\\pipe\\salix-nanshe-`; path suffixes must not contain more separators.
+Security: explicit DACL grants generic access to the server process user's SID;
+`PIPE_REJECT_REMOTE_CLIENTS` rejects remote SMB pipe access; the first-instance
+flag blocks another existing same-name server instance. These are *not* protection
+against same-user impersonation/spoofed servers; authentication and Windows
+service lifecycle must be reviewed before secrets or privileged tools are used.
+
+## Framing
+
+The wire protocol is byte-oriented. Header length is exactly 12 bytes:
+
+| Offset | Length | Data |
+| --- | ---: | --- |
+| 0 | 4 | ASCII `NSH1` |
+| 4 | 2 | unsigned little-endian version = 1 |
+| 6 | 2 | unsigned little-endian type: 1 Prompt, 2 Response, 3 Error |
+| 8 | 4 | unsigned little-endian payload length in bytes |
+
+A Prompt payload may have 0..1024 bytes; an empty request is rejected by the
+application processor. Response/Error payloads may have 0..65536 bytes.
+Invalid magic/version/type or oversized frame is rejected before allocating
+payload storage. A request opens one pipe instance and sends one complete
+frame. After receiving a complete Response or Error, the client sends the
+single ACK byte `0x06` to allow bounded server-side disconnection. Both sides
+process short reads/writes; the named-pipe operations have a finite 5-second
+timeout. The current prototype serves **one** request per server instance.
+
+No TLS, TCP, cloud routing, session memory, streaming, cancellation of model
+inference or Windows Service Control Manager lifecycle exists. No llama.cpp
+model is loaded by the named-pipe library's CTests. Do not treat the protocol
+magic or frame version as authentication. The existing OpenBSD client/daemon
+remain on their original different Unix-domain protocol; cross-platform
+interoperability is not yet implemented.
+
+## Evidence and checkpoints
+
+- ERIDU at source `f1085a0`: native MSVC portable core configure/build,
+  8/8 CTests PASS, no Windows transport involved.
+- Portable frame codec: 12/12 C++17 GCC 14.2 PASS on Linux using exact
+  Git-blob-identical files, compiled with `-Wall -Wextra -Wpedantic -Werror`.
+- Windows named-pipe C++ source: statically reviewed only; first x64 MSVC
+  compile/integration tests pending. Windows native candidate should register
+  26 tests (8 core, 12 framing, 6 named pipe). If a test fails, preserve all
+  original RED logs and stop the affected promotion.
