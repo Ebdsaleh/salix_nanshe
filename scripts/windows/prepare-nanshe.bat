@@ -80,6 +80,8 @@ if not defined NANSHE_LOG_DIR (
 set "NANSHE_DAEMON_EXE=%NANSHE_BUILD%\src\daemon\nanshe-d.exe"
 set "NANSHE_CLIENT_EXE=%NANSHE_BUILD%\nanshe-win-client.exe"
 set "NANSHE_DEMO_EXE=%NANSHE_BUILD%\nanshe-dev-server.exe"
+if not defined NANSHE_MODEL_BUILD set "NANSHE_MODEL_BUILD=%NANSHE_ROOT%\out\win-x64-%NANSHE_CONFIG%-llama"
+set "NANSHE_MODEL_EXE=%NANSHE_MODEL_BUILD%\nanshe-model-probe.exe"
 echo [NANSHE] Root:   "%NANSHE_ROOT%"
 echo [NANSHE] Build:  "%NANSHE_BUILD%"
 echo [NANSHE] Config: %NANSHE_CONFIG% / portable core / CUDA=%NANSHE_CUDA% ^(unused until runtime port^)

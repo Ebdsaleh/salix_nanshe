@@ -17,6 +17,8 @@ if /I "%NANSHE_ACTION%"=="full" goto :full
 if /I "%NANSHE_ACTION%"=="demo" goto :demo
 if /I "%NANSHE_ACTION%"=="run" goto :run
 if /I "%NANSHE_ACTION%"=="client" goto :client
+if /I "%NANSHE_ACTION%"=="model-full" goto :model_full
+if /I "%NANSHE_ACTION%"=="model-probe" goto :model_probe
 if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo [NANSHE] ERROR: Unknown command "%NANSHE_ACTION%".
  goto :help_error
@@ -34,6 +36,8 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo   demo       Run explicit non-AI Windows echo server; Ctrl+C stops it
  echo   client     Connect an interactive DEV client (separate CMD)
  echo   run        Not available: model-backed Windows daemon still pending
+ echo   model-full  Explicit CPU llama.cpp build plus all CTests in separate build dir
+ echo   model-probe Run single-turn GGUF completion: nanshe model-probe "MODEL.gguf" "prompt"
  echo   coverage   Not wired yet: fails explicitly rather than claiming coverage
  echo Set NANSHE_ROOT if checkout is not in the expected ERIDU directory.
  echo Optional: NANSHE_CONFIG=Release, NANSHE_CUDA=ON, NANSHE_BUILD, NANSHE_LOG_DIR.
@@ -168,6 +172,49 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
      exit /b 2
  )
  "%NANSHE_CLIENT_EXE%"
+ exit /b %ERRORLEVEL%
+
+
+:model_full
+ rem Explicit opt-in model compilation; do not overwrite the accepted core build.
+ call "%~f0" doctor
+ if errorlevel 1 exit /b 1
+ echo [NANSHE] Model build is CPU-only and opt-in. No GGUF is downloaded.
+ echo [NANSHE] Model build root: "%NANSHE_MODEL_BUILD%"
+ cmake -S "%NANSHE_ROOT%" -B "%NANSHE_MODEL_BUILD%" -G Ninja -DCMAKE_BUILD_TYPE=%NANSHE_CONFIG% -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=ON -DNANSHE_BUILD_RUNTIME=OFF -DNANSHE_ENABLE_LLAMA=ON -DGGML_CUDA=OFF -DGGML_NATIVE=OFF
+ if errorlevel 1 (
+     echo [NANSHE] RED: CPU llama.cpp CMake configuration failed.
+     exit /b 1
+ )
+ cmake --build "%NANSHE_MODEL_BUILD%" --parallel %NANSHE_JOBS%
+ if errorlevel 1 (
+     echo [NANSHE] RED: CPU llama.cpp compile/link failed.
+     exit /b 1
+ )
+ rem Reuse the normal guarded CTest runner, but target the isolated model tree.
+ set "NANSHE_BUILD=%NANSHE_MODEL_BUILD%"
+ call "%~f0" tests
+ exit /b %ERRORLEVEL%
+
+:model_probe
+ if not exist "%NANSHE_MODEL_EXE%" (
+     echo [NANSHE] ERROR: Model probe binary missing. Run nanshe model-full.
+     exit /b 2
+ )
+ if "%~2"=="" (
+     echo [NANSHE] ERROR: Provide GGUF model path and prompt.
+     exit /b 2
+ )
+ if "%~3"=="" (
+     echo [NANSHE] ERROR: Provide a bounded single-turn prompt.
+     exit /b 2
+ )
+ if not exist "%~2" (
+     echo [NANSHE] ERROR: GGUF file does not exist: "%~2"
+     exit /b 2
+ )
+ echo [NANSHE] LOCAL CPU GGUF raw-completion probe: no agents or service.
+ "%NANSHE_MODEL_EXE%" "%~2" "%~3"
  exit /b %ERRORLEVEL%
 
 :coverage
