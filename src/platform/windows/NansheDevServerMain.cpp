@@ -54,7 +54,9 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
 
-    if (!SetConsoleCtrlHandler(on_console_event, TRUE)) {
+    // The headless --once smoke process has no console, so it does not
+    // register a console-control handler it cannot receive.
+    if (!once && !SetConsoleCtrlHandler(on_console_event, TRUE)) {
         std::cerr << "[Nanshe DEV] Cannot install console stop handler.\n";
         return 2;
     }
@@ -68,7 +70,6 @@ int wmain(int argc, wchar_t** argv) {
 
     if (once) {
         const bool handled = server.serve_once(pipe_name);
-        SetConsoleCtrlHandler(on_console_event, FALSE);
         return handled ? 0 : 3;
     }
 
