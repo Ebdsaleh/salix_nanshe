@@ -65,9 +65,12 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  )
  cmake --version
  ninja --version
- cl /? >nul
- if errorlevel 1 exit /b 1
- cl /Bv
+ cl /? <nul >nul 2>&1
+ if errorlevel 1 (
+     echo [NANSHE] ERROR: MSVC compiler help probe failed.
+     exit /b 1
+ )
+ echo [NANSHE] Doctor complete: Git, CMake, Ninja, CTest, and x64 MSVC detected.
  exit /b 0
 
 :pull
