@@ -37,7 +37,23 @@ public:
 
 } // namespace
 
-int main() {
+int wmain(int argc, wchar_t** argv) {
+    // --once is reserved for process-level CTests: one accepted request, then exit.
+    // --pipe allows the test to use a unique local namespace, avoiding collisions.
+    bool once = false;
+    std::wstring pipe_name = nanshe::platform::windows::DefaultPipeName;
+    for (int i = 1; i < argc; ++i) {
+        const std::wstring option(argv[i]);
+        if (option == L"--once") {
+            once = true;
+        } else if (option == L"--pipe" && i + 1 < argc) {
+            pipe_name = argv[++i];
+        } else {
+            std::cerr << "[Nanshe DEV] Usage: nanshe-dev-server [--once] [--pipe LOCAL_PIPE_NAME]\n";
+            return 2;
+        }
+    }
+
     if (!SetConsoleCtrlHandler(on_console_event, TRUE)) {
         std::cerr << "[Nanshe DEV] Cannot install console stop handler.\n";
         return 2;
@@ -50,10 +66,16 @@ int main() {
         << "[Nanshe DEV] Run 'nanshe client' in another CMD window.\n"
         << "[Nanshe DEV] Press Ctrl+C here to stop.\n";
 
+    if (once) {
+        const bool handled = server.serve_once(pipe_name);
+        SetConsoleCtrlHandler(on_console_event, FALSE);
+        return handled ? 0 : 3;
+    }
+
     // Each accept has a bounded wait; Ctrl+C is checked between accepts.
     // This is not a Windows Service Control Manager implementation.
     while (!stop_requested.load()) {
-        if (!server.serve_once() && !stop_requested.load()) {
+        if (!server.serve_once(pipe_name) && !stop_requested.load()) {
             Sleep(50);
         }
     }
