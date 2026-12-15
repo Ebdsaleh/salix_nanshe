@@ -185,7 +185,7 @@ int wmain(int argc, wchar_t** argv) {
             throw std::invalid_argument("unexpected process scenario");
         }
         test(argv[1], argv[2], scenario);
-        std::cout << "PASS: Windows DEV process " << std::string(scenario.begin(), scenario.end()) << '\n';
+        std::cout << "PASS: Windows DEV process smoke" << '\n';
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: Windows DEV process: " << error.what() << '\n';

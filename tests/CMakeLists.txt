@@ -75,6 +75,7 @@ endif()
 # Server --once and client --prompt are bounded, non-AI development modes.
 if(WIN32)
     add_executable(nanshe_windows_process_test WindowsDevProcess.test.cpp)
+    add_dependencies(nanshe_windows_process_test nanshe-dev-server nanshe-win-client)
     if(MSVC)
         target_compile_options(nanshe_windows_process_test PRIVATE /W4 /WX)
     endif()

@@ -2,7 +2,7 @@
 
 Experimental C++17 local inference service and planned local-first chatbot/agent network.
 
-**Portability checkpoint (2026-12-15):** The existing model-serving daemon and CLI are OpenBSD-specific. The portable core and initial Windows named-pipe library passed 26/26 native MSVC CTests on ERIDU at source `3a061d3`. The next candidate adds a deliberately non-AI Windows development server, interactive client, and two additional named-pipe regressions (28 total expected CTests). This is **not yet a working Windows chatbot, daemon or GPU inference build**.
+**Portability checkpoint (2026-12-15):** The existing model-serving daemon and CLI are OpenBSD-specific. The portable core, framing, Windows named-pipe library, and two additional regressions passed **28/28 native MSVC CTests** on ERIDU at source `44de664`. The next candidate adds three bounded **two-process** smoke tests for the actual non-AI Windows development server and client (31 total expected CTests). This is **not yet a working Windows chatbot, daemon or GPU inference build**.
 
 ## ERIDU / Windows x64 Developer CMD
 
@@ -31,7 +31,7 @@ cmake --build out\win-x64-Debug --parallel 4
 ctest --test-dir out\win-x64-Debug --output-on-failure
 ```
 
-ERIDU native core validation at `f1085a0` is GREEN: CMake configure/build and 8/8 CTests, zero failures. ERIDU native CMake/configure, MSVC build-target check and 26/26 CTests PASSED on `3a061d3`, zero failures. The current 28-test candidate and DEV-only console executables have not yet been run on ERIDU. Portable simulation or Linux tests cannot replace that gate. `NANSHE_BUILD_RUNTIME=ON` is currently supported only on OpenBSD, where the vendor's `llama` CMake target is linked to the original daemon; Windows deliberately fails configuration if this is requested. The user-supplied model/llama inference path has not been validated by this checkpoint. CUDA/RTX work and agent orchestration are subsequent milestones.
+ERIDU native core validation at `f1085a0` is GREEN: CMake configure/build and 8/8 CTests, zero failures. ERIDU native CMake/configure, MSVC build (6 Ninja steps) and **28/28 CTests** PASSED on `44de664`, zero failures. The current 31-test candidate modifies DEV-only console arguments and adds three process tests, which have **not yet** been run on ERIDU. Portable simulation or Linux tests cannot replace that gate. `NANSHE_BUILD_RUNTIME=ON` is currently supported only on OpenBSD, where the vendor's `llama` CMake target is linked to the original daemon; Windows deliberately fails configuration if this is requested. The user-supplied model/llama inference path has not been validated by this checkpoint. CUDA/RTX work and agent orchestration are subsequent milestones.
 
 ## Architecture
 
@@ -41,7 +41,7 @@ ERIDU native core validation at `f1085a0` is GREEN: CMake configure/build and 8/
 - `src/engine/llama` - experimental llama.cpp adapter.
 - `src/transport/FrameProtocol.*` - versioned, size-bounded, little-endian 12-byte framing.
 - `src/platform/windows/WindowsNamedPipeTransport.*` - one-shot local Windows named pipe, explicit current-user DACL and remote-client rejection. Library and tests only; not a Windows service or public interface.
-- `tests` - 8 core + 12 portable wire-frame + 8 Windows-only mock integration CTests (28 registrations expected on Windows; new two-test and executable candidate NOT yet native-validated).
+- `tests` - 8 core + 12 portable wire-frame + 8 Windows named-pipe integration + 3 two-process smoke CTests (31 expected on Windows; last three NOT yet native-validated).
 - `nanshe-dev-server` and `nanshe-win-client` - Windows console demonstrator using a **fake echo engine**, not a real language model.
 
 No TCP listener, autonomous tool execution, persistent memory, public internet exposure or VPS provisioning is introduced by this checkpoint. The named-pipe prototype is current-user-only but not yet production security-audited. It is vulnerable to same-user peer impersonation and has no agent permissions or session authentication; do not use it to transmit secrets or expose sensitive tools. Private owner handoffs and instructions live in the **private** VirtualCompany repository, not here.
@@ -62,4 +62,6 @@ In CMD 2:
 call scripts\windows\nanshe.bat client
 ```
 
-Type `hello` and expect `DEV ECHO (NOT AI): hello`. Type `exit` in the client; press Ctrl+C in the server CMD to stop. Do not use this for secrets or privileged agent tools. The feature is pending first native execution.
+Type `hello` and expect `DEV ECHO (NOT AI): hello`. Type `exit` in the client; press Ctrl+C in the server CMD to stop. Do not use this for secrets or privileged agent tools. The actual DEV executables compiled successfully on ERIDU at `44de664`; the manual interactive demonstration has not yet been observed. Automated one-shot process checks are the next native gate.
+
+For automated smoke coverage, the server supports `--once --pipe LOCAL_PIPE_NAME` and the client supports `--prompt TEXT --pipe LOCAL_PIPE_NAME`. These are development-only switches; the CTest harness starts and cleans both separate processes with finite deadlines. It checks an ordinary echo, an empty-prompt error, and UTF-8 round-trip. The process tests do not demonstrate GGUF inference.
