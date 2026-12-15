@@ -49,3 +49,22 @@ foreach(scenario IN ITEMS
     add_test(NAME "nanshe.frame.${scenario}"
         COMMAND nanshe_frame_contract_test "${scenario}")
 endforeach()
+
+if(WIN32)
+    add_executable(nanshe_windows_pipe_test WindowsNamedPipeTransport.test.cpp)
+    target_link_libraries(nanshe_windows_pipe_test PRIVATE nanshe_windows_pipe)
+    if(MSVC)
+        target_compile_options(nanshe_windows_pipe_test PRIVATE /W4 /WX)
+    endif()
+    foreach(scenario IN ITEMS
+        forward
+        exact_limit
+        empty_prompt
+        backend_failure
+        response_too_large
+        reject_remote_name
+    )
+        add_test(NAME "nanshe.windows_pipe.${scenario}"
+            COMMAND nanshe_windows_pipe_test "${scenario}")
+    endforeach()
+endif()

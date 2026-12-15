@@ -22,6 +22,21 @@ else()
     target_compile_options(nanshe_core PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 
+# The named-pipe transport is a Windows-only library, not a production daemon.
+# Explicit current-user ACL and local-only pipe restrictions are part of the code.
+if(WIN32)
+    add_library(nanshe_windows_pipe STATIC
+        src/platform/windows/WindowsNamedPipeTransport.cpp
+    )
+    target_link_libraries(nanshe_windows_pipe PUBLIC nanshe_core PRIVATE advapi32)
+    target_include_directories(nanshe_windows_pipe PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_features(nanshe_windows_pipe PUBLIC cxx_std_17)
+    if(MSVC)
+        target_compile_options(nanshe_windows_pipe PRIVATE /W4 /WX)
+    endif()
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
     add_subdirectory(tests)
