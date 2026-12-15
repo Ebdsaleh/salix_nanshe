@@ -115,7 +115,7 @@ call scripts\windows\nanshe.bat status
 If the full **43/43** gate passes, the separate opt-in instruction test is:
 
 ```bat
-call scripts\windows\nanshe.bat model-chat "C:\Users\Developer.ERIDU\repos\AI\LLM\Granite\ibm-granite_granite-3.3-2b-instruct-Q4_K_M.gguf" "Hello, please introduce yourself."
+call scripts\windows\nanshe.bat model-chat "C:\Models\example-model.gguf" "Hello, please introduce yourself."
 ```
 
 `model-probe` stays raw and unchanged. `model-chat` is an explicitly
@@ -202,3 +202,39 @@ itself has not yet been invoked on ERIDU after this change. It is therefore
 a new, small batch-workflow acceptance gate, not a newly accepted native
 result. A real Granite named-pipe loopback remains a separate controlled
 runtime experiment.
+
+## Private active_model configuration (not in the public repository)
+
+The model alias resolves from `NANSHE_MODEL` if explicitly set, then from
+a plain-text file in the current Windows user's
+`%LOCALAPPDATA%\SalixNanshe\active_model.txt`. No computer-specific
+model path is stored in tracked source files or public examples.
+
+Configure the locally installed model once, from VS2022 Developer CMD:
+
+```bat
+call scripts\windows\nanshe.bat set-model "FULL_LOCAL_PATH_TO_MODEL.gguf"
+```
+
+The `set-model` command requires that the file already exists, writes only
+to per-user Local AppData **outside the Git checkout**, then reads back
+and checks the recorded path. It neither downloads nor loads a model.
+The path isn't echoed in the success message.
+
+Thereafter the intended separate, supervised single-request check is:
+
+```bat
+call scripts\windows\nanshe.bat model-loopback active_model
+```
+
+An optional prompt remains supported:
+`call scripts\windows\nanshe.bat model-loopback active_model "Hello"`.
+An explicit model filename still works, overriding the alias for that
+invocation. If an explicit `NANSHE_MODEL` environment variable is defined,
+it takes precedence over the private local config. The `sync-model`
+build/47-case CTests remain model-free and unaffected.
+
+The model-alias workflow is new source-only functionality; it needs
+a real ERIDU Developer CMD check before claiming native success. Historical
+commits retain their original content; removing a path from current source
+doesn't rewrite previously published Git history.

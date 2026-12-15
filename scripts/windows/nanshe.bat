@@ -22,6 +22,7 @@ if /I "%NANSHE_ACTION%"=="model-full" goto :model_full
 if /I "%NANSHE_ACTION%"=="model-probe" goto :model_probe
 if /I "%NANSHE_ACTION%"=="model-chat" goto :model_chat
 if /I "%NANSHE_ACTION%"=="model-loopback" goto :model_loopback
+if /I "%NANSHE_ACTION%"=="set-model" goto :set_model
 if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo [NANSHE] ERROR: Unknown command "%NANSHE_ACTION%".
  goto :help_error
@@ -44,6 +45,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo   model-probe Run single-turn GGUF completion: nanshe model-probe "MODEL.gguf" "prompt"
  echo   model-chat  Granite 3.3 text-only instruction probe: nanshe model-chat "MODEL.gguf" "prompt"
  echo   model-loopback  One local CPU pipe exchange: model-loopback active_model [prompt]
+ echo   set-model  Store GGUF path privately outside Git: set-model "MODEL.gguf"
  echo   coverage   Not wired yet: fails explicitly rather than claiming coverage
  echo Set NANSHE_ROOT if checkout is not in the expected ERIDU directory.
  echo Optional: NANSHE_CONFIG=Release, NANSHE_CUDA=ON, NANSHE_BUILD, NANSHE_LOG_DIR.
@@ -288,6 +290,40 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo [NANSHE] LOCAL CPU Granite model loopback: single request, no tools.
  "%NANSHE_MODEL_LOOPBACK_EXE%" "%NANSHE_LOOPBACK_MODEL%" "%NANSHE_LOOPBACK_PROMPT%"
  exit /b %ERRORLEVEL%
+
+
+:set_model
+ rem Save only in this Windows user profile, never in the Git checkout.
+ if not defined LOCALAPPDATA (
+     echo [NANSHE] ERROR: LOCALAPPDATA unavailable. Set NANSHE_MODEL manually.
+     exit /b 2
+ )
+ if "%~2"=="" (
+     echo [NANSHE] ERROR: Provide the full path to an existing GGUF.
+     exit /b 2
+ )
+ if not exist "%~2" (
+     echo [NANSHE] ERROR: Specified model file does not exist.
+     exit /b 2
+ )
+ if not exist "%LOCALAPPDATA%\SalixNanshe" mkdir "%LOCALAPPDATA%\SalixNanshe"
+ if errorlevel 1 (
+     echo [NANSHE] ERROR: Cannot create private model configuration folder.
+     exit /b 2
+ )
+ >"%LOCALAPPDATA%\SalixNanshe\active_model.txt" <nul set /p "=%~2"
+ if not exist "%LOCALAPPDATA%\SalixNanshe\active_model.txt" (
+     echo [NANSHE] ERROR: Cannot write private model configuration.
+     exit /b 2
+ )
+ set "NANSHE_VERIFY_MODEL="
+ set /p "NANSHE_VERIFY_MODEL="<"%LOCALAPPDATA%\SalixNanshe\active_model.txt"
+ if /I not "%NANSHE_VERIFY_MODEL%"=="%~2" (
+     echo [NANSHE] ERROR: Saved model configuration failed verification.
+     exit /b 2
+ )
+ echo [NANSHE] Saved active_model to per-user Local AppData, outside Git.
+ exit /b 0
 
 :coverage
  echo [NANSHE] NOT IMPLEMENTED: No Nanshe coverage target or validated instrumented runner.

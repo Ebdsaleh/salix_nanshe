@@ -11,9 +11,10 @@ if not defined NANSHE_BUILD if defined NANSH_BUILD set "NANSHE_BUILD=%NANSH_BUIL
 if not defined NANSHE_LOG_DIR if defined NANSH_LOG_DIR set "NANSHE_LOG_DIR=%NANSH_LOG_DIR%"
 if not defined NANSHE_JOBS if defined NANSH_JOBS set "NANSHE_JOBS=%NANSH_JOBS%"
 if not defined NANSHE_MODEL if defined NANSH_MODEL set "NANSHE_MODEL=%NANSH_MODEL%"
-rem Default active_model is a workstation-local convenience, not a build dependency.
-rem Explicit NANSHE_MODEL (or legacy NANSH_MODEL) always takes precedence.
-if not defined NANSHE_MODEL if defined USERPROFILE set "NANSHE_MODEL=%USERPROFILE%\repos\AI\LLM\Granite\ibm-granite_granite-3.3-2b-instruct-Q4_K_M.gguf"
+rem User-specific model locations are intentionally never stored in this repo.
+rem Explicit environment overrides the private per-user configuration.
+rem set-model writes only to LOCALAPPDATA; loading the path never loads a GGUF.
+if not defined NANSHE_MODEL if defined LOCALAPPDATA if exist "%LOCALAPPDATA%\SalixNanshe\active_model.txt" set /p "NANSHE_MODEL="<"%LOCALAPPDATA%\SalixNanshe\active_model.txt"
 set "NANSHE_CANDIDATE="
 if defined NANSHE_ROOT set "NANSHE_CANDIDATE=%NANSHE_ROOT%"
 if not defined NANSHE_CANDIDATE if exist "%~dp0..\..\src\core\IEngine.h" set "NANSHE_CANDIDATE=%~dp0..\.."

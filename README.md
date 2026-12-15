@@ -163,3 +163,15 @@ tests and the model-loopback unavailable-model seam; a real GGUF-over-pipe
 exchange has **not** been performed yet. The `sync-model` shortcut must
 be separately native-checked. See [Windows tooling](scripts/windows/README.md)
 and [OpenBSD listener lessons](docs/OPENBSD_LISTENER_LESSONS.md).
+
+## Private local model selection
+
+Use `nanshe.bat set-model "FULL_LOCAL_PATH_TO_MODEL.gguf"` once on the
+operator's Windows account. The resolved active model is recorded under
+`%LOCALAPPDATA%\SalixNanshe`, **not tracked by Git**. After that,
+`nanshe.bat model-loopback active_model` runs exactly one locally
+supervised Windows pipe exchange. Explicit `NANSHE_MODEL` overrides the
+private file. No model path is baked into this public repository.
+See [Windows tooling](scripts/windows/README.md) for configuration and
+privacy restrictions. `sync-model` continues to run the complete
+CPU build and CTests without loading a GGUF.
