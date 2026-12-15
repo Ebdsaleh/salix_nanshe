@@ -26,7 +26,7 @@ Optional installation copies the canonical preparer and runner to `C:\Tools\scri
 ## Native CMake
 
 ```bat
-cmake -S . -B out\win-x64-Debug -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON -DNANSHE_BUILD_RUNTIME=OFF -DBUILD_SHARED_LIBS=OFF
+cmake -S . -B out\win-x64-Debug -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON -DNANSHE_BUILD_RUNTIME=OFF
 cmake --build out\win-x64-Debug --parallel 4
 ctest --test-dir out\win-x64-Debug --output-on-failure
 ```

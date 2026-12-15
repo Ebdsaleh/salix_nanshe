@@ -86,7 +86,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  call "%~f0" doctor
  if errorlevel 1 exit /b 1
  echo [NANSHE] Configuring portable core and CTests ^(runtime OFF^) in "%NANSHE_BUILD%".
- cmake -S "%NANSHE_ROOT%" -B "%NANSHE_BUILD%" -G Ninja -DCMAKE_BUILD_TYPE=%NANSHE_CONFIG% -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=ON -DNANSHE_BUILD_RUNTIME=OFF
+ cmake -S "%NANSHE_ROOT%" -B "%NANSHE_BUILD%" -G Ninja -DCMAKE_BUILD_TYPE=%NANSHE_CONFIG% -DBUILD_TESTING=ON -DNANSHE_BUILD_RUNTIME=OFF
  if errorlevel 1 (
      echo [NANSHE] ERROR: Portable core CMake configuration failed.
      exit /b 1

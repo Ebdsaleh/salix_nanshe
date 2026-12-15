@@ -81,6 +81,6 @@ set "NANSHE_DAEMON_EXE=%NANSHE_BUILD%\src\daemon\nanshe-d.exe"
 set "NANSHE_CLIENT_EXE=%NANSHE_BUILD%\src\client\nanshe-cli.exe"
 echo [NANSHE] Root:   "%NANSHE_ROOT%"
 echo [NANSHE] Build:  "%NANSHE_BUILD%"
-echo [NANSHE] Config: %NANSHE_CONFIG% / CPU-CUDA=%NANSHE_CUDA%
+echo [NANSHE] Config: %NANSHE_CONFIG% / portable core / CUDA=%NANSHE_CUDA% ^(unused until runtime port^)
 echo [NANSHE] Logs:   "%NANSHE_LOG_DIR%"
 exit /b 0
