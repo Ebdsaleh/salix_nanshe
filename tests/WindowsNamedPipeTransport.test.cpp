@@ -50,6 +50,17 @@ void test(const std::string& name) {
         return;
     }
 
+    if (name == "oversize_client") {
+        PipeResponse reply{};
+        require(!query_named_pipe(
+                    nanshe::platform::windows::DefaultPipeName,
+                    std::string(static_cast<std::size_t>(MaxPromptBytes) + 1U, 'x'),
+                    reply),
+                "oversized client prompt accepted");
+        require(fake.calls == 0, "oversized prompt dispatched");
+        return;
+    }
+
     if (name == "backend_failure") fake.throws = true;
     if (name == "response_too_large") {
         fake.response.assign(static_cast<std::size_t>(MaxResponseBytes) + 1U, 'x');
@@ -59,6 +70,29 @@ void test(const std::string& name) {
         std::wstring(LR"(\\.\pipe\salix-nanshe-qa-)") +
         std::to_wstring(GetCurrentProcessId()) + L"-" +
         std::wstring(name.begin(), name.end());
+    if (name == "two_requests") {
+        auto server_future = std::async(
+            std::launch::async, [&server, &pipe_name] {
+                return server.serve_once(pipe_name) && server.serve_once(pipe_name);
+            });
+        PipeResponse first{};
+        PipeResponse second{};
+        const bool first_ok = query_named_pipe(pipe_name, "first", first);
+        const bool second_ok = first_ok &&
+            query_named_pipe(pipe_name, "second", second);
+        const bool server_ok = server_future.get();
+        require(first_ok && second_ok && server_ok, "sequential pipe cycle failed");
+        require(first.type == FrameType::Response &&
+                second.type == FrameType::Response,
+                "wrong frame types on repeated connection");
+        require(first.text == "mock response" &&
+                second.text == "mock response",
+                "repeated response mismatch");
+        require(fake.calls == 2 && fake.seen == "second",
+                "engine did not process two sequential requests");
+        return;
+    }
+
     auto server_future = std::async(
         std::launch::async, [&server, &pipe_name] {
             return server.serve_once(pipe_name);

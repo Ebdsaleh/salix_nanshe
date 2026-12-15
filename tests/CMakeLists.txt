@@ -63,6 +63,8 @@ if(WIN32)
         backend_failure
         response_too_large
         reject_remote_name
+        oversize_client
+        two_requests
     )
         add_test(NAME "nanshe.windows_pipe.${scenario}"
             COMMAND nanshe_windows_pipe_test "${scenario}")
