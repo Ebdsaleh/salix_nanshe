@@ -10,12 +10,17 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 add_library(nanshe_core STATIC
     src/core/PromptRequestProcessor.cpp
     src/core/ConversationHistory.cpp
+    src/core/InferenceDispatchQueue.cpp
     src/transport/FrameProtocol.cpp
 )
 target_include_directories(nanshe_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 target_compile_features(nanshe_core PUBLIC cxx_std_17)
+
+# Portable std::mutex, condition_variable and future worker contracts.
+find_package(Threads REQUIRED)
+target_link_libraries(nanshe_core PUBLIC Threads::Threads)
 
 # Pure formatting contract is vendor-independent and available in both builds.
 add_library(nanshe_granite_text_chat STATIC

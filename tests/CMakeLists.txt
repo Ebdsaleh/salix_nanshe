@@ -142,3 +142,35 @@ foreach(scenario IN ITEMS
     add_test(NAME "nanshe.history.${scenario}"
         COMMAND nanshe_history_contract_test "${scenario}")
 endforeach()
+
+# Portable inference-admission queue; never instantiates llama.cpp or a listener.
+add_executable(nanshe_dispatch_contract_test InferenceDispatchQueue.test.cpp)
+target_link_libraries(nanshe_dispatch_contract_test PRIVATE nanshe_core)
+if(MSVC)
+    target_compile_options(nanshe_dispatch_contract_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_dispatch_contract_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    one_job
+    fifo
+    capacity
+    timeout
+    invalid_prompt
+    stop_drain
+    stop_discard
+    stop_escalate
+    cancel_pending
+    single_inflight
+    wrong_completion
+    wake_on_submit
+    wake_on_stop
+    inflight_survives_stop
+    wait_idle
+    concurrent_submit
+    invalid_limits
+)
+    add_test(NAME "nanshe.dispatch.${scenario}"
+        COMMAND nanshe_dispatch_contract_test "${scenario}")
+    set_tests_properties("nanshe.dispatch.${scenario}" PROPERTIES TIMEOUT 10)
+endforeach()
