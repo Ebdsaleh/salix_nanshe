@@ -1,5 +1,6 @@
 // Llama.cpp bridge: bounded single-turn CPU inference (no agent tools).
 #include <engine/llama/Llama_Engine.h>
+#include <engine/llama/Granite33TextChat.h>
 #include <llama.h>
 
 #include <algorithm>
@@ -116,9 +117,16 @@ void Llama_Engine::unload_model_asset() {
 }
 
 std::string Llama_Engine::predict_next_sequence(const std::string& input) {
-    if (!pimpl->context || !pimpl->vocab) return "Error: Engine not ready.";
     if (input.empty() || input.size() > MaxInputBytes) {
         return "Error: Prompt must contain 1 to 1024 UTF-8 bytes.";
+    }
+    return predict_impl(input, false);
+}
+
+std::string Llama_Engine::predict_impl(const std::string& input, bool parse_special) {
+    if (!pimpl->context || !pimpl->vocab) return "Error: Engine not ready.";
+    if (input.empty() || input.size() > chat::MaxFormattedBytes) {
+        return "Error: Formatted prompt is too large.";
     }
 
     // The token count can exceed the number of characters for special models;
@@ -127,7 +135,7 @@ std::string Llama_Engine::predict_next_sequence(const std::string& input) {
     const auto tokenize = [&](std::vector<llama_token>& output) {
         return llama_tokenize(
             pimpl->vocab, input.data(), static_cast<int32_t>(input.size()),
-            output.data(), static_cast<int32_t>(output.size()), true, false);
+            output.data(), static_cast<int32_t>(output.size()), true, parse_special);
     };
     int32_t count = tokenize(tokens);
     if (count < 0) {
@@ -200,6 +208,58 @@ std::string Llama_Engine::predict_next_sequence(const std::string& input) {
         }
     }
     return result;
+}
+
+std::string Llama_Engine::predict_granite_single_turn(const std::string& user) {
+    if (!pimpl->model || !pimpl->context || !pimpl->vocab) {
+        return "Error: Engine not ready.";
+    }
+    if (user.empty() || user.size() > chat::MaxUserBytes) {
+        return "Error: Chat input must contain 1 to 1024 UTF-8 bytes.";
+    }
+
+    const auto model_meta = [this](const char* name) -> std::string {
+        char value[256]{};
+        const int32_t length = llama_model_meta_val_str(
+            pimpl->model, name, value, sizeof(value));
+        if (length <= 0 || static_cast<std::size_t>(length) >= sizeof(value)) {
+            return {};
+        }
+        return std::string(value);
+    };
+    const char* template_text = llama_model_chat_template(pimpl->model, nullptr);
+    if (!template_text || !chat::supports_granite33_text_profile(
+            model_meta("general.architecture"),
+            model_meta("general.basename"), template_text)) {
+        return "Error: Unsupported Granite 3.3 chat metadata.";
+    }
+
+    std::string formatted;
+    if (!chat::format_single_user_turn(chat::DefaultSystem, user, formatted)) {
+        return "Error: Chat text rejected by bounded Granite formatter.";
+    }
+
+    // Verify our deliberately limited one-turn encoding against the pinned
+    // llama.cpp builtin, never attempt to interpret arbitrary Jinja ourselves.
+    const std::string system(chat::DefaultSystem);
+    const llama_chat_message turns[2] = {
+        {"system", system.c_str()},
+        {"user", user.c_str()}
+    };
+    const int32_t needed = llama_chat_apply_template(
+        "granite", turns, 2, true, nullptr, 0);
+    if (needed <= 0 || static_cast<std::size_t>(needed) != formatted.size()) {
+        return "Error: Pinned Granite template encoding mismatch.";
+    }
+    std::string reference(static_cast<std::size_t>(needed), '\0');
+    const int32_t wrote = llama_chat_apply_template(
+        "granite", turns, 2, true, reference.data(), needed);
+    if (wrote != needed || reference != formatted) {
+        return "Error: Pinned Granite template encoding mismatch.";
+    }
+
+    // The formatted role markers must be parsed as vocabulary special tokens.
+    return predict_impl(formatted, true);
 }
 
 std::size_t Llama_Engine::get_memory_footprint() const {

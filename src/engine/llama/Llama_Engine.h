@@ -16,10 +16,14 @@ namespace nanshe::engine::llama {
         bool load_model_asset(const std::string& asset_path) override;
         void unload_model_asset() override;
         std::string predict_next_sequence(const std::string& input_text) override;
+        // A separate, fail-closed Granite 3.3 text-only instruction probe.
+        // No tools, conversation persistence, or arbitrary Jinja evaluation.
+        std::string predict_granite_single_turn(const std::string& user_text);
         size_t get_memory_footprint() const override;
         void clear_compute_state() override;
     
     private:
+        std::string predict_impl(const std::string& input_text, bool parse_special);
         struct Pimpl;
         std::unique_ptr<Pimpl> pimpl;
 
