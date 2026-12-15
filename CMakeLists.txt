@@ -123,11 +123,21 @@ if(NANSHE_ENABLE_LLAMA)
         # link the pinned llama target explicitly to inherit its PUBLIC includes.
         target_link_libraries(nanshe-model-probe PRIVATE nanshe_llama_engine llama)
         target_compile_options(nanshe-model-probe PRIVATE /W4 /WX)
+
+        # One process creates a real local pipe on a separate thread, then
+        # sends one Granite request. Never installed as a Windows service.
+        add_executable(nanshe-model-loopback
+            src/platform/windows/NansheModelLoopbackMain.cpp)
+        target_link_libraries(nanshe-model-loopback PRIVATE
+            nanshe_llama_engine nanshe_windows_pipe)
+        target_compile_options(nanshe-model-loopback PRIVATE /W4 /WX)
         if(BUILD_TESTING)
             add_test(NAME nanshe.llama.unavailable_model
                 COMMAND nanshe-model-probe --self-test-no-model)
             add_test(NAME nanshe.llama.granite_template_conformance
                 COMMAND nanshe-model-probe --self-test-granite-template)
+            add_test(NAME nanshe.windows_model_loopback.unavailable_model
+                COMMAND nanshe-model-loopback --self-test-no-model)
         endif()
     endif()
 endif()
