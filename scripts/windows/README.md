@@ -17,7 +17,7 @@ call scripts\windows\nanshe.bat tests
 
 Canonical names are **`prepare-nanshe.bat`** and **`nanshe.bat`**. The originally abbreviated `prepare-nansh.bat` and `nansh.bat` remain as small compatibility wrappers; no new commands should use the abbreviated names. Commands: `help`, `status`, `doctor`, `pull`, `configure`, `build`, `test`/`tests`, `full`, `run "path-to-model.gguf"`, `client`, `coverage`.
 
-`full` is configure + build + tests, **without automatic pulling**. `pull` only runs `git pull --ff-only` after rejecting a dirty working tree. No commands delete or clean existing build directories, modify branches, push, elevate privilege, or install a service. `coverage` deliberately exits nonzero until real coverage support is implemented; `tests` deliberately exits nonzero for zero registered CTests. `doctor` uses `cl /?` with standard input closed and prints an explicit completion marker; it does not compile a project or invoke `cl /Bv` without source files.
+`full` is configure + build + tests, **without automatic pulling**. Until the Windows daemon exists, `configure` explicitly uses `-DNANSHE_BUILD_RUNTIME=OFF -DBUILD_TESTING=ON`; it builds `nanshe_core` and eight real contract CTests, **not** a running chatbot or model-inference binary. `pull` only runs `git pull --ff-only` after rejecting a dirty working tree. No commands delete or clean existing build directories, modify branches, push, elevate privilege, or install a service. `coverage` deliberately exits nonzero until real coverage support is implemented; `tests` deliberately exits nonzero for zero registered CTests. `doctor` uses `cl /?` with standard input closed and prints an explicit completion marker; it does not compile a project or invoke `cl /Bv` without source files.
 
 Environment overrides: `NANSHE_ROOT` (absolute checkout path), `NANSHE_CONFIG=Debug|Release`, `NANSHE_CUDA=OFF|ON`, `NANSHE_BUILD`, `NANSHE_LOG_DIR`, `NANSHE_MODEL` and `NANSHE_JOBS` (positive integer; trusted operator input). Default builds are under `out\win-x64-Debug` or `out\win-x64-Release`, **not** the tracked legacy Linux `build\` directory. Test discovery and output logs go to `%USERPROFILE%\Desktop\SalixNanshe` if Desktop exists, otherwise `out\logs`.
 
@@ -37,6 +37,6 @@ The installer checks `C:\Tools\scripts` already exists, refuses any **different*
 
 ## Validation status
 
-The scripts have been statically inspected only; **no Windows CMD execution, CMake Windows build or CTest run** was performed by the author. Current Windows configure/build failure and zero Nanshe tests are outstanding application port checkpoints, not launcher validation successes.
+Owner-supplied ERIDU VS2022 x64 Developer CMD evidence at `e5445bd` confirms that `prepare-nanshe.bat`, `doctor`, and `status` completed successfully with a clean `test` checkout. The added portable core and eight CTests have not yet been run on ERIDU; actual Windows configure/build/tests remain **pending**. A separate Linux isolated reproduction of the C++ contract tests passed 8/8; this is not native MSVC acceptance or a full repository build.
 
 The canonical environment variables now use `NANSHE_` (for example `NANSHE_ROOT`). The preparer accepts the earlier `NANSH_` variables as fallback inputs; the new runner exclusively uses canonical names.
