@@ -1,6 +1,6 @@
 # Salix Nanshe — ERIDU Windows CMD tooling
 
-These source-controlled launchers establish the familiar Salix-style ERIDU workflow. Native ERIDU evidence at `f1085a0` confirms portable core configure/build and 8/8 CTests passed. The current test branch now contains 26 registered Windows CTests; the 18 newly added framing and named-pipe tests are pending their own native gate. Nanshe is **not yet a Windows inference daemon**.
+These source-controlled launchers establish the familiar Salix-style ERIDU workflow. Native ERIDU evidence at `3a061d3` confirms CMake configure and 26/26 core/framing/named-pipe CTests passed. The new development-server/client candidate and two new pipe tests (28 total) are pending their first exact-SHA native gate. Nanshe is **not yet a Windows inference daemon**.
 
 ## Commands
 
@@ -17,7 +17,7 @@ call scripts\windows\nanshe.bat tests
 
 Canonical names are **`prepare-nanshe.bat`** and **`nanshe.bat`**. The originally abbreviated `prepare-nansh.bat` and `nansh.bat` remain as small compatibility wrappers; no new commands should use the abbreviated names. Commands: `help`, `status`, `doctor`, `pull`, `configure`, `build`, `test`/`tests`, `full`, `run "path-to-model.gguf"`, `client`, `coverage`.
 
-`full` is configure + build + tests, **without automatic pulling**. Until the Windows daemon exists, `configure` explicitly uses `-DNANSHE_BUILD_RUNTIME=OFF -DBUILD_TESTING=ON`; it builds `nanshe_core`, a Windows-only named-pipe library, and **26 registered CTests (8 original core + 12 frame + 6 Windows mock integration)**, **not** a running chatbot or model-inference binary. `pull` only runs `git pull --ff-only` after rejecting a dirty working tree. No commands delete or clean existing build directories, modify branches, push, elevate privilege, or install a service. `coverage` deliberately exits nonzero until real coverage support is implemented; `tests` deliberately exits nonzero for zero registered CTests. `doctor` uses `cl /?` with standard input closed and prints an explicit completion marker; it does not compile a project or invoke `cl /Bv` without source files.
+`full` is configure + build + tests, **without automatic pulling**. Until the Windows daemon exists, `configure` explicitly uses `-DNANSHE_BUILD_RUNTIME=OFF -DBUILD_TESTING=ON`; it builds `nanshe_core`, a Windows-only named-pipe library, and **28 registered CTests (8 core + 12 frame + 8 Windows mock integration)**, **not** a running chatbot or model-inference binary. `pull` only runs `git pull --ff-only` after rejecting a dirty working tree. No commands delete or clean existing build directories, modify branches, push, elevate privilege, or install a service. `coverage` deliberately exits nonzero until real coverage support is implemented; `tests` deliberately exits nonzero for zero registered CTests. `doctor` uses `cl /?` with standard input closed and prints an explicit completion marker; it does not compile a project or invoke `cl /Bv` without source files.
 
 Environment overrides: `NANSHE_ROOT` (absolute checkout path), `NANSHE_CONFIG=Debug|Release`, `NANSHE_CUDA=OFF|ON`, `NANSHE_BUILD`, `NANSHE_LOG_DIR`, `NANSHE_MODEL` and `NANSHE_JOBS` (positive integer; trusted operator input). Default builds are under `out\win-x64-Debug` or `out\win-x64-Release`, **not** the tracked legacy Linux `build\` directory. Test discovery and output logs go to `%USERPROFILE%\Desktop\SalixNanshe` if Desktop exists, otherwise `out\logs`.
 
@@ -33,10 +33,12 @@ call C:\Tools\scripts\prepare-nanshe.bat
 call C:\Tools\scripts\nanshe.bat status
 ```
 
+Use `nanshe demo` in one CMD for the fake echo server and `nanshe client` in another CMD to interact with it. `nanshe run` explicitly fails until real GGUF Windows inference exists. Use Ctrl+C in the server CMD for graceful stop. Never confuse fake echoes with AI inference or start it with elevated privileges.
+
 The installer checks `C:\Tools\scripts` already exists, refuses any **different** existing launchers, copies only the two canonical launchers, then byte-compares both with `fc /b`. It will not update differing installed scripts silently. Run the in-repository tools directly to test newer revisions, and deliberately reconcile copied scripts during a later maintenance step.
 
 ## Validation status
 
-Owner-supplied ERIDU VS2022 x64 Developer CMD evidence at `e5445bd` confirms that `prepare-nanshe.bat`, `doctor`, and `status` completed successfully with a clean `test` checkout. Owner-supplied ERIDU VS2022 x64 Developer CMD evidence at `f1085a0` confirms native Windows CMake configure, MSVC build and 8/8 core CTests GREEN. The 12 newly committed frame contracts PASSED 12/12 with GCC 14.2 on Linux using an exact-Git-blob-matching staging of the three frame-source files; this is *not* MSVC evidence. The six Windows named-pipe integration CTests have not yet run on ERIDU. Current 26/26 native acceptance is **PENDING**, not GREEN.
+Owner-supplied ERIDU VS2022 x64 Developer CMD evidence at `e5445bd` confirms that `prepare-nanshe.bat`, `doctor`, and `status` completed successfully with a clean `test` checkout. Owner-supplied ERIDU VS2022 x64 Developer CMD evidence at `f1085a0` confirms native Windows CMake configure, MSVC build and 8/8 core CTests GREEN. The subsequent ERIDU console log at `3a061d3` confirms 26/26 native CTests passed, including all six named-pipe integrations, with Ninja reporting no work to do for that invocation. The latest DEV-only console server/client and two new pipe tests are **NOT YET VALIDATED**. The 28/28 native target is still pending.
 
 The canonical environment variables now use `NANSHE_` (for example `NANSHE_ROOT`). The preparer accepts the earlier `NANSH_` variables as fallback inputs; the new runner exclusively uses canonical names.

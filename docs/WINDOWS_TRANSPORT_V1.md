@@ -47,3 +47,7 @@ interoperability is not yet implemented.
   compile/integration tests pending. Windows native candidate should register
   26 tests (8 core, 12 framing, 6 named pipe). If a test fails, preserve all
   original RED logs and stop the affected promotion.
+
+## Console demonstration candidate (not yet native validated)
+
+The Windows-only `nanshe-dev-server` owns an explicitly labelled fake echo IEngine and a console Ctrl+C/Break handler. It serves one named-pipe request per connection and then re-enters a bounded accept loop; the separate `nanshe-win-client` provides a local interactive prompt. Nothing loads GGUF or exposes agent tools. Two additional Windows CTests cover repeated pipe connections and client-side oversized prompt rejection, bringing the expected Windows CTest registration count to 28 (8 core + 12 frame + 8 pipe). Only the earlier 26-case `3a061d3` milestone has owner-native proof; these binaries and added tests remain unverified.
