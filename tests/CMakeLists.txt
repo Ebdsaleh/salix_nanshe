@@ -70,3 +70,21 @@ if(WIN32)
             COMMAND nanshe_windows_pipe_test "${scenario}")
     endforeach()
 endif()
+
+# Each smoke test launches two ACTUAL Windows executables in separate processes.
+# Server --once and client --prompt are bounded, non-AI development modes.
+if(WIN32)
+    add_executable(nanshe_windows_process_test WindowsDevProcess.test.cpp)
+    if(MSVC)
+        target_compile_options(nanshe_windows_process_test PRIVATE /W4 /WX)
+    endif()
+    foreach(scenario IN ITEMS echo empty unicode)
+        add_test(NAME "nanshe.windows_process.${scenario}"
+            COMMAND nanshe_windows_process_test
+                "$<TARGET_FILE:nanshe-dev-server>"
+                "$<TARGET_FILE:nanshe-win-client>"
+                "${scenario}")
+        set_tests_properties("nanshe.windows_process.${scenario}"
+            PROPERTIES TIMEOUT 30)
+    endforeach()
+endif()
