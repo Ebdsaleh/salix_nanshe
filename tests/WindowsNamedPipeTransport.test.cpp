@@ -59,7 +59,7 @@ void test(const std::string& name) {
         std::wstring(LR"(\\.\pipe\salix-nanshe-qa-)") +
         std::to_wstring(GetCurrentProcessId()) + L"-" +
         std::wstring(name.begin(), name.end());
-    const auto server_future = std::async(
+    auto server_future = std::async(
         std::launch::async, [&server, &pipe_name] {
             return server.serve_once(pipe_name);
         });
