@@ -15,19 +15,151 @@ if /I "%NANSHE_ACTION%"=="tests" goto :tests
 if /I "%NANSHE_ACTION%"=="test" goto :tests
 if /I "%NANSHE_ACTION%"=="full" goto :full
 if /I "%NANSHE_ACTION%"=="demo" goto :demo
-if /I "%NANSHE_ACTION%"=="run" goto :demo
- if not exist "%NANSHE_DEMO_EXE%" (
-     echo [NANSHE] ERROR: DEV server executable not built: "%NANSHE_DEMO_EXE%"
-     echo [NANSHE] Run nanshe full to build and test first.
+if /I "%NANSHE_ACTION%"=="run" goto :run
+if /I "%NANSHE_ACTION%"=="client" goto :client
+if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
+ echo [NANSHE] ERROR: Unknown command "%NANSHE_ACTION%".
+ goto :help_error
+
+:help
+ echo Salix Nanshe - ERIDU native Windows workflow
+ echo Usage: nanshe.bat ^<status^|doctor^|pull^|configure^|build^|tests^|full^|demo^|client^|run^|coverage^>
+ echo   status     Repository SHA, branch and working-tree status (read-only)
+ echo   doctor     Windows compiler, Ninja, CMake and CTest preflight
+ echo   pull       Explicit clean-tree-only Git pull --ff-only
+ echo   configure  Configure separate out\win-x64-Debug or Release build
+ echo   build      Build the selected configuration
+ echo   tests      CTest with discovery guard and retained output log
+ echo   full       Configure + build + tests; does NOT pull automatically
+ echo   demo       Run explicit non-AI Windows echo server; Ctrl+C stops it
+ echo   client     Connect an interactive DEV client (separate CMD)
+ echo   run        Not available: model-backed Windows daemon still pending
+ echo   coverage   Not wired yet: fails explicitly rather than claiming coverage
+ echo Set NANSHE_ROOT if checkout is not in the expected ERIDU directory.
+ echo Optional: NANSHE_CONFIG=Release, NANSHE_CUDA=ON, NANSHE_BUILD, NANSHE_LOG_DIR.
+ exit /b 0
+:help_error
+ exit /b 2
+
+:status
+ git -C "%NANSHE_ROOT%" log -1 --format="HEAD: %%H %%s"
+ if errorlevel 1 exit /b 1
+ git -C "%NANSHE_ROOT%" status --short --branch
+ exit /b %ERRORLEVEL%
+
+:doctor
+ where git
+ if errorlevel 1 exit /b 1
+ where cmake
+ if errorlevel 1 exit /b 1
+ where ninja
+ if errorlevel 1 exit /b 1
+ where ctest
+ if errorlevel 1 exit /b 1
+ where cl
+ if errorlevel 1 (
+     echo [NANSHE] ERROR: Start in the VS2022 x64 Developer Command Prompt.
+     exit /b 1
+ )
+ if defined VSCMD_ARG_TGT_ARCH if /I not "%VSCMD_ARG_TGT_ARCH%"=="x64" (
+     echo [NANSHE] ERROR: Active VS target is not x64.
+     exit /b 1
+ )
+ cmake --version
+ ninja --version
+ cl /? <nul >nul 2>&1
+ if errorlevel 1 (
+     echo [NANSHE] ERROR: MSVC compiler help probe failed.
+     exit /b 1
+ )
+ echo [NANSHE] Doctor complete: Git, CMake, Ninja, CTest, and x64 MSVC detected.
+ exit /b 0
+
+:pull
+ rem No reset, stash, clean, rebase, branch switching or force-push.
+ for /f "delims=" %%S in ('git -C "%NANSHE_ROOT%" status --porcelain 2^>nul') do (
+     echo [NANSHE] ERROR: Working tree is not clean. Pull cancelled.
+     exit /b 3
+ )
+ git -C "%NANSHE_ROOT%" pull --ff-only
+ exit /b %ERRORLEVEL%
+
+:configure
+ call "%~f0" doctor
+ if errorlevel 1 exit /b 1
+ echo [NANSHE] Configuring portable core and CTests ^(runtime OFF^) in "%NANSHE_BUILD%".
+ cmake -S "%NANSHE_ROOT%" -B "%NANSHE_BUILD%" -G Ninja -DCMAKE_BUILD_TYPE=%NANSHE_CONFIG% -DBUILD_TESTING=ON -DNANSHE_BUILD_RUNTIME=OFF
+ if errorlevel 1 (
+     echo [NANSHE] ERROR: Portable core CMake configuration failed.
+     exit /b 1
+ )
+ exit /b 0
+
+:build
+ if not exist "%NANSHE_BUILD%\CMakeCache.txt" (
+     echo [NANSHE] ERROR: No configured CMake build. Run nanshe configure.
      exit /b 2
  )
- echo [NANSHE] DEV ONLY: fake echo engine. No GGUF and no agent execution.
+ cmake --build "%NANSHE_BUILD%" --parallel %NANSHE_JOBS%
+ if errorlevel 1 exit /b 1
+ exit /b 0
+
+:tests
+ if not exist "%NANSHE_BUILD%\CMakeCache.txt" (
+     echo [NANSHE] ERROR: No configured CMake build. Run nanshe configure.
+     exit /b 2
+ )
+ where ctest >nul 2>&1
+ if errorlevel 1 exit /b 1
+ if not exist "%NANSHE_LOG_DIR%" mkdir "%NANSHE_LOG_DIR%"
+ if errorlevel 1 exit /b 1
+ set "NANSHE_TEST_ID=%RANDOM%-%RANDOM%"
+ set "NANSHE_DISCOVERY_LOG=%NANSHE_LOG_DIR%\nanshe-ctest-discovery-%NANSHE_TEST_ID%.txt"
+ set "NANSHE_TEST_LOG=%NANSHE_LOG_DIR%\nanshe-ctest-%NANSHE_TEST_ID%.txt"
+ if exist "%NANSHE_DISCOVERY_LOG%" exit /b 3
+ if exist "%NANSHE_TEST_LOG%" exit /b 3
+ ctest --test-dir "%NANSHE_BUILD%" -N >"%NANSHE_DISCOVERY_LOG%" 2>&1
+ if errorlevel 1 (
+     echo [NANSHE] ERROR: CTest discovery failed: "%NANSHE_DISCOVERY_LOG%"
+     exit /b 1
+ )
+ findstr /C:"Total Tests: 0" "%NANSHE_DISCOVERY_LOG%" >nul
+ if not errorlevel 1 (
+     echo [NANSHE] ERROR: Zero registered CTest cases: not a PASS.
+     echo [NANSHE] Discovery log: "%NANSHE_DISCOVERY_LOG%"
+     exit /b 4
+ )
+ echo [NANSHE] Discovery log: "%NANSHE_DISCOVERY_LOG%"
+ ctest --test-dir "%NANSHE_BUILD%" --output-on-failure --output-log "%NANSHE_TEST_LOG%"
+ if errorlevel 1 (
+     echo [NANSHE] RED: CTest failed. See "%NANSHE_TEST_LOG%"
+     exit /b 1
+ )
+ echo [NANSHE] GREEN: Windows core/transport CTests completed; model daemon still not implemented.
+ echo [NANSHE] Test log: "%NANSHE_TEST_LOG%"
+ exit /b 0
+
+:full
+ call "%~f0" configure
+ if errorlevel 1 exit /b 1
+ call "%~f0" build
+ if errorlevel 1 exit /b 1
+ call "%~f0" tests
+ exit /b %ERRORLEVEL%
+
+:demo
+ if not exist "%NANSHE_DEMO_EXE%" (
+     echo [NANSHE] ERROR: DEV server not built: "%NANSHE_DEMO_EXE%"
+     echo [NANSHE] Run nanshe full to build/test before demo.
+     exit /b 2
+ )
+ echo [NANSHE] DEV ONLY: fake echo engine; no model or agent operations.
  "%NANSHE_DEMO_EXE%"
  exit /b %ERRORLEVEL%
 
 :run
- echo [NANSHE] NOT IMPLEMENTED: Windows GGUF inference daemon is not ready.
- echo [NANSHE] For a labelled fake transport demo, use nanshe demo.
+ echo [NANSHE] NOT IMPLEMENTED: model-backed Windows daemon pending.
+ echo [NANSHE] Use nanshe demo for local FAKE ECHO transport only.
  exit /b 4
 
 :client
