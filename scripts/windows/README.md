@@ -1,6 +1,6 @@
 # Salix Nanshe — ERIDU Windows CMD tooling
 
-These source-controlled launchers establish the familiar Salix-style ERIDU workflow. Native ERIDU evidence at `3a061d3` confirms CMake configure and **28/28 core/framing/named-pipe CTests PASSED** at `44de664`. The current candidate adds three actual two-process smoke tests (31 total) using DEV echo-only server/client; they are pending their first exact-SHA native gate. Nanshe is **not yet a Windows inference daemon**.
+These source-controlled launchers establish the familiar Salix-style ERIDU workflow. Native ERIDU evidence at `3a061d3` confirms CMake configure and **28/28 core/framing/named-pipe CTests PASSED** at `44de664`. The owner supplied genuine 31/31 CTest GREEN at `2072eb4`, including actual DEV server/client process execution. The current candidate separately builds llama.cpp for a CPU-only GGUF probe; it has no native evidence yet. Nanshe is **not yet a Windows inference daemon**.
 
 ## Commands
 
@@ -17,7 +17,7 @@ call scripts\windows\nanshe.bat tests
 
 Canonical names are **`prepare-nanshe.bat`** and **`nanshe.bat`**. The originally abbreviated `prepare-nansh.bat` and `nansh.bat` remain as small compatibility wrappers; no new commands should use the abbreviated names. Commands: `help`, `status`, `doctor`, `pull`, `configure`, `build`, `test`/`tests`, `full`, `run "path-to-model.gguf"`, `client`, `coverage`.
 
-`full` is configure + build + tests, **without automatic pulling**. Until the Windows daemon exists, `configure` explicitly uses `-DNANSHE_BUILD_RUNTIME=OFF -DBUILD_TESTING=ON`; it builds `nanshe_core`, a Windows-only named-pipe library, and **31 registered CTests (8 core + 12 frame + 8 Windows pipe integration + 3 Windows process smoke)**, **not** a running chatbot or model-inference binary. `pull` only runs `git pull --ff-only` after rejecting a dirty working tree. No commands delete or clean existing build directories, modify branches, push, elevate privilege, or install a service. `coverage` deliberately exits nonzero until real coverage support is implemented; `tests` deliberately exits nonzero for zero registered CTests. `doctor` uses `cl /?` with standard input closed and prints an explicit completion marker; it does not compile a project or invoke `cl /Bv` without source files.
+`full` is configure + build + tests, **without automatic pulling**. Until the Windows daemon exists, `configure` explicitly uses `-DNANSHE_BUILD_RUNTIME=OFF -DBUILD_TESTING=ON`; it builds `nanshe_core`, a Windows-only named-pipe library, and **31 registered CTests (8 core + 12 frame + 8 Windows pipe integration + 3 Windows process smoke); optional `model-full` adds one model-unavailable contract test (32 total)**, **not** a running chatbot or model-inference binary. `pull` only runs `git pull --ff-only` after rejecting a dirty working tree. No commands delete or clean existing build directories, modify branches, push, elevate privilege, or install a service. `coverage` deliberately exits nonzero until real coverage support is implemented; `tests` deliberately exits nonzero for zero registered CTests. `doctor` uses `cl /?` with standard input closed and prints an explicit completion marker; it does not compile a project or invoke `cl /Bv` without source files.
 
 Environment overrides: `NANSHE_ROOT` (absolute checkout path), `NANSHE_CONFIG=Debug|Release`, `NANSHE_CUDA=OFF|ON`, `NANSHE_BUILD`, `NANSHE_LOG_DIR`, `NANSHE_MODEL` and `NANSHE_JOBS` (positive integer; trusted operator input). Default builds are under `out\win-x64-Debug` or `out\win-x64-Release`, **not** the tracked legacy Linux `build\` directory. Test discovery and output logs go to `%USERPROFILE%\Desktop\SalixNanshe` if Desktop exists, otherwise `out\logs`.
 
@@ -39,8 +39,24 @@ The installer checks `C:\Tools\scripts` already exists, refuses any **different*
 
 ## Validation status
 
-Owner-supplied ERIDU VS2022 x64 Developer CMD evidence at `e5445bd` confirms that `prepare-nanshe.bat`, `doctor`, and `status` completed successfully with a clean `test` checkout. Owner-supplied ERIDU VS2022 x64 Developer CMD evidence at `f1085a0` confirms native Windows CMake configure, MSVC build and 8/8 core CTests GREEN. The subsequent ERIDU console log at `3a061d3` confirms 26/26 native CTests passed, including all six named-pipe integrations, with Ninja reporting no work to do for that invocation. The DEV-only server/client were compiled, and the two additional pipe tests passed at `44de664` (28/28 total). The new one-shot/UTF-8 process harness and modified console argument parsing are **NOT YET NATIVE VALIDATED**; the 31/31 candidate remains pending.
+Owner-supplied ERIDU VS2022 x64 Developer CMD evidence at `e5445bd` confirms that `prepare-nanshe.bat`, `doctor`, and `status` completed successfully with a clean `test` checkout. Owner-supplied ERIDU VS2022 x64 Developer CMD evidence at `f1085a0` confirms native Windows CMake configure, MSVC build and 8/8 core CTests GREEN. The subsequent ERIDU console log at `3a061d3` confirms 26/26 native CTests passed, including all six named-pipe integrations, with Ninja reporting no work to do for that invocation. The DEV-only server/client were compiled, and the two additional pipe tests passed at `44de664` (28/28 total). The new process harness and Unicode argument handling passed on ERIDU at `2072eb4`: 31/31 native CTests, zero failures. The opt-in llama.cpp model probe has **not** been built on Windows.
 
 The canonical environment variables now use `NANSHE_` (for example `NANSHE_ROOT`). The preparer accepts the earlier `NANSH_` variables as fallback inputs; the new runner exclusively uses canonical names.
 
 The new `nanshe.windows_process.echo`, `empty`, and `unicode` CTests launch the actual DEV server/client in separate Windows child processes (no model loading), verify response and exit codes, and terminate hung children on a bounded timeout. No interactive terminal automation or production service validation is implied.
+
+## Opt-in model build (pending first MSVC validation)
+
+`call scripts\windows\nanshe.bat model-full` configures `out\win-x64-Debug-llama`
+with `NANSHE_ENABLE_LLAMA=ON`, `GGML_CUDA=OFF`, `GGML_NATIVE=OFF`,
+builds the pinned bundled llama.cpp and all tests, then runs the guarded
+CTest suite with saved Desktop logs. This is separate from the ordinary
+`nanshe full` build and should register 32 Windows tests. No GGUF file
+is needed to compile or test the unavailable-model contract.
+
+After successful model build, `call scripts\windows\nanshe.bat model-probe
+"C:\Models\your-model.gguf" "Hi"` runs a CPU-only raw one-turn completion
+on a locally supplied GGUF. It does NOT install a service, use CUDA, expose
+network listeners, add tools or keep a chat history. The command should
+not be attempted with unknown/untrusted model files. This probe and the
+separate model runtime have not yet passed an ERIDU compiler gate.

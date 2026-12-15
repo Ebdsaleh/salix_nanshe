@@ -55,3 +55,7 @@ The Windows-only `nanshe-dev-server` owns an explicitly labelled fake echo IEngi
 ## Two-process smoke candidate
 
 The DEV server now accepts `--once` and optional `--pipe` in addition to its Ctrl+C-driven default run loop. The DEV client accepts `--prompt` and `--pipe`, converting command-line Unicode to UTF-8 before framing. Three Windows-only CTests launch two real, separate console processes and test one-shot echo, empty-prompt rejection, and UTF-8 round-trip. CTest processes have an outer 30-second limit; child waits are bounded, and any child remaining after test exit is terminated by the harness. New total on Windows: **31** (8+12+8+3). The source is a candidate pending actual MSVC build and 31/31 native CTests at its exact SHA. No language model, service installation, or agent privileges are involved.
+
+## Opt-in CPU-only inference seam
+
+The existing local named-pipe transport remains a fake-engine DEV-only demo. An entirely separate `NANSHE_ENABLE_LLAMA` build path compiles the pinned vendored llama.cpp and a one-shot `nanshe-model-probe`, with no network listener or agent tools. This is NOT yet wired into the Windows named-pipe server. A bounded raw prompt uses a fresh KV state per call, a 2048-token context and up to 128 greedy output tokens. This must pass MSVC compile and GGUF runtime validation separately; `nanshe full` keeps the existing 31-CTest baseline untouched.
