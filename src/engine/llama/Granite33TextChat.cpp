@@ -1,5 +1,7 @@
 #include <engine/llama/Granite33TextChat.h>
 
+#include <utility>
+
 namespace nanshe::engine::llama::chat {
 namespace {
 constexpr std::string_view StartRole = "<|start_of_role|>";

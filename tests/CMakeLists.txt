@@ -89,3 +89,27 @@ if(WIN32)
             PROPERTIES TIMEOUT 30)
     endforeach()
 endif()
+
+# Source-independent Granite 3.3 restricted text-chat contract.
+add_executable(nanshe_granite_format_test Granite33TextChat.test.cpp)
+target_link_libraries(nanshe_granite_format_test PRIVATE nanshe_granite_text_chat)
+if(MSVC)
+    target_compile_options(nanshe_granite_format_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_granite_format_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    simple
+    multiline
+    utf8
+    user_empty
+    user_oversize
+    user_boundary
+    control_injection
+    system_injection
+    wrong_model
+    template_guard
+)
+    add_test(NAME "nanshe.granite_format.${scenario}"
+        COMMAND nanshe_granite_format_test "${scenario}")
+endforeach()

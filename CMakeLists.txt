@@ -16,6 +16,18 @@ target_include_directories(nanshe_core PUBLIC
 )
 target_compile_features(nanshe_core PUBLIC cxx_std_17)
 
+# Pure formatting contract is vendor-independent and available in both builds.
+add_library(nanshe_granite_text_chat STATIC
+    src/engine/llama/Granite33TextChat.cpp)
+target_include_directories(nanshe_granite_text_chat PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_features(nanshe_granite_text_chat PUBLIC cxx_std_17)
+if(MSVC)
+    target_compile_options(nanshe_granite_text_chat PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_granite_text_chat PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
 if(MSVC)
     target_compile_options(nanshe_core PRIVATE /W4 /WX)
 else()
@@ -98,7 +110,8 @@ if(NANSHE_ENABLE_LLAMA)
     target_include_directories(nanshe_llama_engine PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_features(nanshe_llama_engine PUBLIC cxx_std_17)
-    target_link_libraries(nanshe_llama_engine PUBLIC nanshe_core PRIVATE llama)
+    target_link_libraries(nanshe_llama_engine PUBLIC nanshe_core
+        PRIVATE llama nanshe_granite_text_chat)
     if(MSVC)
         target_compile_options(nanshe_llama_engine PRIVATE /W4 /WX)
     endif()
