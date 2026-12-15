@@ -52,8 +52,8 @@ public:
                             CREATE_NO_WINDOW, nullptr, nullptr, &startup, &details)) {
             return false;
         }
-        process_ = Handle(details.hProcess);
-        thread_ = Handle(details.hThread);
+        process_ = Holder(details.hProcess);
+        thread_ = Holder(details.hThread);
         return true;
     }
 
