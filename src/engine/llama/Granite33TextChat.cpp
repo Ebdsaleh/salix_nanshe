@@ -11,8 +11,7 @@ constexpr std::string_view EndText = "<|end_of_text|>";
 bool safe_text(std::string_view content) noexcept {
     return !content.empty() &&
            content.find('\0') == std::string_view::npos &&
-           content.find("<|") == std::string_view::npos &&
-           content.find("|>") == std::string_view::npos;
+           content.find('<') == std::string_view::npos;
 }
 
 bool contains(std::string_view haystack, std::string_view needle) noexcept {

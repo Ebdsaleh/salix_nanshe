@@ -4,6 +4,8 @@
 #include <Windows.h>
 
 #include <engine/llama/Llama_Engine.h>
+#include <engine/llama/Granite33TextChat.h>
+#include <llama.h>
 
 #include <cstddef>
 #include <iostream>
@@ -46,21 +48,49 @@ int no_model_self_test() {
     return 0;
 }
 
+int no_model_granite_template_test() {
+    namespace fmt = nanshe::engine::llama::chat;
+    const std::string system(fmt::DefaultSystem);
+    const std::string user("Hello");
+    std::string expected;
+    if (!fmt::format_single_user_turn(system, user, expected)) return 1;
+    const llama_chat_message messages[2] = {
+        {"system", system.c_str()}, {"user", user.c_str()}
+    };
+    const int32_t size = llama_chat_apply_template(
+        "granite", messages, 2, true, nullptr, 0);
+    if (size <= 0 || static_cast<std::size_t>(size) != expected.size()) return 2;
+    std::string formatted(static_cast<std::size_t>(size), '\0');
+    const int32_t count = llama_chat_apply_template(
+        "granite", messages, 2, true, formatted.data(), size);
+    if (count != size || formatted != expected) return 3;
+    if (llama_chat_apply_template("unknown-profile", messages, 2,
+                                 true, nullptr, 0) >= 0) return 4;
+    std::cout << "PASS: text-only Granite formatting matches pinned llama.cpp builtin\n";
+    return 0;
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
     if (argc == 2 && std::wstring(argv[1]) == L"--self-test-no-model") {
         return no_model_self_test();
     }
-    if (argc != 3) {
-        std::cerr << "Usage: nanshe-model-probe MODEL.gguf \"single turn prompt\"\n";
-        std::cerr << "This is a CPU-only raw-completion probe, NOT a secure chatbot.\n";
+    if (argc == 2 && std::wstring(argv[1]) == L"--self-test-granite-template") {
+        return no_model_granite_template_test();
+    }
+    const bool chat_mode = argc == 4 && std::wstring(argv[1]) == L"--chat";
+    if (!chat_mode && argc != 3) {
+        std::cerr << "Usage: nanshe-model-probe [--chat] MODEL.gguf \"single turn prompt\"\n";
+        std::cerr << "CPU-only raw or restricted Granite chat; NO tools or persistent session.\n";
         return 2;
     }
 
+    const int model_arg = chat_mode ? 2 : 1;
+    const int prompt_arg = chat_mode ? 3 : 2;
     std::string model_path;
     std::string prompt;
-    if (!utf8(argv[1], model_path) || !utf8(argv[2], prompt) ||
+    if (!utf8(argv[model_arg], model_path) || !utf8(argv[prompt_arg], prompt) ||
         model_path.empty() || prompt.empty() || prompt.size() > 1024U) {
         std::cerr << "[Nanshe model] Invalid UTF-8 path or prompt length (1..1024 bytes).\n";
         return 2;
@@ -72,11 +102,15 @@ int wmain(int argc, wchar_t** argv) {
         std::cerr << "[Nanshe model] Cannot open GGUF model.\n";
         return 3;
     }
-    const std::string answer = engine.predict_next_sequence(prompt);
+    const std::string answer = chat_mode ?
+        engine.predict_granite_single_turn(prompt) :
+        engine.predict_next_sequence(prompt);
     if (answer.compare(0, 7, "Error: ") == 0) {
         std::cerr << "[Nanshe model] " << answer << '\n';
         return 4;
     }
-    std::cout << "Nanshe (raw model completion)> " << answer << '\n';
+    std::cout << (chat_mode ? "Nanshe (Granite 3.3 text-only chat)> " :
+                              "Nanshe (raw model completion)> ")
+              << answer << '\n';
     return 0;
 }
