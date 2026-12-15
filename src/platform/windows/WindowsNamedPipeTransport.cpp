@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <utility>
 
 #pragma comment(lib, "advapi32.lib")
 
@@ -172,9 +173,11 @@ bool NamedPipeServer::serve_once(const std::wstring& name) const {
     FrameHeader header{};
     if (decode_header(incoming, FrameType::Prompt, header) != FrameStatus::Ok) {
         const bool sent = send_frame(pipe.get(), FrameType::Error, "Invalid request frame");
-        FlushFileBuffers(pipe.get());
+        std::uint8_t ack = 0;
+        const bool confirmed = sent &&
+            transfer_exact(pipe.get(), false, &ack, 1) && ack == 0x06;
         DisconnectNamedPipe(pipe.get());
-        return sent;
+        return confirmed;
     }
 
     std::string prompt(header.length, '\0');
@@ -197,9 +200,13 @@ bool NamedPipeServer::serve_once(const std::wstring& name) const {
     }
 
     const bool sent = send_frame(pipe.get(), type, reply);
-    FlushFileBuffers(pipe.get());
+    // The client acknowledges consuming the complete response before disconnect.
+    // Avoid unbounded FlushFileBuffers waits on an unresponsive pipe reader.
+    std::uint8_t ack = 0;
+    const bool confirmed = sent &&
+        transfer_exact(pipe.get(), false, &ack, 1) && ack == 0x06;
     DisconnectNamedPipe(pipe.get());
-    return sent;
+    return confirmed;
 }
 
 bool query_named_pipe(const std::wstring& name, const std::string& prompt,
@@ -240,6 +247,10 @@ bool query_named_pipe(const std::wstring& name, const std::string& prompt,
     std::string text(info.length, '\0');
     if (!text.empty() &&
         !transfer_exact(pipe.get(), false, text.data(), text.size())) return false;
+    std::uint8_t ack = 0x06;
+    if (!transfer_exact(pipe.get(), true, &ack, 1)) {
+        return false;
+    }
     response.type = info.type;
     response.text = std::move(text);
     return true;
