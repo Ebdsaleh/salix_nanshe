@@ -9,6 +9,7 @@ if errorlevel 1 exit /b 2
 if /I "%NANSHE_ACTION%"=="status" goto :status
 if /I "%NANSHE_ACTION%"=="doctor" goto :doctor
 if /I "%NANSHE_ACTION%"=="pull" goto :pull
+if /I "%NANSHE_ACTION%"=="sync-model" goto :sync_model
 if /I "%NANSHE_ACTION%"=="configure" goto :configure
 if /I "%NANSHE_ACTION%"=="build" goto :build
 if /I "%NANSHE_ACTION%"=="tests" goto :tests
@@ -31,6 +32,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo   status     Repository SHA, branch and working-tree status (read-only)
  echo   doctor     Windows compiler, Ninja, CMake and CTest preflight
  echo   pull       Explicit clean-tree-only Git pull --ff-only
+ echo   sync-model Clean-tree fast-forward, print SHA, CPU model-full + all CTests, status
  echo   configure  Configure separate out\win-x64-Debug or Release build
  echo   build      Build the selected configuration
  echo   tests      CTest with discovery guard and retained output log
@@ -90,6 +92,22 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
      exit /b 3
  )
  git -C "%NANSHE_ROOT%" pull --ff-only
+ exit /b %ERRORLEVEL%
+
+
+:sync_model
+ rem Explicit opt-in workflow: no pulls from ordinary full/model-full.
+ rem The existing pull action rejects dirty trees and refuses rebases/resets.
+ rem Once pulled, redispatch to the current on-disk runner for build and tests.
+ call "%~f0" pull
+ if errorlevel 1 exit /b 1
+ git -C "%NANSHE_ROOT%" log -1 --oneline
+ if errorlevel 1 exit /b 1
+ call "%~dp0prepare-nanshe.bat"
+ if errorlevel 1 exit /b 1
+ call "%~f0" model-full
+ if errorlevel 1 exit /b 1
+ call "%~f0" status
  exit /b %ERRORLEVEL%
 
 :configure
