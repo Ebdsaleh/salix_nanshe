@@ -101,3 +101,13 @@ Windows pipe, or llama.cpp's KV cache. Review the separate
 [portable contract](CONVERSATION_HISTORY_V1.md) before designing a
 multi-turn coordinator, and require a native 59-case CPU-model test gate
 at the current source revision.
+
+## Model-free admission queue candidate
+
+The independent `InferenceDispatchQueue` source adds a bounded,
+mutex-protected admission queue, one in-flight lease, bounded waits,
+backpressure and drain/discard stop semantics. This is NOT a running
+inference worker and cannot interrupt a live llama.cpp decode; ownership
+and cooperative cancellation must be implemented and validated
+separately before any persistent Windows listener is promoted.
+See [dispatch queue contract](INFERENCE_DISPATCH_QUEUE_V1.md).

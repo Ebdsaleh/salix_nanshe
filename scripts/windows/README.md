@@ -253,3 +253,22 @@ The `active_model` one-shot Granite-over-pipe runtime test has separately
 passed on the user's machine with a private Local AppData configuration.
 That success does not validate the new history code or multi-turn
 conversational continuity.
+
+## Bounded inference dispatch source gate
+
+The current C++17 model-free admission queue adds 17 CTests to the
+existing native suites (nanshe.dispatch.*), bringing the expected
+CPU-only model-full total from 59 to **76** (ordinary full: **73**).
+All new cases passed a strict g++ portable precheck; source still
+requires ERIDU x64 MSVC acceptance. The dispatcher does not load a
+model, spawn a listener, use agent tools or retain session history.
+
+From the clean checkout in VS2022 x64 Developer CMD:
+
+```bat
+call scripts\windows\nanshe.bat sync-model
+```
+
+Require actual 76/76 CTests and zero failures. Preserve original
+RED/GREEN console logs. Do not chain a GGUF runtime probe to this
+queue-validation step. See `docs/INFERENCE_DISPATCH_QUEUE_V1.md`.

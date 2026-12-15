@@ -192,3 +192,14 @@ The new candidate expects **59/59 CPU model CTests**; its compiled result
 on ERIDU is not yet known. To validate it, use the established guarded
 `call scripts\windows\nanshe.bat sync-model` workflow. No additional
 model download, listener launch or agent permissions are needed.
+
+## Model-free dispatch queue candidate
+
+A new portable `InferenceDispatchQueue` models bounded job admission,
+FIFO ordering, one in-flight job, explicit backpressure, finite waits,
+queued-job cancellation and drain/discard shutdown. It does not own a
+model, inference thread, history, service or Windows listener. Seventeen
+new `nanshe.dispatch.*` CTests join the existing core suite. The last
+owner-native baseline is **59/59 CTests GREEN**; the new optional CPU
+candidate expects **76**, still requiring MSVC validation. See
+[dispatch queue contract](docs/INFERENCE_DISPATCH_QUEUE_V1.md).
