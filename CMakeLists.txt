@@ -37,6 +37,18 @@ if(WIN32)
     endif()
 endif()
 
+if(WIN32)
+    # Development-only process lifecycle: explicitly no model or agent execution.
+    add_executable(nanshe-dev-server src/platform/windows/NansheDevServerMain.cpp)
+    target_link_libraries(nanshe-dev-server PRIVATE nanshe_windows_pipe)
+    add_executable(nanshe-win-client src/platform/windows/NansheWinClientMain.cpp)
+    target_link_libraries(nanshe-win-client PRIVATE nanshe_windows_pipe)
+    if(MSVC)
+        target_compile_options(nanshe-dev-server PRIVATE /W4 /WX)
+        target_compile_options(nanshe-win-client PRIVATE /W4 /WX)
+    endif()
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
     add_subdirectory(tests)
