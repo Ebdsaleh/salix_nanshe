@@ -143,3 +143,23 @@ history are separate architectural risks, not a demonstrated crash cause.
 See [listener lessons](docs/OPENBSD_LISTENER_LESSONS.md). We will **not**
 revive an always-listening stateful daemon until lifecycle, worker ownership,
 cancellation and bounded history are explicitly designed and tested.
+
+## ERIDU one-command update and full CPU test run
+
+```bat
+call scripts\windows\nanshe.bat sync-model
+```
+
+After this launcher version has been pulled **once**, the `sync-model`
+command safely fast-forwards the clean checkout, displays the exact HEAD,
+re-prepares the environment, executes the existing `model-full` opt-in CPU
+build and all registered CTests, and reports final Git status. It never
+starts a model, permanent listener or agent service. `full` and
+`model-full` remain pull-free for controlled repeated tests.
+
+ERIDU owner-native evidence at `1eeddae` confirms the CPU model build
+and **47/47 CTests** PASS. This covers the three additional response-timeout
+tests and the model-loopback unavailable-model seam; a real GGUF-over-pipe
+exchange has **not** been performed yet. The `sync-model` shortcut must
+be separately native-checked. See [Windows tooling](scripts/windows/README.md)
+and [OpenBSD listener lessons](docs/OPENBSD_LISTENER_LESSONS.md).

@@ -172,3 +172,33 @@ yet native-tested. Preserve original RED/GREEN logs and do not reset/clean.
 Only after a genuine 47-test GREEN should the owner independently choose
 to run the opt-in local model-over-pipe pilot with the existing Granite GGUF.
 No CUDA installation, GGUF download, merge or cloud spend is required.
+
+## One-command developer workflow - 15 December 2026
+
+From the existing clean Nanshe checkout in the **VS2022 x64 Developer CMD**:
+
+```bat
+call scripts\windows\nanshe.bat sync-model
+```
+
+The explicit `sync-model` command reuses the existing guarded `pull`
+action (rejects a dirty checkout; uses `git pull --ff-only`), prints the
+exact new Git SHA, refreshes the Nanshe environment, calls the *existing*
+`model-full` configure/build/CTest pipeline, and finishes with `status`.
+It stops on the first failing command. It **does not** launch a GGUF or
+model-backed pipe, change branches, reset/clean the source, install CUDA,
+run agent tools or merge a PR.
+
+`nanshe full` is still the ordinary portable-core/transport build and
+tests with no implicit pull, while `nanshe model-full` runs the opt-in
+CPU llama.cpp build and the complete test suite in the separate model
+directory, also with no implicit pull. Neither command is silently changed.
+The existing CTest registrations own their categories; no duplicate test
+runners or re-registration were added just to create this shortcut.
+
+The native source `1eeddae` passed **47/47 CTests**, zero failures, on
+ERIDU at the prior validated checkpoint. The new `sync-model` command
+itself has not yet been invoked on ERIDU after this change. It is therefore
+a new, small batch-workflow acceptance gate, not a newly accepted native
+result. A real Granite named-pipe loopback remains a separate controlled
+runtime experiment.
