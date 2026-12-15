@@ -19,6 +19,7 @@ if /I "%NANSHE_ACTION%"=="run" goto :run
 if /I "%NANSHE_ACTION%"=="client" goto :client
 if /I "%NANSHE_ACTION%"=="model-full" goto :model_full
 if /I "%NANSHE_ACTION%"=="model-probe" goto :model_probe
+if /I "%NANSHE_ACTION%"=="model-chat" goto :model_chat
 if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo [NANSHE] ERROR: Unknown command "%NANSHE_ACTION%".
  goto :help_error
@@ -38,6 +39,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo   run        Not available: model-backed Windows daemon still pending
  echo   model-full  Explicit CPU llama.cpp build plus all CTests in separate build dir
  echo   model-probe Run single-turn GGUF completion: nanshe model-probe "MODEL.gguf" "prompt"
+ echo   model-chat  Granite 3.3 text-only instruction probe: nanshe model-chat "MODEL.gguf" "prompt"
  echo   coverage   Not wired yet: fails explicitly rather than claiming coverage
  echo Set NANSHE_ROOT if checkout is not in the expected ERIDU directory.
  echo Optional: NANSHE_CONFIG=Release, NANSHE_CUDA=ON, NANSHE_BUILD, NANSHE_LOG_DIR.
@@ -215,6 +217,28 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  )
  echo [NANSHE] LOCAL CPU GGUF raw-completion probe: no agents or service.
  "%NANSHE_MODEL_EXE%" "%~2" "%~3"
+ exit /b %ERRORLEVEL%
+
+
+:model_chat
+ if not exist "%NANSHE_MODEL_EXE%" (
+     echo [NANSHE] ERROR: Model probe binary missing. Run nanshe model-full.
+     exit /b 2
+ )
+ if "%~2"=="" (
+     echo [NANSHE] ERROR: Provide Granite 3.3 GGUF path and user text.
+     exit /b 2
+ )
+ if "%~3"=="" (
+     echo [NANSHE] ERROR: Provide a bounded chat input.
+     exit /b 2
+ )
+ if not exist "%~2" (
+     echo [NANSHE] ERROR: GGUF file does not exist: "%~2"
+     exit /b 2
+ )
+ echo [NANSHE] LOCAL CPU Granite 3.3 text-only chat; no tools or sessions.
+ "%NANSHE_MODEL_EXE%" --chat "%~2" "%~3"
  exit /b %ERRORLEVEL%
 
 :coverage

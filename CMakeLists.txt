@@ -124,6 +124,8 @@ if(NANSHE_ENABLE_LLAMA)
         if(BUILD_TESTING)
             add_test(NAME nanshe.llama.unavailable_model
                 COMMAND nanshe-model-probe --self-test-no-model)
+            add_test(NAME nanshe.llama.granite_template_conformance
+                COMMAND nanshe-model-probe --self-test-granite-template)
         endif()
     endif()
 endif()
