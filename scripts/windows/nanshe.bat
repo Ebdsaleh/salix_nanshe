@@ -85,10 +85,10 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
 :configure
  call "%~f0" doctor
  if errorlevel 1 exit /b 1
- echo [NANSHE] Configuring CPU/CUDA=%NANSHE_CUDA% in "%NANSHE_BUILD%".
- cmake -S "%NANSHE_ROOT%" -B "%NANSHE_BUILD%" -G Ninja -DCMAKE_BUILD_TYPE=%NANSHE_CONFIG% -DBUILD_SHARED_LIBS=OFF -DGGML_CUDA=%NANSHE_CUDA% -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF
+ echo [NANSHE] Configuring portable core and CTests ^(runtime OFF^) in "%NANSHE_BUILD%".
+ cmake -S "%NANSHE_ROOT%" -B "%NANSHE_BUILD%" -G Ninja -DCMAKE_BUILD_TYPE=%NANSHE_CONFIG% -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=ON -DNANSHE_BUILD_RUNTIME=OFF
  if errorlevel 1 (
-     echo [NANSHE] ERROR: CMake configure failed. Current OpenBSD-only source is not Windows-ready.
+     echo [NANSHE] ERROR: Portable core CMake configuration failed.
      exit /b 1
  )
  exit /b 0
@@ -133,7 +133,8 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
      echo [NANSHE] RED: CTest failed. See "%NANSHE_TEST_LOG%"
      exit /b 1
  )
- echo [NANSHE] GREEN: CTest completed. See "%NANSHE_TEST_LOG%"
+ echo [NANSHE] GREEN: Portable core CTest completed; Windows daemon still not implemented.
+ echo [NANSHE] Test log: "%NANSHE_TEST_LOG%"
  exit /b 0
 
 :full
