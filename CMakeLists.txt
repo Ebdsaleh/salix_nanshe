@@ -63,25 +63,58 @@ if(CMAKE_SYSTEM_NAME STREQUAL "OpenBSD")
 endif()
 option(NANSHE_BUILD_RUNTIME "Build the existing OpenBSD daemon and CLI" ${_nanshe_runtime_default})
 
-if(NANSHE_BUILD_RUNTIME)
-    if(NOT CMAKE_SYSTEM_NAME STREQUAL "OpenBSD")
-        message(FATAL_ERROR
-            "NANSHE_BUILD_RUNTIME currently supports OpenBSD only. "
-            "Windows daemon/transport is not yet implemented; use "
-            "-DNANSHE_BUILD_RUNTIME=OFF for portable core and CTests.")
-    endif()
+# Explicitly opt in to the substantial llama.cpp build on Windows.
+# This option is OFF for ordinary transport/core builds and requires no model.
+option(NANSHE_ENABLE_LLAMA "Build optional local CPU GGUF probe" OFF)
 
+if(NANSHE_BUILD_RUNTIME AND NOT CMAKE_SYSTEM_NAME STREQUAL "OpenBSD")
+    message(FATAL_ERROR
+        "NANSHE_BUILD_RUNTIME currently supports OpenBSD only. "
+        "Use NANSHE_ENABLE_LLAMA=ON for the optional Windows model probe.")
+endif()
+
+if(NANSHE_BUILD_RUNTIME OR NANSHE_ENABLE_LLAMA)
+    # Minimal, pinned source build. Do not inherit third-party fatal warnings.
+    set(BUILD_SHARED_LIBS OFF)
     set(LLAMA_BUILD_TESTS OFF)
     set(LLAMA_BUILD_TOOLS OFF)
     set(LLAMA_BUILD_EXAMPLES OFF)
     set(LLAMA_BUILD_SERVER OFF)
     set(LLAMA_BUILD_COMMON OFF)
     set(LLAMA_TOOLS_INSTALL OFF)
-
+    set(LLAMA_OPENSSL OFF)
+    set(LLAMA_FATAL_WARNINGS OFF)
+    set(GGML_FATAL_WARNINGS OFF)
     add_subdirectory(vendor/llama-cpp EXCLUDE_FROM_ALL)
+endif()
+
+if(NANSHE_BUILD_RUNTIME)
     add_subdirectory(src/daemon)
     add_subdirectory(src/client)
 endif()
 
+if(NANSHE_ENABLE_LLAMA)
+    add_library(nanshe_llama_engine STATIC src/engine/llama/Llama_Engine.cpp)
+    target_include_directories(nanshe_llama_engine PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_features(nanshe_llama_engine PUBLIC cxx_std_17)
+    target_link_libraries(nanshe_llama_engine PUBLIC nanshe_core PRIVATE llama)
+    if(MSVC)
+        target_compile_options(nanshe_llama_engine PRIVATE /W4 /WX)
+    endif()
+
+    if(WIN32)
+        add_executable(nanshe-model-probe
+            src/platform/windows/NansheModelProbeMain.cpp)
+        target_link_libraries(nanshe-model-probe PRIVATE nanshe_llama_engine)
+        target_compile_options(nanshe-model-probe PRIVATE /W4 /WX)
+        if(BUILD_TESTING)
+            add_test(NAME nanshe.llama.unavailable_model
+                COMMAND nanshe-model-probe --self-test-no-model)
+        endif()
+    endif()
+endif()
+
 message(STATUS "Nanshe runtime enabled: ${NANSHE_BUILD_RUNTIME}")
 message(STATUS "Nanshe CTest enabled: ${BUILD_TESTING}")
+message(STATUS "Nanshe optional llama.cpp probe: ${NANSHE_ENABLE_LLAMA}")
