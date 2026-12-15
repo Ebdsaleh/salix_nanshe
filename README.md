@@ -175,3 +175,20 @@ private file. No model path is baked into this public repository.
 See [Windows tooling](scripts/windows/README.md) for configuration and
 privacy restrictions. `sync-model` continues to run the complete
 CPU build and CTests without loading a GGUF.
+
+## Next architecture gate - bounded model-free history
+
+A source-only C++17 `ConversationHistory` primitive now stores
+alternating user/assistant messages with strict byte/turn caps, oldest
+**complete-pair** eviction, UTF-8 validation, and transactional failure.
+It does **not** connect to the working one-shot Granite-over-Windows-pipe
+probe, model KV cache, or a persistent listener. Twelve portable
+`nanshe.history.*` regression CTests are registered in the existing core
+suite; see [history contract](docs/CONVERSATION_HISTORY_V1.md).
+
+The accepted native CPU baseline is **47/47** at source `b61b66c`,
+and one real local `active_model` pipe request succeeded at `7d5fc90`.
+The new candidate expects **59/59 CPU model CTests**; its compiled result
+on ERIDU is not yet known. To validate it, use the established guarded
+`call scripts\windows\nanshe.bat sync-model` workflow. No additional
+model download, listener launch or agent permissions are needed.

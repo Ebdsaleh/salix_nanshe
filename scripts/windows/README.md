@@ -238,3 +238,18 @@ The model-alias workflow is new source-only functionality; it needs
 a real ERIDU Developer CMD check before claiming native success. Historical
 commits retain their original content; removing a path from current source
 doesn't rewrite previously published Git history.
+
+## Conversation-history contract (new source candidate)
+
+The existing guarded `sync-model` command also picks up twelve
+`nanshe.history.*` CTests in the portable core test suite. The new
+expected CPU-model total is **59**, comprising the previous accepted 47
+plus twelve bounded history contracts. The `ConversationHistory` object
+does not start or connect to a model, Windows named pipe, session database
+or persistent listener. Native ERIDU validation remains pending; see
+`docs/CONVERSATION_HISTORY_V1.md`.
+
+The `active_model` one-shot Granite-over-pipe runtime test has separately
+passed on the user's machine with a private Local AppData configuration.
+That success does not validate the new history code or multi-turn
+conversational continuity.

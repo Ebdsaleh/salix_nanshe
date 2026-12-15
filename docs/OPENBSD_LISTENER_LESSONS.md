@@ -91,3 +91,13 @@ stop wakeup and backpressure. Future tests must cover two-turn and three-turn
 context, disconnect during inference, stalled clients, concurrent requests,
 shutdown while busy and model-failure cleanup. No unbounded `while(true)`
 accept/decode coupling is permitted.
+
+## History v1 checkpoint (not a listener)
+
+A distinct `ConversationHistory` pure-core component now models
+alternating, bounded user/assistant messages with atomic append semantics
+and complete-pair eviction. It is not wired to OpenBSD `kqueue`, the
+Windows pipe, or llama.cpp's KV cache. Review the separate
+[portable contract](CONVERSATION_HISTORY_V1.md) before designing a
+multi-turn coordinator, and require a native 59-case CPU-model test gate
+at the current source revision.
