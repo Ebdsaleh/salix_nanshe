@@ -1,0 +1,34 @@
+#ifndef SALIX_NANSHE_GRANITE33_TEXT_CHAT_H
+#define SALIX_NANSHE_GRANITE33_TEXT_CHAT_H
+
+#include <cstddef>
+#include <string>
+#include <string_view>
+
+namespace nanshe::engine::llama::chat {
+
+// Intentionally narrow: Granite 3.3 text-only, one user message, no tools,
+// documents, citations, thinking controls, or arbitrary Jinja execution.
+constexpr std::size_t MaxUserBytes = 1024;
+constexpr std::size_t MaxSystemBytes = 512;
+constexpr std::size_t MaxFormattedBytes = 2048;
+
+inline constexpr std::string_view DefaultSystem =
+    "You are Nanshe, a local experimental assistant. Answer clearly and "
+    "accurately. You have no tools or access to external services.";
+
+// Fail closed when the loaded GGUF is not the Granite 3.3 text profile.
+bool supports_granite33_text_profile(
+    std::string_view architecture,
+    std::string_view basename,
+    std::string_view model_chat_template) noexcept;
+
+// Emits a fixed versioned text-only subset of Granite 3.x formatting.
+// System text is explicitly supplied, not generated from Jinja timestamps.
+bool format_single_user_turn(
+    std::string_view system,
+    std::string_view user,
+    std::string& result);
+
+} // namespace nanshe::engine::llama::chat
+#endif
