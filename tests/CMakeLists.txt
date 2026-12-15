@@ -116,3 +116,29 @@ foreach(scenario IN ITEMS
     add_test(NAME "nanshe.granite_format.${scenario}"
         COMMAND nanshe_granite_format_test "${scenario}")
 endforeach()
+
+# Portable bounded conversation history contracts. No GGUF or OS listener.
+add_executable(nanshe_history_contract_test ConversationHistory.test.cpp)
+target_link_libraries(nanshe_history_contract_test PRIVATE nanshe_core)
+if(MSVC)
+    target_compile_options(nanshe_history_contract_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_history_contract_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    first_pair
+    three_turns
+    pending_reject
+    assistant_without_user
+    discard_pending
+    pair_eviction
+    byte_eviction
+    failure_atomic
+    utf8_valid
+    utf8_invalid
+    reset_isolation
+    bad_limits
+)
+    add_test(NAME "nanshe.history.${scenario}"
+        COMMAND nanshe_history_contract_test "${scenario}")
+endforeach()
