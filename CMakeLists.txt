@@ -119,7 +119,9 @@ if(NANSHE_ENABLE_LLAMA)
     if(WIN32)
         add_executable(nanshe-model-probe
             src/platform/windows/NansheModelProbeMain.cpp)
-        target_link_libraries(nanshe-model-probe PRIVATE nanshe_llama_engine)
+        # The probe directly includes llama.h for the offline template test;
+        # link the pinned llama target explicitly to inherit its PUBLIC includes.
+        target_link_libraries(nanshe-model-probe PRIVATE nanshe_llama_engine llama)
         target_compile_options(nanshe-model-probe PRIVATE /W4 /WX)
         if(BUILD_TESTING)
             add_test(NAME nanshe.llama.unavailable_model
