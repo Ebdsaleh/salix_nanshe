@@ -2,7 +2,14 @@
 
 Experimental C++17 local inference service and planned local-first chatbot/agent network.
 
-**Portability checkpoint (2026-12-15):** The existing model-serving daemon and CLI are OpenBSD-specific. The portable core, framing, Windows named-pipe library, and two additional regressions passed **28/28 native MSVC CTests** on ERIDU at source `44de664`. ERIDU subsequently verified **31/31 native CTests** at `2072eb4`, including three real two-process smoke tests. The next candidate adds a separate, opt-in **CPU-only llama.cpp/GGUF single-turn probe**. It is NOT yet built or exercised on Windows. This is **not yet a working Windows chatbot, daemon or GPU inference build**.
+**Windows status (2026-12-15):** The portable core, named-pipe transport,
+two-process DEV demonstrator and opt-in llama.cpp CPU backend have been built
+and tested on ERIDU. The model build passed **32/32 native CTests** at
+`82920d7`, and an owner-supplied Granite 3.3 2B Q4_K_M GGUF produced a real
+single-turn raw text completion on the CPU. The NEW Granite instruction-chat
+candidate adds a guarded text-only profile and tests, but has **NOT YET**
+passed native validation. This is not a production Windows chatbot or agent
+network.
 
 ## ERIDU / Windows x64 Developer CMD
 
@@ -31,7 +38,7 @@ cmake --build out\win-x64-Debug --parallel 4
 ctest --test-dir out\win-x64-Debug --output-on-failure
 ```
 
-ERIDU native core validation at `f1085a0` is GREEN: CMake configure/build and 8/8 CTests, zero failures. ERIDU native CMake/configure, MSVC build (6 Ninja steps) and **28/28 CTests** PASSED on `44de664`, zero failures. ERIDU also configured and built the DEV console executables and passed 31/31 CTests at `2072eb4`. Only the opt-in model probe remains unverified and is not part of this normal build. Portable simulation or Linux tests cannot replace that gate. `NANSHE_BUILD_RUNTIME=ON` is currently supported only on OpenBSD, where the vendor's `llama` CMake target is linked to the original daemon; Windows deliberately fails configuration if this is requested. The user-supplied model/llama inference path has not been validated by this checkpoint. CUDA/RTX work and agent orchestration are subsequent milestones.
+ERIDU confirmed the normal Windows DEV workflow at 31/31 native CTests (source `2072eb4`). The opt-in llama.cpp CPU build later passed 32/32 native CTests (source `82920d7`). One actual owner-supplied Granite GGUF raw-generation probe succeeded at that source. The new instruction-formatting candidate is not yet MSVC-tested; see the latest checkpoint below. Portable simulation or Linux tests cannot replace that gate. `NANSHE_BUILD_RUNTIME=ON` is currently supported only on OpenBSD, where the vendor's `llama` CMake target is linked to the original daemon; Windows deliberately fails configuration if this is requested. The user-supplied model/llama inference path has not been validated by this checkpoint. CUDA/RTX work and agent orchestration are subsequent milestones.
 
 ## Architecture
 
@@ -68,7 +75,7 @@ For automated smoke coverage, the server supports `--once --pipe LOCAL_PIPE_NAME
 
 ## Optional local model probe (new candidate; not yet Windows-validated)
 
-**This is the first opt-in llama.cpp build.** It does not run under `nanshe full`,
+**The CPU llama.cpp compiler and raw-model runtime baselines are accepted.** It does not run under `nanshe full`,
 does not download a model, does not use CUDA and does not start a service.
 For an isolated CPU build and its CTests on ERIDU use:
 
@@ -77,11 +84,10 @@ call scripts\windows\nanshe.bat model-full
 ```
 
 The model build is separate: `out\win-x64-Debug-llama`. It should register
-**32 CTests** on Windows (31 existing + `nanshe.llama.unavailable_model`).
+**43 CTests** on Windows for the NEW candidate (31 established + 10 pure Granite formatting + the no-model test + a pinned-template equivalence test).
 The extra test exercises error behavior without loading any model; it cannot
 prove that a valid GGUF loads or produces correct completions. It also
-compiles the pinned vendored llama.cpp source in CPU-only mode. Model build
-source has not yet passed MSVC compilation.
+compiles the pinned vendored llama.cpp source in CPU-only mode. The prior `82920d7` CPU model build passed MSVC and 32/32 CTests; **the new 43-test chat-format candidate has not yet been validated**.
 
 Only after the build is validated, use an **owner-supplied local GGUF**:
 
@@ -95,3 +101,27 @@ uses greedy raw continuation, **not a chat template**. Model-backed quality,
 GPU fallback, chat sessions and tool execution are subsequent gates. Do not
 treat raw completion as the finished chatbot or agent network. No cloud
 spending or privileged operations.
+
+## Granite 3.3 text-only instruction mode (development candidate)
+
+The previous `model-probe` command remains an unmodified raw-completion
+path. A separate opt-in `model-chat` command uses the user-provided local
+Granite 3.3 2B GGUF with a **fixed explicit system message** and one user
+turn. It verifies the model identifies as architecture `granite` and basename
+`granite-3.3`, validates the GGUF has Granite role delimiters, and checks
+its fixed no-tools encoding byte-for-byte against the **pinned llama.cpp
+`granite` formatter**. It will report an error on an unsupported model or
+unexpected profile. Input control token markers are deliberately rejected
+because the formatted prompt must tokenize real special tokens.
+
+The optional model build must first pass **43/43 native CTests**. The separate
+normal no-model build should register **41**. After the model gate, run:
+
+```bat
+call scripts\windows\nanshe.bat model-chat "C:\path\to\trusted-granite-3.3.gguf" "Hello, please introduce yourself."
+```
+
+This is CPU-only single-turn text chat: **no arbitrary Jinja**, no tool calls,
+no documents/citations/reasoning controls, no conversation state, no streaming,
+and no Windows model-backed daemon. The source of truth for this narrow profile
+is [the Granite 3.3 text-chat contract](docs/GRANITE33_TEXT_CHAT.md).

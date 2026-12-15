@@ -59,3 +59,12 @@ The DEV server now accepts `--once` and optional `--pipe` in addition to its Ctr
 ## Opt-in CPU-only inference seam
 
 The existing local named-pipe transport remains a fake-engine DEV-only demo. An entirely separate `NANSHE_ENABLE_LLAMA` build path compiles the pinned vendored llama.cpp and a one-shot `nanshe-model-probe`, with no network listener or agent tools. This is NOT yet wired into the Windows named-pipe server. A bounded raw prompt uses a fresh KV state per call, a 2048-token context and up to 128 greedy output tokens. This must pass MSVC compile and GGUF runtime validation separately; `nanshe full` keeps the existing 31-CTest baseline untouched.
+
+## Granite 3.3 instruction-format development boundary
+
+A separate single-turn CPU-only model `model-chat` probe is now being
+developed. It is NOT wired into the named-pipe library or the DEV fake echo
+server. It uses a fixed system message, a bounded user prompt, explicit
+metadata validation and the pinned llama.cpp Granite text-only template.
+See `docs/GRANITE33_TEXT_CHAT.md`; no tool execution or model-backed
+persistent daemon is enabled by this change.

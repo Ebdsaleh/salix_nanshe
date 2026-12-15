@@ -91,3 +91,34 @@ call scripts\windows\nanshe.bat status
 The build is incremental and stays in the isolated `out\win-x64-Debug-llama`
 directory; no reset, clean, toolchain installation or model download is needed.
 Save the original console and test logs even if compilation fails again.
+
+## 15 December 2026 - Granite 3.3 chat formatting candidate
+
+Accepted source `82920d7`: real CPU-only `model-full` 32/32 CTests GREEN,
+and a successful raw GGUF generation on the ERIDU Intel CPU. The current
+candidate adds `nanshe_granite_text_chat` (vendor-independent), 10 format
+contracts, and one additional offline llama.cpp formatter equivalence CTest.
+
+Expected new registration: **41 normal CTests**, **43 model CTests**. This
+candidate has no native ERIDU validation yet. It does not require CUDA or a
+model to build; a trusted compatible Granite GGUF is needed only for the
+separate runtime instruction test. Use:
+
+```bat
+git pull --ff-only
+git log -1 --oneline
+call scripts\windows\prepare-nanshe.bat
+call scripts\windows\nanshe.bat model-full
+call scripts\windows\nanshe.bat status
+```
+
+If the full **43/43** gate passes, the separate opt-in instruction test is:
+
+```bat
+call scripts\windows\nanshe.bat model-chat "C:\Users\Developer.ERIDU\repos\AI\LLM\Granite\ibm-granite_granite-3.3-2b-instruct-Q4_K_M.gguf" "Hello, please introduce yourself."
+```
+
+`model-probe` stays raw and unchanged. `model-chat` is an explicitly
+limited single-user-turn, no-tools Granite 3.3 feature, not a persistent
+chat service. Unsupported models/templates fail without fallback. Save
+original RED/GREEN logs and do not clean/reset the checkout.
