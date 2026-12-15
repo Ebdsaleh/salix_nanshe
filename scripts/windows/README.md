@@ -122,3 +122,27 @@ call scripts\windows\nanshe.bat model-chat "C:\Users\Developer.ERIDU\repos\AI\LL
 limited single-user-turn, no-tools Granite 3.3 feature, not a persistent
 chat service. Unsupported models/templates fail without fallback. Save
 original RED/GREEN logs and do not clean/reset the checkout.
+
+## 15 December 2026 - Granite chat model-probe include path RED
+
+At tested source `9976f87`, owner-native ERIDU MSVC configuration passed but
+`nanshe model-full` failed compiling `src/platform/windows/NansheModelProbeMain.cpp`
+with `fatal error C1083: Cannot open include file: 'llama.h'`.
+This is NOT a missing CUDA toolkit or GGUF model. The probe now uses the
+llama.cpp public API directly for an offline template-conformance CTest,
+while its CMake target only linked the Nanshe adapter library, whose llama
+dependency is PRIVATE. Consequently the probe did not inherit the vendored
+public header include directories.
+
+Source commit `ce426a9` fixes this minimally by explicitly linking the
+`nanshe-model-probe` target to the pinned `llama` target as well.
+The new source is NOT yet MSVC validated. Further compiler or test failures
+may be uncovered once this error is corrected.
+
+Retest on ERIDU from the existing clean test checkout with
+`git pull --ff-only`, `git log -1 --oneline`,
+`call scripts\windows\prepare-nanshe.bat`, and
+`call scripts\windows\nanshe.bat model-full`. Expect 43 CTests only if
+the model build succeeds. Run `nanshe model-chat` with the existing
+local Granite GGUF only after a 43/43 pass, preserve all original output,
+and do not clean/reset or install anything.
