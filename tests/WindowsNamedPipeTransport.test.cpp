@@ -4,6 +4,8 @@
 #include <platform/windows/WindowsNamedPipeTransport.h>
 
 #include <cstddef>
+#include <chrono>
+#include <thread>
 #include <future>
 #include <iostream>
 #include <stdexcept>
@@ -23,12 +25,14 @@ struct FakeEngine final : IEngine {
     std::string response = "mock response";
     int calls = 0;
     bool throws = false;
+    std::chrono::milliseconds delay{0};
 
     bool load_model_asset(const std::string&) override { return true; }
     void unload_model_asset() override {}
     std::string predict_next_sequence(const std::string& prompt) override {
         ++calls;
         seen = prompt;
+        if (delay.count() > 0) std::this_thread::sleep_for(delay);
         if (throws) throw std::runtime_error("sensitive internal failure");
         return response;
     }
@@ -43,6 +47,18 @@ void require(bool ok, const char* message) {
 void test(const std::string& name) {
     FakeEngine fake;
     NamedPipeServer server(fake);
+
+    if (name == "invalid_timeout") {
+        PipeResponse answer{};
+        require(!query_named_pipe(nanshe::platform::windows::DefaultPipeName,
+                                  "prompt", answer, 0),
+                "zero response timeout accepted");
+        require(!query_named_pipe(nanshe::platform::windows::DefaultPipeName,
+                                  "prompt", answer, 120001),
+                "unbounded response timeout accepted");
+        require(fake.calls == 0, "invalid timeout invoked engine");
+        return;
+    }
 
     if (name == "reject_remote_name") {
         require(!server.serve_once(LR"(\\somehost\pipe\salix-nanshe-v1)"),
@@ -61,6 +77,9 @@ void test(const std::string& name) {
         return;
     }
 
+    if (name == "slow_response_custom" || name == "short_response_timeout") {
+        fake.delay = std::chrono::milliseconds(250);
+    }
     if (name == "backend_failure") fake.throws = true;
     if (name == "response_too_large") {
         fake.response.assign(static_cast<std::size_t>(MaxResponseBytes) + 1U, 'x');
@@ -102,13 +121,24 @@ void test(const std::string& name) {
         ? std::string{} : (name == "exact_limit")
         ? std::string(MaxPromptBytes, 'p') : std::string("hello");
     PipeResponse answer{};
-    const bool client_ok = query_named_pipe(pipe_name, prompt, answer);
+    const std::uint32_t timeout_ms =
+        name == "short_response_timeout" ? 50U :
+        name == "slow_response_custom" ? 2000U : 5000U;
+    const bool client_ok = query_named_pipe(pipe_name, prompt, answer, timeout_ms);
     const bool server_ok = server_future.get();
+
+    if (name == "short_response_timeout") {
+        require(!client_ok, "response wait timeout was ignored");
+        require(fake.calls == 1 && fake.seen == prompt,
+                "timeout did not exercise live backend");
+        return;
+    }
 
     require(client_ok, "named-pipe client operation failed");
     require(server_ok, "named-pipe server operation failed");
 
-    if (name == "forward" || name == "exact_limit") {
+    if (name == "forward" || name == "exact_limit" ||
+        name == "slow_response_custom") {
         require(answer.type == FrameType::Response, "expected response frame");
         require(answer.text == "mock response", "response content changed");
         require(fake.calls == 1 && fake.seen == prompt, "engine was not called correctly");

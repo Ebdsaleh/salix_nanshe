@@ -65,6 +65,9 @@ if(WIN32)
         reject_remote_name
         oversize_client
         two_requests
+        invalid_timeout
+        slow_response_custom
+        short_response_timeout
     )
         add_test(NAME "nanshe.windows_pipe.${scenario}"
             COMMAND nanshe_windows_pipe_test "${scenario}")
