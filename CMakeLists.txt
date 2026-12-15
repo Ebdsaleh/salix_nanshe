@@ -9,6 +9,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # Keep warnings local: do not turn third-party llama.cpp warnings into app errors.
 add_library(nanshe_core STATIC
     src/core/PromptRequestProcessor.cpp
+    src/transport/FrameProtocol.cpp
 )
 target_include_directories(nanshe_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"

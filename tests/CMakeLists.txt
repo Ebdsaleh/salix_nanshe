@@ -23,3 +23,29 @@ foreach(scenario IN ITEMS
     add_test(NAME "nanshe.core.${scenario}"
         COMMAND nanshe_core_contract_test "${scenario}")
 endforeach()
+
+# Pure framing contracts: independent of Windows, sockets and the model.
+add_executable(nanshe_frame_contract_test FrameProtocol.test.cpp)
+target_link_libraries(nanshe_frame_contract_test PRIVATE nanshe_core)
+if(MSVC)
+    target_compile_options(nanshe_frame_contract_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_frame_contract_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    round_trip
+    wire_layout
+    unknown_type
+    oversized_request
+    oversized_reply
+    boundary_request
+    boundary_reply
+    version_mismatch
+    magic_mismatch
+    type_mismatch
+    zero_length
+    output_unchanged_on_error
+)
+    add_test(NAME "nanshe.frame.${scenario}"
+        COMMAND nanshe_frame_contract_test "${scenario}")
+endforeach()
