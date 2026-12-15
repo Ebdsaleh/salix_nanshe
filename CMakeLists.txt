@@ -1,34 +1,59 @@
-# salix_nanshe/CMakeLists.txt <project_root>
 cmake_minimum_required(VERSION 3.15)
 project(salix_nanshe LANGUAGES C CXX)
 
-# Strict Mode: Treat warnings as errors
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# Keep warnings local: do not turn third-party llama.cpp warnings into app errors.
+add_library(nanshe_core STATIC
+    src/core/PromptRequestProcessor.cpp
+)
+target_include_directories(nanshe_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+target_compile_features(nanshe_core PUBLIC cxx_std_17)
 
 if(MSVC)
-    add_compile_options(/W4 /WX)
+    target_compile_options(nanshe_core PRIVATE /W4 /WX)
 else()
-    add_compile_options(-Wall -Wextra -Wpedantic -Werror)
+    target_compile_options(nanshe_core PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 
+include(CTest)
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+endif()
 
+# The current production daemon and CLI are OpenBSD-specific. Windows builds
+# intentionally compile the portable core and real CTests, not a fake daemon.
+# Runtime support must be enabled after a genuine Windows transport exists.
+set(_nanshe_runtime_default OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "OpenBSD")
+    set(_nanshe_runtime_default ON)
+endif()
+option(NANSHE_BUILD_RUNTIME "Build the existing OpenBSD daemon and CLI" ${_nanshe_runtime_default})
 
-# Global Includes -
-# We tell CMake that 'src' is a root for headers
-include_directories("${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(NANSHE_BUILD_RUNTIME)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "OpenBSD")
+        message(FATAL_ERROR
+            "NANSHE_BUILD_RUNTIME currently supports OpenBSD only. "
+            "Windows daemon/transport is not yet implemented; use "
+            "-DNANSHE_BUILD_RUNTIME=OFF for portable core and CTests.")
+    endif()
 
-# Vendor paths
-set(LLAMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/llama-cpp")
-set(LLAMA_BUILD_DIR "${LLAMA_DIR}/build")
-include_directories("${LLAMA_DIR}/include")
-include_directories("${LLAMA_DIR}/ggml/include")  # Add this line
-include_directories("${LLAMA_DIR}/common")
+    set(LLAMA_BUILD_TESTS OFF)
+    set(LLAMA_BUILD_TOOLS OFF)
+    set(LLAMA_BUILD_EXAMPLES OFF)
+    set(LLAMA_BUILD_SERVER OFF)
+    set(LLAMA_BUILD_COMMON OFF)
+    set(LLAMA_TOOLS_INSTALL OFF)
 
-# Descend into the source tree
-add_subdirectory(src/daemon)
-add_subdirectory(src/client)
-# add_subdirectory(src/engine) # Uncomment when ready to build the engine bridge
+    add_subdirectory(vendor/llama-cpp EXCLUDE_FROM_ALL)
+    add_subdirectory(src/daemon)
+    add_subdirectory(src/client)
+endif()
 
+message(STATUS "Nanshe runtime enabled: ${NANSHE_BUILD_RUNTIME}")
+message(STATUS "Nanshe CTest enabled: ${BUILD_TESTING}")
