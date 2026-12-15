@@ -125,3 +125,21 @@ This is CPU-only single-turn text chat: **no arbitrary Jinja**, no tool calls,
 no documents/citations/reasoning controls, no conversation state, no streaming,
 and no Windows model-backed daemon. The source of truth for this narrow profile
 is [the Granite 3.3 text-chat contract](docs/GRANITE33_TEXT_CHAT.md).
+
+## First real model-over-pipe pilot (source candidate)
+
+The last accepted native source `3de4aeb` passed 43/43 model CTests and one
+actual Granite text-only chat completion. The new candidate adds three
+response-timeout transport regression cases and a separate, opt-in
+`nanshe-model-loopback` executable that sends one Granite request through a
+real local Windows named pipe on a single background thread, then exits.
+This does not create persistent conversational memory or a Windows service.
+The normal build should register **44** tests; the CPU model build should
+register **47**. No new MSVC test or live model-over-pipe proof is claimed.
+
+The OpenBSD daemon's indefinite event loop, blocking inference on the
+acceptance thread, lack of full read/write framing and missing conversation
+history are separate architectural risks, not a demonstrated crash cause.
+See [listener lessons](docs/OPENBSD_LISTENER_LESSONS.md). We will **not**
+revive an always-listening stateful daemon until lifecycle, worker ownership,
+cancellation and bounded history are explicitly designed and tested.

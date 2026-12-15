@@ -68,3 +68,15 @@ server. It uses a fixed system message, a bounded user prompt, explicit
 metadata validation and the pinned llama.cpp Granite text-only template.
 See `docs/GRANITE33_TEXT_CHAT.md`; no tool execution or model-backed
 persistent daemon is enabled by this change.
+
+## OpenBSD failure boundary and one-shot Granite pilot
+
+The OpenBSD historical event loop and its risks have been reviewed in
+[OpenBSD listener lessons](OPENBSD_LISTENER_LESSONS.md). No specific historical
+crash root cause is verified. The new `nanshe-model-loopback` runs **one**
+request through a genuine Windows pipe and exits; it is neither a stateful
+listener nor a production service. A client may wait at most 120 seconds for
+a response header; the model's inference itself has no cancellation deadline,
+and the program can still wait on its model thread after client timeout. Do
+not run it unattended or with privileged tools. New model tests are pending
+ERIDU acceptance.

@@ -146,3 +146,29 @@ Retest on ERIDU from the existing clean test checkout with
 the model build succeeds. Run `nanshe model-chat` with the existing
 local Granite GGUF only after a 43/43 pass, preserve all original output,
 and do not clean/reset or install anything.
+
+## Model-over-pipe one-shot acceptance gate (not persistent listener)
+
+The current candidate adds `nanshe model-loopback`, a single-process,
+**one request only** real named-pipe exchange using a loaded Granite 3.3
+model and an extended, capped client response-header wait. The server model
+thread is joined, but inference itself is not cancellable; do not call this
+an always-on service or run it unattended. The original OpenBSD listener
+had no reliable service stop and performed generation on its acceptance
+thread. See `docs/OPENBSD_LISTENER_LESSONS.md` for the separation design.
+
+First run **only** the CPU compilation and full CTest gate:
+
+```bat
+git pull --ff-only &&^
+git log -1 --oneline &&^
+call scripts\windows\prepare-nanshe.bat &&^
+call scripts\windows\nanshe.bat model-full &&^
+call scripts\windows\nanshe.bat status
+```
+
+The new expected result is **47/47 CTests** (44 in the no-model build), not
+yet native-tested. Preserve original RED/GREEN logs and do not reset/clean.
+Only after a genuine 47-test GREEN should the owner independently choose
+to run the opt-in local model-over-pipe pilot with the existing Granite GGUF.
+No CUDA installation, GGUF download, merge or cloud spend is required.
