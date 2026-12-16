@@ -276,6 +276,10 @@ if(NANSHE_ENABLE_LLAMA)
             nanshe_web_research_core)
         target_compile_options(nanshe-model-pipe PRIVATE /W4 /WX)
         if(BUILD_TESTING)
+            add_test(NAME nanshe.model_pipe.cpu_profile_contract
+                COMMAND nanshe-model-pipe --self-test-profile)
+            set_tests_properties(nanshe.model_pipe.cpu_profile_contract
+                PROPERTIES TIMEOUT 10)
             add_test(NAME nanshe.model_pipe.synthetic_worker_contract
                 COMMAND nanshe-model-pipe --self-test)
             set_tests_properties(nanshe.model_pipe.synthetic_worker_contract
