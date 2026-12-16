@@ -116,7 +116,8 @@ void write_excerpt_line(std::size_t number, std::string_view line,
 
 int read_excerpt(const std::wstring& allowed_root, const std::wstring& rel,
                  const std::wstring* literal, std::ostream& out,
-                 std::size_t max_matches, std::size_t columns) {
+                 std::size_t max_matches, std::size_t columns,
+                 std::size_t following_lines) {
     if (allowed_root.empty() || allowed_root.size() > 4096 || !relative_ok(rel) ||
         (literal && !literal_query_ok(*literal)))
         return 2;
@@ -169,6 +170,7 @@ int read_excerpt(const std::wstring& allowed_root, const std::wstring& rel,
               << " (bytes=" << data.size() << ")\n";
     if (literal) out << "FIND literal=" << needle << '\n';
     std::size_t line_no = 0, cursor = 0, matched = 0;
+    std::size_t remaining_context_lines = 0;
     bool truncated_matches = false;
     while (cursor < data.size()) {
         const auto end = data.find('\n', cursor);
@@ -178,13 +180,20 @@ int read_excerpt(const std::wstring& allowed_root, const std::wstring& rel,
         if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
         ++line_no;
         if (!literal && line_no > MaxLines) break;
-        if (!literal || line.find(needle) != std::string_view::npos) {
+        if (literal && remaining_context_lines != 0) {
+            // Include adjacent source implementation lines without making
+            // them separate search hits. This is still the same validated
+            // file HANDLE and the same bounded, line-cited text.
+            write_excerpt_line(line_no, line, out, columns);
+            --remaining_context_lines;
+        } else if (!literal || line.find(needle) != std::string_view::npos) {
             if (literal && matched >= max_matches) {
                 truncated_matches = true;
                 break;
             }
             write_excerpt_line(line_no, line, out, columns);
             ++matched;
+            if (literal) remaining_context_lines = following_lines;
         }
         if (end == std::string::npos) { cursor = data.size(); break; }
         cursor = end + 1;
@@ -205,7 +214,7 @@ namespace nanshe::platform::windows {
 
 int print_local_excerpt(const std::wstring& root, const std::wstring& rel,
                         const std::wstring* literal, std::ostream& output) {
-    return read_excerpt(root, rel, literal, output, MaxMatches, MaxColumns);
+    return read_excerpt(root, rel, literal, output, MaxMatches, MaxColumns, 0);
 }
 
 LocalEvidence collect_local_evidence(const std::wstring& root,
@@ -215,9 +224,25 @@ LocalEvidence collect_local_evidence(const std::wstring& root,
     // A narrower, source-preserving excerpt prevents two long lines from
     // exceeding the 700-byte model grounding budget. The standalone
     // read-file/find-file CLI still displays up to 240 bytes per line.
-    constexpr std::size_t ModelColumns = 144;
+    // Code symbols benefit from the implementation around the matching
+    // signature. Four short, numbered lines (the match + 3 following)
+    // retain useful context inside the existing 700-byte evidence cap.
+    // Non-code documents keep their existing two matching-line behavior.
+    const auto dot = rel.rfind(L'.');
+    std::wstring extension = dot == std::wstring::npos ?
+        std::wstring{} : rel.substr(dot);
+    for (wchar_t& ch : extension) {
+        if (ch >= L'A' && ch <= L'Z') ch += (L'a' - L'A');
+    }
+    const bool code_source = extension == L".cpp" ||
+        extension == L".cc" || extension == L".c" ||
+        extension == L".hpp" || extension == L".h";
+    constexpr std::size_t DocumentColumns = 144;
+    constexpr std::size_t CodeColumns = 112;
     const int status = read_excerpt(root, rel, &literal, captured,
-                                    2, ModelColumns);
+                                    code_source ? 1 : 2,
+                                    code_source ? CodeColumns : DocumentColumns,
+                                    code_source ? 3 : 0);
     if (status != 0) return {status, {}};
     const std::string rendered = captured.str();
     // Two bounded line excerpts + provenance must fit one worker prompt.

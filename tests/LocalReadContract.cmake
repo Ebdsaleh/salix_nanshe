@@ -109,6 +109,40 @@ file(WRITE "${root}/grounding-long.txt"
     "Granite 3.3 2B Q4_K_M ${long_a}\n"
     "Granite is referenced again ${long_b}\n"
     "No matching keyword here\n")
+
+# Source-backed reasoning requires nearby implementation, not only the
+# symbol declaration. Test real HANDLE-based excerpt with numbered context.
+file(WRITE "${root}/constructor.cpp"
+    "InferenceWorker::InferenceWorker(std::unique_ptr<IEngine> engine,\n"
+    " std::size_t max_pending)\n"
+    "  : queue_(max_pending), engine_(std::move(engine)) {\n"
+    "  worker_ = std::thread([this] { run(); });\n"
+    "}\n")
+execute_process(
+  COMMAND "${NANSHE_READER}" --test-grounded-evidence
+          "${root}" "constructor.cpp" "InferenceWorker::InferenceWorker"
+  RESULT_VARIABLE context_rc
+  OUTPUT_VARIABLE context_out
+  ERROR_VARIABLE context_err
+  TIMEOUT 10)
+if(NOT context_rc EQUAL 0)
+  message(FATAL_ERROR "Source-context read rejected: ${context_rc}; ${context_err}")
+endif()
+foreach(marker IN ITEMS
+    "LINE 1: InferenceWorker::InferenceWorker"
+    "LINE 2:  std::size_t max_pending"
+    "LINE 3:   : queue_(max_pending)"
+    "LINE 4:   worker_ = std::thread")
+  string(FIND "${context_out}" "${marker}" at)
+  if(at EQUAL -1)
+    message(FATAL_ERROR "Actual source context missing citation: ${marker}")
+  endif()
+endforeach()
+string(LENGTH "${context_out}" context_out_bytes)
+if(context_out_bytes GREATER 750)
+  message(FATAL_ERROR "Contextual source exceeded the model evidence budget")
+endif()
+
 execute_process(
   COMMAND "${NANSHE_READER}" --test-grounded-evidence
           "${root}" "grounding-long.txt" "Granite"

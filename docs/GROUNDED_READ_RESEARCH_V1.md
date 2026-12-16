@@ -228,3 +228,18 @@ semantic/AST verification. The real Windows CTest includes an
 earlier-sorting `src/AAAReference.cpp` false-positive comment and
 still requires the real `src/core/InferenceWorker.cpp` source.
 This candidate requires a new native build and test gate.
+
+
+## Contextual C/C++ source evidence — candidate (17 December 2026)
+
+The previously accepted one-turn `/repo` answer located the constructor,
+but supplied only its signature line to Granite. The new code-aware evidence
+selection includes the first matched C/C++ line **plus three adjacent source
+lines**, each with its original source line number. The code excerpt uses a
+112-byte UTF-8-safe display cap per line and at most one match; document
+search still returns two matched lines at 144 bytes. No new paths, tools,
+filesystem permissions or network access are granted. The overall model
+source-evidence limit stays **700 bytes**, with oversized data rejected.
+The real Windows local-read contract now checks actual handle-backed
+constructor context and rejects loss of source line citations. Native and
+real-Granite explanatory QA remain pending at this source revision.
