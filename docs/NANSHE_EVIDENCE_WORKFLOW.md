@@ -26,8 +26,11 @@ New local folder layout:
 
 ```text
 Desktop/
-    console_output.txt                 <-- latest run; upload this
-    Nanshe_Evidence.zip                <-- latest verified run; upload this
+    Nanshe_Evidence_NANSHE-YYYYMMDD-HHMMSS-xxxxxxxx.zip <-- unique upload
+    Nanshe_Evidence_NANSHE-YYYYMMDD-HHMMSS-xxxxxxxx.zip.sha256
+    console_output_NANSHE-YYYYMMDD-HHMMSS-xxxxxxxx.txt <-- matching log
+    console_output.txt                 <-- latest alias; may be overwritten
+    Nanshe_Evidence.zip                <-- latest alias; may be overwritten
     Nanshe_Evidence.zip.sha256
     SalixNanshe/
         runs/
@@ -42,6 +45,14 @@ Desktop/
             Nanshe_Evidence_NANSHE-...zip.sha256
         legacy/                           (opt-in organization only)
 ```
+
+Each run now also publishes a **uniquely named ZIP, .sha256 sidecar,
+and matching console transcript directly to the Desktop**. These three
+filenames include the existing 31-character timestamp-and-nonce run ID;
+they are not RFC-standard GUIDs. Collision checks fail closed, and the
+original archive is checked against the Desktop copy by SHA-256.
+Upload the same-ID ZIP and console pair; they do not overwrite any
+earlier run. The old fixed-name pair remains as a convenient latest alias.
 
 The archive contains exactly one run directory, its full captured
 transcript, every generated text log, an outcome/exit-code/source-HEAD
@@ -99,3 +110,12 @@ ERIDU**.
 
 Neither `sync-model` nor `archive-legacy` loads a GGUF or starts a
 persistent listener. PR #1 stays draft and unmerged.
+
+## Latest native status (2026-12-16)
+
+The owner-native 112/112 CTest suite was accepted at source `c53eec4`.
+A later candidate `21c7415` failed MSVC compilation on a missing Granite
+formatter declaration before the 117 expected CTests could run. The
+include-only fix is committed at `d12dbcf`. This evidence-naming change
+is a separate new candidate, not yet owner-native tested. Preserve the
+failed run archive and validate the complete new gate before acceptance.

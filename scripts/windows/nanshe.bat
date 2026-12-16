@@ -35,7 +35,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo   status     Repository SHA, branch and working-tree status (read-only)
  echo   doctor     Windows compiler, Ninja, CMake and CTest preflight
  echo   pull       Explicit clean-tree-only Git pull --ff-only
- echo   sync-model Clean-tree pull, CPU build/all tests, Desktop console and evidence ZIP
+ echo   sync-model Clean-tree pull, CPU build/all tests, unique Desktop ZIP/log per run
  echo   archive-legacy Explicitly archive/organize old flat CTest logs (no new tests)
  echo   configure  Configure separate out\win-x64-Debug or Release build
  echo   build      Build the selected configuration
@@ -164,7 +164,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
 :publish_evidence
  cmake "-DNANSHE_EVIDENCE_ROOT:PATH=%NANSHE_EVIDENCE_ROOT%" "-DNANSHE_RUN_ID:STRING=%NANSHE_RUN_ID%" "-DNANSHE_ARCHIVE_DIR:PATH=%NANSHE_ARCHIVE_DIR%" "-DNANSHE_SOURCE_ROOT:PATH=%NANSHE_ROOT%" "-DNANSHE_OUTCOME:STRING=%NANSHE_OUTCOME%" "-DNANSHE_EXIT_CODE:STRING=%NANSHE_RUN_RC%" -P "%~dp0package_evidence.cmake"
  if errorlevel 1 exit /b 1
- echo [NANSHE] Evidence ready: Desktop console_output.txt and Nanshe_Evidence.zip
+ echo [NANSHE] Evidence ready: unique run-ID Desktop ZIP/log and latest aliases.
  exit /b 0
 
 :archive_legacy
