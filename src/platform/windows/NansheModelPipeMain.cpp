@@ -238,7 +238,7 @@ int rooted_contract_test(const std::wstring& root) {
         "/where InferenceWorker::InferenceWorker");
     if(where.find("NO model inference")==std::string::npos ||
        where.find("src\\core\\InferenceWorker.cpp")==std::string::npos ||
-       where.find("SYNTHETIC TEST ONLY")==std::string::npos)
+       where.find("SYNTHETIC TEST ONLY")!=std::string::npos)
         return 3;
     bool refused=false;
     try {
