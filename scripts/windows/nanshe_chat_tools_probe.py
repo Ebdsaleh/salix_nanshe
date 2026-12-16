@@ -18,12 +18,20 @@ PROMPTS = (
     "/exit",
 )
 
+# Focused one-turn probe isolates repository-grounded generation from the
+# longer five-turn session and keeps separate source-vs-answer verdicts.
+REPO_PROMPTS = (
+    "/repo InferenceWorker::InferenceWorker|Which C++ file defines the inference worker constructor?",
+    "/exit",
+)
+
 def main() -> int:
-    if len(sys.argv) != 5:
-        print("Usage: chat_tools_probe.py CONVERSATION_EXE GGUF ROOT DIAGNOSTICS",
-              file=sys.stderr)
+    focus_repo = len(sys.argv) == 6 and sys.argv[5] == "--repo-only"
+    if len(sys.argv) != 5 and not focus_repo:
+        print("Usage: chat_tools_probe.py CONVERSATION_EXE GGUF ROOT "
+              "DIAGNOSTICS [--repo-only]", file=sys.stderr)
         return 2
-    exe, gguf, root, diagnostics = map(pathlib.Path, sys.argv[1:])
+    exe, gguf, root, diagnostics = map(pathlib.Path, sys.argv[1:5])
     if not exe.is_file() or not gguf.is_file() or not root.is_dir():
         print("[Nanshe] Required executable, trusted GGUF or allowed root missing.",
               file=sys.stderr)
@@ -32,7 +40,9 @@ def main() -> int:
         print("[Nanshe] Immutable diagnostics destination collision.",
               file=sys.stderr)
         return 2
-    conversation = ("\n".join(PROMPTS) + "\n").encode("utf-8")
+    requested_prompts = REPO_PROMPTS if focus_repo else PROMPTS
+    watchdog = 210 if focus_repo else 480
+    conversation = ("\n".join(requested_prompts) + "\n").encode("utf-8")
     raw_path = diagnostics.parent / "chat_tools_child_stdout.txt"
     if raw_path.exists():
         print("[Nanshe] RED: immutable child stdout destination collision.",
@@ -51,7 +61,7 @@ def main() -> int:
                 shell=False,
             ) as child:
                 try:
-                    child.communicate(input=conversation, timeout=480)
+                    child.communicate(input=conversation, timeout=watchdog)
                 except subprocess.TimeoutExpired:
                     timed_out = True
                     child.kill()
@@ -71,7 +81,7 @@ def main() -> int:
     if timed_out:
         phase = [line for line in text.splitlines()
                  if "CHAT_PHASE mode=" in line or "CHAT_RESULT mode=" in line]
-        print("[Nanshe] RED: model child exceeded 480-second watchdog; "
+        print(f"[Nanshe] RED: model child exceeded {watchdog}-second watchdog; "
               "preserving raw partial stdout and diagnostics.",
               file=sys.stderr)
         print("CHAT-TOOLS TIMEOUT observed_progress_markers="
@@ -81,7 +91,9 @@ def main() -> int:
         return 5
     replies = text.count("Nanshe> ")
     verified = text.count("[Nanshe] Verified source data")
-    expected_completed = ["chat", "local", "repo", "github", "web"]
+    expected_completed = (
+        ["repo"] if focus_repo else ["chat", "local", "repo", "github", "web"]
+    )
     # Associate each tool's evidence with its own completed response.
     # A citation from some *other* turn cannot satisfy a missing source.
     segments: dict[str, str] = {}
@@ -109,7 +121,9 @@ def main() -> int:
                 else "EXTRACT (untrusted; text only):" in segments.get(mode, "")))
         for mode, marker in expected_sources.items()
     }
-    sources_present = all(source_ok.values())
+    sources_present = (
+        source_ok["repo"] if focus_repo else all(source_ok.values())
+    )
     answers_present = all("Nanshe> " in segments.get(mode, "")
                           for mode in expected_completed)
     repo_answers = [
@@ -119,9 +133,13 @@ def main() -> int:
     ]
     repo_semantic_hit = any("InferenceWorker.cpp" in answer
                             for answer in repo_answers)
-    print("CHAT-TOOLS DEMO SUMMARY expected_replies=5 completed_replies="
-          f"{replies} expected_sources=4 verified_sources={verified} "
-          f"all_four_source_classes={'yes' if sources_present else 'no'}")
+    expected_count = len(expected_completed)
+    expected_source_count = 1 if focus_repo else 4
+    print(f"CHAT-TOOLS DEMO SUMMARY expected_replies={expected_count} "
+          f"completed_replies={replies} "
+          f"expected_sources={expected_source_count} "
+          f"verified_sources={verified} "
+          f"required_sources_present={'yes' if sources_present else 'no'}")
     print("CHAT-TOOLS COMPLETIONS expected=" + ",".join(expected_completed)
           + " observed=" + ",".join(actual_completed))
     print("CHAT-TOOLS SOURCE-BY-MODE " + " ".join(
@@ -130,13 +148,17 @@ def main() -> int:
     print("REPO ANSWER QUALITY expected=InferenceWorker.cpp "
           f"filename_named={'yes' if repo_semantic_hit else 'no'} "
           "(separate from source integrity)")
-    if (return_code != 0 or replies != 5 or verified != 4
-            or not sources_present or not answers_present
-            or actual_completed != expected_completed):
+    if (return_code != 0 or replies != expected_count or
+            verified != expected_source_count or
+            not sources_present or not answers_present or
+            actual_completed != expected_completed or
+            (focus_repo and not repo_semantic_hit)):
         print("[Nanshe] RED: real model or network path did not satisfy all gates.",
               file=sys.stderr)
         return 5
-    print("[Nanshe] Foreground five-turn model+retrieval demonstration completed. "
+    print("[Nanshe] Foreground "
+          + ("repo-only" if focus_repo else "five-turn")
+          + " model+retrieval demonstration completed. "
           "Model factuality and citations require separate review.")
     return 0
 
