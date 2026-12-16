@@ -2,6 +2,7 @@
 #define SALIX_NANSHE_INFERENCE_WORKER_H
 
 #include <core/IEngine.h>
+#include <core/InferenceFailure.h>
 #include <core/InferenceDispatchQueue.h>
 
 #include <cstddef>
@@ -26,6 +27,7 @@ public:
     struct Result {
         ResultCode code = ResultCode::Failed;
         std::string text;
+        InferenceFailureCode failure = InferenceFailureCode::None;
     };
     struct Ticket {
         InferenceDispatchQueue::SubmitStatus status =

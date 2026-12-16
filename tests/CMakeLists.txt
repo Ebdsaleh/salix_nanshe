@@ -197,6 +197,7 @@ foreach(scenario IN ITEMS
     one_job
     fifo
     backend_failure
+    typed_failure_sanitized
     invalid_prompt
     full_pending
     cancel_queued

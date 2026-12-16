@@ -30,6 +30,21 @@ bool to_utf8(const std::wstring& wide, std::string& out) {
     out = std::move(text);
     return true;
 }
+const char* failure_label(nanshe::core::InferenceFailureCode code) noexcept {
+    using Code = nanshe::core::InferenceFailureCode;
+    switch (code) {
+    case Code::InvalidInput: return "invalid-input";
+    case Code::ModelUnavailable: return "model-unavailable";
+    case Code::FormatRejected: return "format-rejected";
+    case Code::ContextLimit: return "context-limit";
+    case Code::BackendError: return "backend-error";
+    case Code::EmptyOutput: return "empty-output";
+    case Code::UnsafeOutput: return "unsafe-output";
+    case Code::OutputTooLarge: return "output-too-large";
+    case Code::None: return "unspecified";
+    }
+    return "unknown";
+}
 int missing_model_test() {
     auto engine =
         std::make_unique<nanshe::engine::llama::GraniteConversationEngine>();
@@ -110,7 +125,9 @@ int wmain(int argc, wchar_t** argv) {
             nanshe::core::InferenceWorker::ResultCode::Completed) {
             std::cout << "Nanshe> " << answer.text << '\n';
         } else {
-            std::cerr << "[Nanshe] Generation failed; prior context restored.\n";
+            std::cerr << "[Nanshe] Generation failed (" <<
+                failure_label(answer.failure) <<
+                "); prior context restored.\n";
         }
         if (std::cin.eof()) break;
     }

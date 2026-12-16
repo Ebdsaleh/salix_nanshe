@@ -23,8 +23,9 @@ struct State {
 };
 class Fake final : public nanshe::core::IEngine {
 public:
-    Fake(std::shared_ptr<State> state, bool block = false, bool fail = false)
-      : state_(std::move(state)), block_(block), fail_(fail) {}
+    Fake(std::shared_ptr<State> state, bool block = false,
+         bool fail = false, bool typed = false)
+      : state_(std::move(state)), block_(block), fail_(fail), typed_(typed) {}
     ~Fake() override { ++state_->destructed; }
     bool load_model_asset(const std::string&) override { return false; }
     void unload_model_asset() override {}
@@ -34,6 +35,8 @@ public:
         state_->entered = true;
         state_->cv.notify_all();
         if (block_) state_->cv.wait(lock, [&] { return state_->release; });
+        if (typed_) throw nanshe::core::InferenceFailure(
+            nanshe::core::InferenceFailureCode::ContextLimit);
         if (fail_) throw std::runtime_error("private failure");
         return "reply:" + input;
     }
@@ -43,6 +46,7 @@ private:
     std::shared_ptr<State> state_;
     bool block_;
     bool fail_;
+    bool typed_;
 };
 void require(bool ok, const char* error) {
     if (!ok) throw std::runtime_error(error);
@@ -81,6 +85,13 @@ void test(const std::string& name) {
         Worker worker(std::make_unique<Fake>(state, false, true));
         auto r = get(worker.submit("secret"));
         require(r.code == Worker::ResultCode::Failed && r.text.empty(), "backend detail leaked");
+    } else if (name == "typed_failure_sanitized") {
+        Worker worker(std::make_unique<Fake>(state, false, false, true));
+        auto result = get(worker.submit("bounded"));
+        require(result.code == Worker::ResultCode::Failed &&
+                result.text.empty() &&
+                result.failure == nanshe::core::InferenceFailureCode::ContextLimit,
+                "typed failure not sanitized");
     } else if (name == "invalid_prompt") {
         Worker worker(std::make_unique<Fake>(state));
         require(worker.submit("").status == Queue::SubmitStatus::Invalid &&

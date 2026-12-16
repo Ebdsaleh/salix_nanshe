@@ -72,9 +72,12 @@ void InferenceWorker::run() noexcept {
         try {
             outcome.text = engine_->predict_next_sequence(job.prompt);
             outcome.code = ResultCode::Completed;
+        } catch (const InferenceFailure& failure) {
+            // Only a fixed enum crosses the worker; no exception text.
+            outcome = {ResultCode::Failed, {}, failure.code()};
         } catch (...) {
-            // Do not expose backend exception details to clients.
-            outcome = {ResultCode::Failed, {}};
+            // Backend exception details are never sent to callers.
+            outcome = {ResultCode::Failed, {}, InferenceFailureCode::BackendError};
         }
         {
             std::lock_guard<std::mutex> lock(mutex_);

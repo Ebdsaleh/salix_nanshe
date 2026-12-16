@@ -1,4 +1,5 @@
 #include <engine/llama/GraniteConversationEngine.h>
+#include <core/InferenceFailure.h>
 #include <stdexcept>
 #include <utility>
 
@@ -23,16 +24,34 @@ std::string GraniteConversationEngine::predict_next_sequence(
     // if actual generation fails or the reply cannot be stored.
     auto before = history_;
     if (!history_.append_user(input))
-        throw std::runtime_error("conversation input rejected");
+        throw nanshe::core::InferenceFailure(nanshe::core::InferenceFailureCode::InvalidInput);
     try {
         const std::string answer =
             model_.predict_granite_history(history_.snapshot());
         // Legacy Llama errors use string prefixes: strictly DEV-only.
         // A typed inference-result adapter is still future work.
-        if (answer.empty() || answer.compare(0, 7, "Error: ") == 0 ||
-            !chat::safe_literal_text(answer) ||
-            !history_.append_assistant(answer))
-            throw std::runtime_error("conversation generation failed");
+        using Error = nanshe::core::InferenceFailure;
+        using Code = nanshe::core::InferenceFailureCode;
+        if (answer.compare(0, 7, "Error: ") == 0) {
+            // The original llama bridge reports strings rather than typed
+            // outcomes. Classify only known fixed errors; expose NO payload.
+            if (answer == "Error: Engine not ready.")
+                throw Error(Code::ModelUnavailable);
+            if (answer == "Error: Prompt leaves insufficient context." ||
+                answer == "Error: Prompt token count exceeds model context." ||
+                answer == "Error: Granite prompt cannot fit model context.")
+                throw Error(Code::ContextLimit);
+            if (answer == "Error: Granite history contains unsupported text or size." ||
+                answer == "Error: Pinned Granite template encoding mismatch.")
+                throw Error(Code::FormatRejected);
+            throw Error(Code::BackendError);
+        }
+        if (answer.empty()) throw Error(Code::EmptyOutput);
+        if (answer.size() > 1024) throw Error(Code::OutputTooLarge);
+        if (!chat::safe_literal_text(answer))
+            throw Error(Code::UnsafeOutput);
+        if (!history_.append_assistant(answer))
+            throw Error(Code::OutputTooLarge);
         return answer;
     } catch (...) {
         history_ = std::move(before);
