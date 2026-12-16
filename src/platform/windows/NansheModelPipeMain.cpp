@@ -26,6 +26,18 @@
 
 namespace {
 std::atomic<bool> stop_requested{false};
+bool choose_cpu_profile(std::wstring_view name,
+                        nanshe::engine::llama::ConversationModelProfile& selected) {
+    if (name==L"granite") {
+        selected=nanshe::engine::llama::ConversationModelProfile::Granite33;
+        return true;
+    }
+    if (name==L"qwen4") {
+        selected=nanshe::engine::llama::ConversationModelProfile::Qwen4;
+        return true;
+    }
+    return false;
+}
 BOOL WINAPI on_console_event(DWORD event) {
     if(event==CTRL_C_EVENT || event==CTRL_BREAK_EVENT) {
         stop_requested.store(true);
@@ -107,6 +119,12 @@ public:
         if(original.empty()||original.size()>1024||
            !nanshe::engine::llama::chat::safe_literal_text(original))
             throw std::runtime_error("invalid operator request");
+        if (original=="/shutdown") {
+            // Current-user development endpoint; deterministic, no model tokens.
+            // The accepted response/ACK completes before the server loop exits.
+            stop_requested.store(true);
+            return "Nanshe shutting down (cooperative NSH1 request)";
+        }
         std::string request=original,evidence;
         std::vector<std::string> fields;
         if(original.rfind("/file",0)==0) {
@@ -294,21 +312,38 @@ int contract_test() {
 int wmain(int argc,wchar_t** argv) {
     if(argc==2&&std::wstring_view(argv[1])==L"--self-test")
         return contract_test();
+    if(argc==2&&std::wstring_view(argv[1])==L"--self-test-profile") {
+        nanshe::engine::llama::ConversationModelProfile selected{};
+        if(!choose_cpu_profile(L"granite",selected) ||
+           selected!=nanshe::engine::llama::ConversationModelProfile::Granite33 ||
+           !choose_cpu_profile(L"qwen4",selected) ||
+           selected!=nanshe::engine::llama::ConversationModelProfile::Qwen4 ||
+           choose_cpu_profile(L"qwen4;bad",selected)) return 5;
+        std::cout<<"PASS: explicit Granite33/Qwen4 CPU profile selection; no model loaded\n";
+        return 0;
+    }
     if(argc==3 && std::wstring_view(argv[1])==L"--self-test-router")
         return rooted_contract_test(argv[2]);
     if(argc<2) {
         std::cerr<<"Usage: nanshe-model-pipe TRUSTED_MODEL.gguf "
-                    "[--root EXPLICIT_LOCAL_ROOT] [--pipe LOCAL_NAME] [--once]\n";
+                    "[--profile granite|qwen4] [--root EXPLICIT_LOCAL_ROOT] "
+                    "[--pipe LOCAL_NAME] [--once]\n";
         return 2;
     }
     std::wstring root,pipe=nanshe::platform::windows::DefaultPipeName;
-    bool once=false;
+    bool once=false, profile_specified=false;
+    auto profile=nanshe::engine::llama::ConversationModelProfile::Granite33;
     unsigned max_requests=0; // Zero means foreground until explicit Ctrl+C.
     for(int i=2;i<argc;++i) {
         const std::wstring_view a(argv[i]);
         if(a==L"--root"&&i+1<argc)root=argv[++i];
         else if(a==L"--pipe"&&i+1<argc)pipe=argv[++i];
         else if(a==L"--once")once=true;
+        else if(a==L"--profile" && i+1<argc) {
+            if(profile_specified || !choose_cpu_profile(argv[++i],profile))
+                return 2;
+            profile_specified=true;
+        }
         else if(a==L"--max-requests" && i+1<argc) {
             const std::wstring count(argv[++i]);
             if(count.empty() || count.size()>2) return 2;
@@ -330,8 +365,10 @@ int wmain(int argc,wchar_t** argv) {
     }
     std::string path;
     if(!to_utf8(argv[1],path))return 2;
-    auto engine=std::make_unique<nanshe::engine::llama::GraniteConversationEngine>();
-    std::cout<<"[Nanshe] Explicit foreground local CPU model pipe. No service.\n";
+    auto engine=std::make_unique<nanshe::engine::llama::GraniteConversationEngine>(profile);
+    std::cout<<"[Nanshe] Explicit foreground local CPU model pipe. No service. "
+                "Profile="<<(profile==nanshe::engine::llama::ConversationModelProfile::Qwen4
+                      ? "qwen4" : "granite")<<"\n";
     if(!engine->load_model_asset(path)) {
         std::cerr<<"[Nanshe] Trusted GGUF load failed.\n";return 3;
     }
