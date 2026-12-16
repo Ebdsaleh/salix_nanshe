@@ -217,6 +217,10 @@ if(NANSHE_ENABLE_LLAMA)
                 COMMAND nanshe-model-conversation --self-test-grounded-prompt)
             set_tests_properties(nanshe.granite_conversation.grounded_prompt
                 PROPERTIES TIMEOUT 10)
+            add_test(NAME nanshe.granite_conversation.tool_command_parser
+                COMMAND nanshe-model-conversation --self-test-tool-commands)
+            set_tests_properties(nanshe.granite_conversation.tool_command_parser
+                PROPERTIES TIMEOUT 10)
         endif()
 
         # Supervised, model-backed binary stdin/stdout contract for future VCCC.

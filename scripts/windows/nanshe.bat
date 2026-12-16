@@ -27,6 +27,7 @@ if /I "%NANSHE_ACTION%"=="model-probe" goto :model_probe
 if /I "%NANSHE_ACTION%"=="model-chat" goto :model_chat
 if /I "%NANSHE_ACTION%"=="model-loopback" goto :model_loopback
 if /I "%NANSHE_ACTION%"=="model-conversation" goto :model_conversation
+if /I "%NANSHE_ACTION%"=="chat-tools" goto :chat_tools
 if /I "%NANSHE_ACTION%"=="read-file" goto :read_file
 if /I "%NANSHE_ACTION%"=="find-file" goto :find_file
 if /I "%NANSHE_ACTION%"=="replay-model" goto :replay_model
@@ -646,6 +647,20 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  ) else (
      "%NANSHE_REPLAY_EXE%" --replay "%NANSHE_REPLAY_MODEL%" "%~2"
  )
+ exit /b %ERRORLEVEL%
+
+:chat_tools
+ rem Supervised foreground operator tool commands; one resident GGUF worker.
+ if "%~2"=="" exit /b 2
+ if "%~3"=="" exit /b 2
+ if not "%~4"=="" exit /b 2
+ set "NANSHE_CHAT_MODEL=%~2"
+ if /I "%~2"=="active_model" set "NANSHE_CHAT_MODEL=%NANSHE_MODEL%"
+ if not defined NANSHE_CHAT_MODEL exit /b 2
+ if not exist "%NANSHE_CHAT_MODEL%" exit /b 2
+ if not exist "%~3\" exit /b 2
+ if not exist "%NANSHE_MODEL_BUILD%\nanshe-model-conversation.exe" exit /b 2
+ "%NANSHE_MODEL_BUILD%\nanshe-model-conversation.exe" --chat-tools "%NANSHE_CHAT_MODEL%" "%~3"
  exit /b %ERRORLEVEL%
 
 :model_conversation

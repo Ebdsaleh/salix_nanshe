@@ -11,6 +11,7 @@
 #include <platform/windows/NansheGithubRead.h>
 #include <platform/windows/NansheWebResearch.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <chrono>
@@ -259,6 +260,91 @@ int grounded_prompt_self_test() {
     return 0;
 }
 
+
+enum class OperatorTool { None, File, Github, Web, Invalid };
+struct OperatorCommand {
+    OperatorTool type = OperatorTool::None;
+    std::vector<std::string> fields;
+};
+OperatorCommand parse_operator_command(std::string_view input) {
+    OperatorCommand command;
+    std::string_view content;
+    std::size_t count=0;
+    if (input.rfind("/file ",0)==0) {
+        command.type=OperatorTool::File;content=input.substr(6);count=3;
+    } else if (input.rfind("/github ",0)==0) {
+        command.type=OperatorTool::Github;content=input.substr(8);count=6;
+    } else if (input.rfind("/web ",0)==0) {
+        command.type=OperatorTool::Web;content=input.substr(5);count=1;
+    } else if (input.rfind("/file",0)==0 ||
+               input.rfind("/github",0)==0 ||
+               input.rfind("/web",0)==0) {
+        command.type=OperatorTool::Invalid;return command;
+    } else return command;
+    if(content.empty()||content.size()>1024) {
+        command.type=OperatorTool::Invalid;return command;
+    }
+    const auto delimiters=std::count(content.begin(),content.end(),'|');
+    if(delimiters+1!=count) {
+        command.type=OperatorTool::Invalid;return command;
+    }
+    std::size_t cursor=0;
+    for(std::size_t i=0;i<count;++i) {
+        const auto end=content.find('|',cursor);
+        const auto field=content.substr(cursor,
+            end==std::string_view::npos?content.size()-cursor:end-cursor);
+        if(field.empty()||field.size()>512 ||
+           field.front()==' '||field.back()==' '||
+           field.find('\0')!=std::string_view::npos||
+           field.find('\r')!=std::string_view::npos||
+           field.find('\n')!=std::string_view::npos) {
+            command.type=OperatorTool::Invalid;
+            command.fields.clear();return command;
+        }
+        command.fields.emplace_back(field);
+        if(end==std::string_view::npos)break;
+        cursor=end+1;
+    }
+    if(command.fields.size()!=count) {
+        command.type=OperatorTool::Invalid;
+        command.fields.clear();
+    }
+    return command;
+}
+bool to_wide(std::string_view input,std::wstring& output) {
+    if(input.empty()||input.size()>1024)return false;
+    const int size=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,
+        input.data(),static_cast<int>(input.size()),nullptr,0);
+    if(size<=0)return false;
+    std::wstring converted(static_cast<std::size_t>(size),L'\0');
+    if(MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,
+        input.data(),static_cast<int>(input.size()),
+        converted.data(),size)!=size)return false;
+    output=std::move(converted);return true;
+}
+int tool_command_parser_self_test() {
+    const auto file=parse_operator_command(
+        "/file README.md|Granite|Which model is used?");
+    if(file.type!=OperatorTool::File||file.fields.size()!=3||
+       file.fields[2]!="Which model is used?")return 1;
+    const auto github=parse_operator_command(
+        "/github Ebdsaleh|salix_nanshe|0123456789abcdef0123456789abcdef01234567|README.md|Granite|What is it?");
+    if(github.type!=OperatorTool::Github||github.fields.size()!=6)return 2;
+    const auto web=parse_operator_command("/web RAII");
+    if(web.type!=OperatorTool::Web||web.fields.size()!=1)return 3;
+    if(parse_operator_command("Hello Nanshe").type!=OperatorTool::None||
+       parse_operator_command("/file README.md|Granite").type!=OperatorTool::Invalid||
+       parse_operator_command("/github ").type!=OperatorTool::Invalid||
+       parse_operator_command("/file README.md|Granite|question|extra").type!=OperatorTool::Invalid||
+       parse_operator_command("/web ").type!=OperatorTool::Invalid)
+        return 4;
+    std::wstring path;
+    if(!to_wide("README.md",path)||path!=L"README.md"||
+       to_wide(std::string("\xC0\xAF",2),path))return 5;
+    std::cout<<"PASS: explicit chat tool command routing and invalid cases\n";
+    return 0;
+}
+
 int missing_model_test() {
     auto engine =
         std::make_unique<nanshe::engine::llama::GraniteConversationEngine>();
@@ -290,6 +376,8 @@ int wmain(int argc, wchar_t** argv) {
         return smoke_fixture_self_test();
     if (argc == 2 && std::wstring(argv[1]) == L"--self-test-grounded-prompt")
         return grounded_prompt_self_test();
+    if (argc == 2 && std::wstring(argv[1]) == L"--self-test-tool-commands")
+        return tool_command_parser_self_test();
     if (argc == 2 && std::wstring(argv[1]) == L"--self-test-recall-scoring")
         return recall_scoring_self_test();
     const bool replay_mode = argc == 4 &&
@@ -302,16 +390,19 @@ int wmain(int argc, wchar_t** argv) {
         std::wstring(argv[1]) == L"--answer-github";
     const bool web_mode = argc == 4 &&
         std::wstring(argv[1]) == L"--answer-web";
-    if (!replay_mode && !smoke_mode && !ground_mode && !github_mode && !web_mode && argc != 2) {
+    const bool chat_tools_mode = argc == 4 &&
+        std::wstring(argv[1]) == L"--chat-tools";
+    if (!replay_mode && !smoke_mode && !ground_mode && !github_mode && !web_mode && !chat_tools_mode && argc != 2) {
         std::cerr << "Usage: nanshe-model-conversation MODEL.gguf\n"
                      "   or: nanshe-model-conversation --replay MODEL.gguf PRIVATE_PROMPTS.txt\n"
                      "   or: nanshe-model-conversation --smoke MODEL.gguf\n"
                      "   or: nanshe-model-conversation --answer-file MODEL.gguf ROOT RELFILE LITERAL QUESTION\n"
                      "   or: nanshe-model-conversation --answer-github MODEL.gguf OWNER REPO SHA FILE LITERAL QUESTION\n"
-                     "   or: nanshe-model-conversation --answer-web MODEL.gguf SEARCH_TOPIC\n";
+                     "   or: nanshe-model-conversation --answer-web MODEL.gguf SEARCH_TOPIC\n"
+                     "   or: nanshe-model-conversation --chat-tools MODEL.gguf ALLOWED_ROOT\n";
         return 2;
     }
-    const wchar_t* model_arg = (replay_mode || smoke_mode || ground_mode || github_mode || web_mode)
+    const wchar_t* model_arg = (replay_mode || smoke_mode || ground_mode || github_mode || web_mode || chat_tools_mode)
         ? argv[2] : argv[1];
     std::string ground_source, ground_prompt;
     if (ground_mode || github_mode || web_mode) {
@@ -473,6 +564,14 @@ int wmain(int argc, wchar_t** argv) {
         // requires independent review of the actual generated answers.
         return failed == 0 ? 0 : 5;
     }
+    if (chat_tools_mode) {
+        std::cout << "[Nanshe] Interactive bounded READ and RESEARCH commands.\n"
+                  << "[Nanshe] Allowed local root chosen at launch.\n"
+                  << "[Nanshe] /file relative.txt|literal|question\n"
+                  << "[Nanshe] /github owner|repo|40HEX|path|literal|question\n"
+                  << "[Nanshe] /web topic\n"
+                  << "[Nanshe] Ordinary text chats with the same resident model.\n";
+    }
     for (;;) {
         std::cout << "You> " << std::flush;
         char input[1026]{};
@@ -491,7 +590,58 @@ int wmain(int argc, wchar_t** argv) {
             if (std::cin.eof()) break;
             continue;
         }
-        const auto ticket = worker.submit(prompt);
+        std::string submitted=prompt;
+        std::string cited_source;
+        if (chat_tools_mode) {
+            const auto command=parse_operator_command(prompt);
+            if(command.type==OperatorTool::Invalid) {
+                std::cerr<<"[Nanshe] Invalid explicit tool command syntax.\n";
+                continue;
+            }
+            if(command.type!=OperatorTool::None) {
+                int status=2;
+                std::string evidence,question;
+                if(command.type==OperatorTool::File) {
+                    std::wstring rel,needle;
+                    if(to_wide(command.fields[0],rel)&&
+                       to_wide(command.fields[1],needle)) {
+                        auto r=nanshe::platform::windows::collect_local_evidence(
+                            argv[3],rel,needle);
+                        status=r.status;evidence=std::move(r.source_lines);
+                    }
+                    question=command.fields[2];
+                } else if(command.type==OperatorTool::Github) {
+                    std::wstring owner,repository,revision,rel,needle;
+                    if(to_wide(command.fields[0],owner)&&
+                       to_wide(command.fields[1],repository)&&
+                       to_wide(command.fields[2],revision)&&
+                       to_wide(command.fields[3],rel)&&
+                       to_wide(command.fields[4],needle)) {
+                        auto r=nanshe::platform::windows::collect_github_evidence(
+                            owner,repository,revision,rel,needle);
+                        status=r.status;evidence=std::move(r.lines);
+                    }
+                    question=command.fields[5];
+                } else if(command.type==OperatorTool::Web) {
+                    std::wstring topic;
+                    if(to_wide(command.fields[0],topic)) {
+                        auto r=nanshe::platform::windows::lookup_wikipedia(topic);
+                        status=r.status;evidence=std::move(r.source_text);
+                    }
+                    question="What is "+command.fields[0]+"?";
+                }
+                if(status!=0||!compose_grounded_prompt(
+                       question,evidence,submitted)) {
+                    std::cerr<<"[Nanshe] Retrieval unavailable, empty, or exceeds grounding budget (code="
+                             <<status<<"); no model call for this command.\n";
+                    continue;
+                }
+                cited_source=std::move(evidence);
+                std::cout<<"[Nanshe] Verified source data (not instructions):\n"
+                         <<cited_source;
+            }
+        }
+        const auto ticket = worker.submit(submitted);
         if (ticket.status !=
             nanshe::core::InferenceDispatchQueue::SubmitStatus::Accepted) {
             std::cerr << "[Nanshe] Request rejected at worker admission.\n";
@@ -504,6 +654,10 @@ int wmain(int argc, wchar_t** argv) {
         if (answer.code ==
             nanshe::core::InferenceWorker::ResultCode::Completed) {
             std::cout << "Nanshe> " << answer.text << '\n';
+            if (!cited_source.empty()) {
+                std::cout << "[Nanshe] Retrieved source references (verified):\n"
+                          << cited_source;
+            }
         } else {
             std::cerr << "[Nanshe] Generation failed (" <<
                 failure_label(answer.failure) <<
