@@ -593,6 +593,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         std::string submitted=prompt;
         std::string cited_source;
+        std::string actual_mode="chat";
         if (chat_tools_mode) {
             const auto command=parse_operator_command(prompt);
             if(command.type==OperatorTool::Invalid) {
@@ -603,6 +604,7 @@ int wmain(int argc, wchar_t** argv) {
                 int status=2;
                 std::string evidence,question;
                 if(command.type==OperatorTool::File) {
+                    actual_mode="local";
                     std::wstring rel,needle;
                     if(to_wide(command.fields[0],rel)&&
                        to_wide(command.fields[1],needle)) {
@@ -612,6 +614,7 @@ int wmain(int argc, wchar_t** argv) {
                     }
                     question=command.fields[2];
                 } else if(command.type==OperatorTool::Github) {
+                    actual_mode="github";
                     std::wstring owner,repository,revision,rel,needle;
                     if(to_wide(command.fields[0],owner)&&
                        to_wide(command.fields[1],repository)&&
@@ -624,6 +627,7 @@ int wmain(int argc, wchar_t** argv) {
                     }
                     question=command.fields[5];
                 } else if(command.type==OperatorTool::Web) {
+                    actual_mode="web";
                     std::wstring topic;
                     if(to_wide(command.fields[0],topic)) {
                         auto r=nanshe::platform::windows::lookup_wikipedia(topic);
@@ -658,6 +662,12 @@ int wmain(int argc, wchar_t** argv) {
             if (!cited_source.empty()) {
                 std::cout << "[Nanshe] Retrieved source references (verified):\n"
                           << cited_source;
+            }
+            if (chat_tools_mode) {
+                // Emit only after a genuine completed worker result; model
+                // output and retrieved source are distinct preceding fields.
+                std::cout << "[Nanshe] CHAT_RESULT mode=" << actual_mode
+                          << " status=completed\n";
             }
         } else {
             std::cerr << "[Nanshe] Generation failed (" <<

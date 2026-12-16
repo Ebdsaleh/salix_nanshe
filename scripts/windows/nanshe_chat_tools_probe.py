@@ -60,6 +60,15 @@ def main() -> int:
     print(text, end="")
     replies = text.count("Nanshe> ")
     verified = text.count("[Nanshe] Verified source data")
+    actual_completed = [
+        line.removeprefix("[Nanshe] CHAT_RESULT mode=").removesuffix(
+            " status=completed")
+        for line in text.splitlines()
+        if line.startswith("[Nanshe] CHAT_RESULT mode=")
+        and line.endswith(" status=completed")
+    ]
+    expected_completed = ["chat", "local", "github", "web"]
+
     sources_present = (
         "NANSHE READ-ONLY SOURCE: README.md" in text
         and "NANSHE GITHUB SOURCE:" in text
@@ -68,7 +77,10 @@ def main() -> int:
     print("CHAT-TOOLS DEMO SUMMARY expected_replies=4 completed_replies="
           f"{replies} expected_sources=3 verified_sources={verified} "
           f"all_three_source_classes={'yes' if sources_present else 'no'}")
-    if result != 0 or replies != 4 or verified != 3 or not sources_present:
+    print("CHAT-TOOLS COMPLETIONS expected=" + ",".join(expected_completed)
+          + " observed=" + ",".join(actual_completed))
+    if (result != 0 or replies != 4 or verified != 3
+            or not sources_present or actual_completed != expected_completed):
         print("[Nanshe] RED: real model or network path did not satisfy all gates.",
               file=sys.stderr)
         return 5
