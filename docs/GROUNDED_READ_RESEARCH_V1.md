@@ -72,3 +72,42 @@ cancellation, persistent memory, session journal, authenticated private
 GitHub retrieval, general HTTPS fetch, or automatic agent dispatch.
 Fetched text and model output are never trusted as host instructions.
 Leave PR #1 draft/unmerged; Dot's independent audit remains separate.
+
+## One resident Granite model for chat plus explicit file/GitHub/web commands
+
+Interactive operator session, keeping the model loaded once:
+
+    call scripts\windows\nanshe.bat chat-tools active_model "%CD%"
+
+Type ordinary text, or use one explicit command:
+
+    /file README.md|Granite|Which model is documented?
+    /github Ebdsaleh|salix_nanshe|ff6f0c4db9306a10547c32a6aec7e61405e5d0a1|README.md|Granite|Which model is documented?
+    /web RAII
+    /exit
+
+The root passed at launch is the only local filesystem allowlist.
+Untrusted file, GitHub and web text never becomes a tool command.
+GitHub requires a full pinned public commit SHA; web remains fixed-host
+Wikipedia. All answers use the same resident bounded Granite worker.
+Source citations are shown independently of the model's reply.
+
+Automated one-process live demonstration:
+
+    call scripts\windows\nanshe.bat chat-tools-demo active_model "%CD%"
+
+This Python 3 supervisor submits a plain prompt, then local/GitHub/web
+commands and /exit to one model process, validating four responses
+and three source classes. It archives private run-ID stdout and stderr.
+240-second process watchdog is a hard kill, not cooperative decode
+cancellation. The new chat-tools mode is still unverified on ERIDU.
+
+## Owner acceptance of the previous revision
+
+The native Windows CPU model suite passed 126/126 at ec31e08 on
+16 December 2026. Actual source-grounded Granite local/GitHub answers,
+live Wikipedia RAII retrieval and model response, and three real model-
+backed NSH1 response frames were demonstrated. A GitHub model answer
+was unnecessarily hesitant; the Wikipedia excerpt cut mid-word.
+The new source candidate now prefers complete excerpt sentences and
+direct evidence-based phrasing. Native/real-model revalidation pending.

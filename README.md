@@ -2,8 +2,8 @@
 
 Experimental C++17 local inference service and planned local-first chatbot/agent network.
 
-**Windows status (2026-12-16):** ERIDU accepted **122/122 CPU-model CTests**
-at `9623be4`. The local Granite 3.3 2B Q4_K_M model completed **20/20
+**Windows status (2026-12-16):** ERIDU accepted **126/126 CPU-model CTests**
+at `ec31e08`. The local Granite 3.3 2B Q4_K_M model completed **20/20
 real CPU conversation turns**, with **5/6** narrow recall probes matched.
 The explicit-root read-only text tool also returned line-cited README text.
 No production daemon, autonomous file tools, persistent memory, web research,
@@ -270,3 +270,17 @@ elapsed milliseconds are displayed, followed by a completed/failed count.
 Exit 5 means at least one request failed. This is actual model smoke/quality
 evidence when run, not proof of semantically correct answers or 30-turn
 long-term recall. See docs/CONVERSATION_REPLAY_V1.md.
+
+## Interactive grounded conversation — native candidate
+
+After build, launch in x64 Developer CMD:
+
+    call scripts\windows\nanshe.bat chat-tools active_model "%CD%"
+
+Use ordinary conversation, or explicit /file, /github and /web
+commands within the same resident-model session; /exit terminates.
+Source text cannot itself dispatch tools; no implicit root/network
+permissions or persistence are introduced. A separate supervised
+chat-tools-demo action automates four real grounded turns with
+private immutable run-ID evidence and a total child watchdog.
+Current chat-tools candidate is not yet ERIDU-native accepted.

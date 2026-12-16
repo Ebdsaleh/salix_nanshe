@@ -284,7 +284,8 @@ OperatorCommand parse_operator_command(std::string_view input) {
     if(content.empty()||content.size()>1024) {
         command.type=OperatorTool::Invalid;return command;
     }
-    const auto delimiters=std::count(content.begin(),content.end(),'|');
+    const auto delimiters=static_cast<std::size_t>(
+        std::count(content.begin(),content.end(),'|'));
     if(delimiters+1!=count) {
         command.type=OperatorTool::Invalid;return command;
     }
