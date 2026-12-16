@@ -94,7 +94,11 @@ void scan(SearchState& state, const std::wstring& relative,
     HANDLE search=FindFirstFileW(pattern.c_str(),&data);
     if(search==INVALID_HANDLE_VALUE) return;
     std::vector<Entry> files,folders;
+    constexpr std::size_t MaxEntriesPerDirectory=2048;
     do {
+        if(files.size()+folders.size()>=MaxEntriesPerDirectory) {
+            state.truncated=true;break;
+        }
         const std::wstring name=data.cFileName;
         if(is_dots(name) || (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
             continue;
