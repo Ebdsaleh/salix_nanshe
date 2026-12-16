@@ -219,6 +219,21 @@ if(NANSHE_ENABLE_LLAMA)
                 PROPERTIES TIMEOUT 10)
         endif()
 
+        # Supervised, model-backed binary stdin/stdout contract for future VCCC.
+        # It inherits parent pipes; no named pipe listener or service is opened.
+        add_executable(nanshe-model-stdio
+            src/platform/windows/NansheModelStdioMain.cpp
+            src/engine/llama/GraniteConversationEngine.cpp)
+        target_link_libraries(nanshe-model-stdio PRIVATE
+            nanshe_llama_engine nanshe_core)
+        target_compile_options(nanshe-model-stdio PRIVATE /W4 /WX)
+        if(BUILD_TESTING)
+            add_test(NAME nanshe.model_stdio.offline_frame
+                COMMAND nanshe-model-stdio --self-test)
+            set_tests_properties(nanshe.model_stdio.offline_frame
+                PROPERTIES TIMEOUT 10)
+        endif()
+
         add_executable(nanshe-model-probe
             src/platform/windows/NansheModelProbeMain.cpp)
         # The probe directly includes llama.h for the offline template test;
