@@ -190,7 +190,7 @@ int read_excerpt(const std::wstring& allowed_root, const std::wstring& rel,
     if (literal) {
         out << "MATCHES shown=" << matched << '\n';
         if (truncated_matches)
-            out << "[TRUNCATED after 20 matching lines]\n";
+            out << "[TRUNCATED after " << max_matches << " matching lines]\n";
     } else if (cursor < data.size() && line_no > MaxLines) {
         out << "[TRUNCATED after 80 lines]\n";
     }
