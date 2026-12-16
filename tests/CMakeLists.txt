@@ -112,6 +112,7 @@ foreach(scenario IN ITEMS
     system_injection
     wrong_model
     template_guard
+    system_context_scope
     history_two_turns
     history_bad_order
     history_control_injection

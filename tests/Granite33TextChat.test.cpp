@@ -58,6 +58,28 @@ void test(const std::string& name) {
             "llama", "granite-3.3", ValidTemplate), "wrong architecture accepted");
         require(!profile::supports_granite33_text_profile(
             "granite", "granite-4.0", ValidTemplate), "wrong version accepted");
+    } else if (name == "system_context_scope") {
+        using H = nanshe::core::ConversationHistory;
+        const std::vector<H::Message> turns{
+            {H::Role::User, "The example variable is cedar."},
+            {H::Role::Assistant, "The value is cedar."},
+            {H::Role::User, "What was the example variable?"}
+        };
+        require(profile::DefaultSystem.size() <= profile::MaxSystemBytes,
+                "system profile exceeds bounded budget");
+        require(profile::DefaultSystem.find("preceding conversation") !=
+                    std::string_view::npos,
+                "system does not describe recent conversation context");
+        require(profile::DefaultSystem.find("not permanent memory") !=
+                    std::string_view::npos,
+                "system misrepresents persistent memory");
+        require(profile::format_history(profile::DefaultSystem,turns,output),
+                "bounded session context formatting failed");
+        require(output.find("The example variable is cedar.") !=
+                    std::string::npos,
+                "restored prior user text was omitted");
+        require(output.find("The value is cedar.") != std::string::npos,
+                "restored prior assistant text was omitted");
     } else if (name == "history_two_turns") {
         using H = nanshe::core::ConversationHistory;
         const std::vector<H::Message> turns{
