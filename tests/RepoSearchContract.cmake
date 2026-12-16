@@ -7,9 +7,18 @@ string(RANDOM LENGTH 8 ALPHABET 0123456789abcdef nonce)
 set(top "${NANSHE_TEST_ROOT}/nanshe_repo_search_${nonce}")
 set(root "${top}/Allowed Root")
 set(outside "${top}/Allowed Root-neighbour")
-file(MAKE_DIRECTORY "${root}/src" "${root}/.git" "${outside}")
+file(MAKE_DIRECTORY "${root}/src/core" "${root}/docs" "${root}/.git" "${outside}")
 file(WRITE "${root}/README.md" "Project: Granite 3.3 local README\n")
 file(WRITE "${root}/src/Engine.cpp" "#include <vector>\nclass InferenceWorker {};\n")
+# Deliberate trap: the documentation quotes the exact C++ signature but
+# does NOT define it. Repository search must prefer the real source.
+file(WRITE "${root}/docs/mentions.md"
+    "InferenceWorker::InferenceWorker is defined in\n"
+    "DOC_ONLY_REFERENCE appears only in this note.\n")
+file(WRITE "${root}/src/core/InferenceWorker.cpp"
+    "// Constructor implementation, not just docs\n"
+    "InferenceWorker::InferenceWorker() {}\n")
+
 file(WRITE "${root}/.git/private.txt" "SENTINEL_HIDDEN hidden repo metadata\n")
 file(WRITE "${outside}/outside.md" "SENTINEL_OUTSIDE SHOULD NEVER LEAK\n")
 function(expect_search label search_root query allowed marker)
@@ -31,6 +40,13 @@ function(expect_search label search_root query allowed marker)
 endfunction()
 expect_search(readme_first "${root}" "Granite" TRUE "LINE 1: Project: Granite 3.3")
 expect_search(nested_cpp "${root}" "InferenceWorker" TRUE "LINE 2: class InferenceWorker")
+expect_search(definition_over_docs "${root}" "InferenceWorker::InferenceWorker"
+              TRUE "NANSHE READ-ONLY SOURCE: src\\core\\InferenceWorker.cpp")
+expect_search(definition_line "${root}" "InferenceWorker::InferenceWorker"
+              TRUE "LINE 2: InferenceWorker::InferenceWorker()")
+expect_search(document_fallback "${root}" "DOC_ONLY_REFERENCE"
+              TRUE "NANSHE READ-ONLY SOURCE: docs\\mentions.md")
+
 expect_search(not_found "${root}" "UNKNOWN_NEEDLE" FALSE "")
 expect_search(git_ignored "${root}" "SENTINEL_HIDDEN" FALSE "")
 expect_search(outside_ignored "${root}" "SENTINEL_OUTSIDE" FALSE "")
