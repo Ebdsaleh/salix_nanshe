@@ -137,3 +137,35 @@ the two-match grounded excerpt and the <=700-byte model evidence
 remain unchanged. Scans larger than 65,536 bytes still fail closed.
 The local native fixture now rejects a 65,537-byte file. Native
 acceptance at this source is pending.
+
+## One-root bounded repository discovery (developer candidate)
+
+New native command after build:
+
+    call scripts\windows\nanshe.bat repo-search "%CD%" "InferenceWorker"
+
+Inside the same resident GGUF chat-tools console:
+
+    /repo InferenceWorker|Where is the inference worker defined?
+
+This explicitly requested scan traverses at most 96 directories
+(depth <=5), visits at most 512 eligible source/doc files, and caps
+each directory's entries at 2048 before declaring the search
+incomplete. It skips reparse points and .git/vendor/out/build/cache
+directories and reads candidate content using the existing real
+Windows HANDLE-verifying file reader. Source scan is case-sensitive
+literal ASCII, not semantic vector search or model-chosen tools.
+
+The first valid matching file's two line-cited excerpts become one
+grounded prompt <=1024 bytes; only <=700 retrieved bytes are sent
+to Granite, with separate provenance in stdout. A scan that reaches
+its cap without a usable match returns RED rather than inventing
+completeness. READ and RESEARCH privilege boundaries are unchanged.
+
+The updated chat-tools-demo now sends 5 requests in one process:
+ordinary chat, explicit /file, /repo, /github and /web. It requires
+all five per-mode completion markers and four grounded source results.
+Total supervised child watchdog is 360s, still a kill rather than
+cooperative in-flight decoder cancellation. Native expected CTests
+are 128, including one new real-Windows repo search contract.
+The new source and live five-turn demo are NOT YET native verified.
