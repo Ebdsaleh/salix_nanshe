@@ -158,6 +158,8 @@ if(NANSHE_ENABLE_LLAMA)
                 COMMAND nanshe-model-probe --self-test-no-model)
             add_test(NAME nanshe.llama.granite_template_conformance
                 COMMAND nanshe-model-probe --self-test-granite-template)
+            add_test(NAME nanshe.llama.granite_history_template
+                COMMAND nanshe-model-probe --self-test-granite-history-template)
             add_test(NAME nanshe.windows_model_loopback.unavailable_model
                 COMMAND nanshe-model-loopback --self-test-no-model)
         endif()

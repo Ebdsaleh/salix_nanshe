@@ -232,3 +232,27 @@ with `nanshe.bat archive-legacy`. See
 The current source introduces one archive contract CTest in addition
 to the 16 model-free worker tests. The last owner-native CPU result
 is 76/76; **93 CPU CTests are expected**, pending ERIDU validation.
+
+
+## Supervised CPU-only multi-turn Granite console (source candidate)
+
+After the owner-native 105/105 CPU CTests PASS at 2337c798, the test
+branch adds a bounded multi-turn Granite conversation and a one-worker
+interactive console. This newer source is **not yet MSVC-accepted**, and no
+20–30-turn model-backed demonstration has been observed at its revision.
+The earlier single-turn GGUF probe and Windows pipe loopback are unchanged.
+
+Native validation: call scripts\windows\nanshe.bat sync-model
+Then run: call scripts\windows\nanshe.bat model-conversation active_model
+(or provide a trusted explicit GGUF path).
+
+Type successive single-line prompts and /exit to stop. Only one local
+in-memory conversation is supported; the last four completed pairs are
+bounded, replayed as correct Granite user/assistant turns and cleared
+from KV between generations. If the model's 2048-token context is too
+small, oldest complete pairs are omitted from the temporary prompt.
+Generation errors restore the previous history rather than keeping an
+orphan user turn. No disk memory, external tools, VCCC integration, model
+download, service, network listener or active decode cancellation exists
+yet. Strict '<' text refusal remains in this development profile.
+See docs/GRANITE_CONVERSATION_DEMO_V1.md for exact evidence requirements.

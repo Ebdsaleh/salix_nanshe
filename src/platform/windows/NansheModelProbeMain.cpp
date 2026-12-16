@@ -12,6 +12,8 @@
 #include <limits>
 #include <string>
 #include <utility>
+#include <vector>
+#include <core/ConversationHistory.h>
 
 namespace {
 
@@ -70,6 +72,36 @@ int no_model_granite_template_test() {
     return 0;
 }
 
+
+int no_model_granite_history_template_test() {
+    namespace fmt = nanshe::engine::llama::chat;
+    using H = nanshe::core::ConversationHistory;
+    const std::string system(fmt::DefaultSystem);
+    const std::string user1("Remember orange");
+    const std::string reply1("I will remember orange");
+    const std::string user2("What color?");
+    const std::vector<H::Message> turns{
+        {H::Role::User, user1}, {H::Role::Assistant, reply1},
+        {H::Role::User, user2}
+    };
+    std::string expected;
+    if (!fmt::format_history(system, turns, expected)) return 1;
+    const llama_chat_message messages[4] = {
+        {"system", system.c_str()}, {"user", user1.c_str()},
+        {"assistant", reply1.c_str()}, {"user", user2.c_str()}
+    };
+    const int32_t needed = llama_chat_apply_template(
+        "granite", messages, 4, true, nullptr, 0);
+    if (needed <= 0 || static_cast<std::size_t>(needed) != expected.size())
+        return 2;
+    std::string reference(static_cast<std::size_t>(needed), '\0');
+    const int32_t written = llama_chat_apply_template(
+        "granite", messages, 4, true, reference.data(), needed);
+    if (written != needed || reference != expected) return 3;
+    std::cout << "PASS: multi-turn Granite encoding equals pinned builtin\n";
+    return 0;
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -78,6 +110,10 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (argc == 2 && std::wstring(argv[1]) == L"--self-test-granite-template") {
         return no_model_granite_template_test();
+    }
+    if (argc == 2 && std::wstring(argv[1]) ==
+        L"--self-test-granite-history-template") {
+        return no_model_granite_history_template_test();
     }
     const bool chat_mode = argc == 4 && std::wstring(argv[1]) == L"--chat";
     if (!chat_mode && argc != 3) {
