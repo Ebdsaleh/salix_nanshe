@@ -10,6 +10,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <chrono>
+#include <cctype>
+#include <string_view>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -142,6 +144,57 @@ const std::vector<std::string>& builtin_smoke_prompts() {
     return prompts;
 }
 
+
+bool smoke_recall_marker(std::size_t turn_index, std::string_view& marker) noexcept {
+    // These specific probes ask about recent public synthetic facts.
+    // We intentionally DO NOT score later facts likely evicted by the
+    // four-pair history window or judge free-form semantic correctness.
+    switch (turn_index) {
+    case 2:
+    case 4: marker = "cedar"; return true;
+    case 8:
+    case 10: marker = "42"; return true;
+    case 14:
+    case 17: marker = "lantern"; return true;
+    default: return false;
+    }
+}
+
+bool response_contains_recall_marker(std::string_view response,
+                                     std::string_view marker) {
+    std::string normalized;
+    normalized.reserve(response.size());
+    for (unsigned char byte : response) {
+        // Only ASCII markers, leave any UTF-8 high bytes unmodified.
+        if (byte >= 'A' && byte <= 'Z') byte = static_cast<unsigned char>(
+            byte - 'A' + 'a');
+        normalized.push_back(static_cast<char>(byte));
+    }
+    return normalized.find(marker) != std::string::npos;
+}
+
+int recall_scoring_self_test() {
+    std::string_view marker;
+    if (!smoke_recall_marker(2, marker) || marker != "cedar" ||
+        !smoke_recall_marker(4, marker) || marker != "cedar" ||
+        !smoke_recall_marker(8, marker) || marker != "42" ||
+        !smoke_recall_marker(10, marker) || marker != "42" ||
+        !smoke_recall_marker(14, marker) || marker != "lantern" ||
+        !smoke_recall_marker(17, marker) || marker != "lantern")
+        return 1;
+    if (smoke_recall_marker(0, marker) || smoke_recall_marker(19, marker))
+        return 2;
+    if (!response_contains_recall_marker("The word is CEDAR.", "cedar") ||
+        !response_contains_recall_marker("CodeName: Lantern", "lantern") ||
+        !response_contains_recall_marker("It was 42.", "42"))
+        return 3;
+    if (response_contains_recall_marker("Cannot remember.", "lantern") ||
+        response_contains_recall_marker("Forty-two maybe", "42"))
+        return 4;
+    std::cout << "PASS: six limited recall markers, ASCII case folding\n";
+    return 0;
+}
+
 int smoke_fixture_self_test() {
     const auto& expected = builtin_smoke_prompts();
     if (expected.size() != 20) return 1;
@@ -187,6 +240,8 @@ int wmain(int argc, wchar_t** argv) {
         return replay_parser_self_test();
     if (argc == 2 && std::wstring(argv[1]) == L"--self-test-smoke-fixture")
         return smoke_fixture_self_test();
+    if (argc == 2 && std::wstring(argv[1]) == L"--self-test-recall-scoring")
+        return recall_scoring_self_test();
     const bool replay_mode = argc == 4 &&
         std::wstring(argv[1]) == L"--replay";
     const bool smoke_mode = argc == 3 &&
@@ -239,9 +294,13 @@ int wmain(int argc, wchar_t** argv) {
             std::cout << "[Nanshe] Synthetic public 20-turn smoke replay; no input file.\n";
         }
         std::size_t completed = 0, failed = 0;
+        std::size_t recall_matches = 0, recall_misses = 0, recall_unavailable = 0;
         std::int64_t elapsed_ms = 0;
         for (std::size_t i = 0; i < replay_prompts.size(); ++i) {
             const std::string& prompt = replay_prompts[i];
+            std::string_view recall_marker;
+            const bool recall_probe = smoke_mode &&
+                smoke_recall_marker(i, recall_marker);
             std::cout << "REPLAY turn=" << (i + 1) << " You> " << prompt << '\n';
             const auto started = std::chrono::steady_clock::now();
             const auto ticket = worker.submit(prompt);
@@ -249,6 +308,7 @@ int wmain(int argc, wchar_t** argv) {
                     nanshe::core::InferenceDispatchQueue::SubmitStatus::Accepted) {
                 ++failed;
                 std::cout << "REPLAY result=admission-failed\n";
+                if (recall_probe) ++recall_unavailable;
                 continue;
             }
             const auto outcome = ticket.result.get();
@@ -259,11 +319,21 @@ int wmain(int argc, wchar_t** argv) {
                 ++completed;
                 std::cout << "REPLAY result=completed elapsed_ms=" << ms
                           << " Nanshe> " << outcome.text << '\n';
+                if (recall_probe) {
+                    const bool hit =
+                        response_contains_recall_marker(outcome.text, recall_marker);
+                    if (hit) ++recall_matches;
+                    else ++recall_misses;
+                    std::cout << "RECALL turn=" << (i+1)
+                              << " expected=" << recall_marker
+                              << " marker_present=" << (hit ? "yes" : "no") << '\n';
+                }
             } else {
                 ++failed;
                 std::cout << "REPLAY result=failed reason="
                           << failure_label(outcome.failure)
                           << " elapsed_ms=" << ms << '\n';
+                if (recall_probe) ++recall_unavailable;
             }
         }
         worker.stop_and_join(
@@ -271,6 +341,11 @@ int wmain(int argc, wchar_t** argv) {
         std::cout << "REPLAY SUMMARY turns=" << replay_prompts.size()
                   << " completed=" << completed << " failed=" << failed
                   << " inference_elapsed_ms=" << elapsed_ms << '\n';
+        if (smoke_mode) {
+            std::cout << "RECALL SUMMARY expected=6 matched=" << recall_matches
+                      << " missed=" << recall_misses
+                      << " unavailable=" << recall_unavailable << '\n';
+        }
         // The score is transport/model-completion only; semantic quality
         // requires independent review of the actual generated answers.
         return failed == 0 ? 0 : 5;

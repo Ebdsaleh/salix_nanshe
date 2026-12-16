@@ -124,3 +124,19 @@ byte-bound selector: 8192 for Granite role-formatted prompts and
 cover the exact boundaries. Expected CPU model suite: 120. Native
 MSVC and real Granite 20-turn generation remain pending at this SHA;
 a passing model-free fixture does NOT establish a real model fix.
+
+
+## Optional, deliberately narrow recall rubric
+
+The source candidate also scores six fixed probes within the public
+synthetic 20-turn `--smoke` dialogue (turns 3, 5, 9, 11, 15, 18).
+The check looks only for case-insensitive ASCII markers `cedar`,
+`42`, or `lantern` in the corresponding model output. It records
+matched, missed, or unavailable responses independently of the
+completion/failure count. This is an **observable signal**, not
+proof of understanding, factual correctness, or retained
+history outside the four-complete-pair window. The rubric is
+not applied to private owner inputs. A no-model
+`nanshe.granite_conversation.recall_scoring` CTest covers the
+deterministic markers and matching rules. CPU model suite is
+expected to register **121 CTests** at this unverified source.
