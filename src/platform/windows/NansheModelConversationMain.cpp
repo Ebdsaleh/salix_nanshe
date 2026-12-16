@@ -60,7 +60,19 @@ bool read_replay_prompts(std::istream& source,
     std::size_t bytes = 0;
     while (std::getline(source, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line == "/exit") break; // transcript terminator, never model text
+        if (line == "/exit") {
+            // Exit must be the final significant record. Never silently
+            // accept a file containing hidden later test prompts.
+            std::string after;
+            while (std::getline(source, after)) {
+                if (!after.empty() && after != "\r") return false;
+            }
+            break;
+        }
+        if (parsed.empty() && line.size() >= 3 &&
+            static_cast<unsigned char>(line[0]) == 0xef &&
+            static_cast<unsigned char>(line[1]) == 0xbb &&
+            static_cast<unsigned char>(line[2]) == 0xbf) return false;
         if (line.empty() || line.size() > 1024 ||
             line.find('\0') != std::string::npos ||
             line.find('\r') != std::string::npos)
@@ -93,6 +105,10 @@ int replay_parser_self_test() {
     if (read_replay_prompts(null_input, prompts)) return 5;
     std::istringstream malformed(std::string("\xC0\xAF\n"));
     if (read_replay_prompts(malformed, prompts)) return 6;
+    std::istringstream trailing("hello\n/exit\nhidden input\n");
+    if (read_replay_prompts(trailing, prompts)) return 7;
+    std::istringstream bom(std::string("\xEF\xBB\xBFhello\n"));
+    if (read_replay_prompts(bom, prompts)) return 8;
     std::cout << "PASS: bounded replay parser, CRLF, exit, invalid cases\n";
     return 0;
 }
