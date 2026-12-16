@@ -130,7 +130,7 @@ def main() -> int:
     print("REPO ANSWER QUALITY expected=InferenceWorker.cpp "
           f"filename_named={'yes' if repo_semantic_hit else 'no'} "
           "(separate from source integrity)")
-    if (result != 0 or replies != 5 or verified != 4
+    if (return_code != 0 or replies != 5 or verified != 4
             or not sources_present or not answers_present
             or actual_completed != expected_completed):
         print("[Nanshe] RED: real model or network path did not satisfy all gates.",
