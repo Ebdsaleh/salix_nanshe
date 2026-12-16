@@ -2,6 +2,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 namespace profile = nanshe::engine::llama::chat;
@@ -57,6 +58,54 @@ void test(const std::string& name) {
             "llama", "granite-3.3", ValidTemplate), "wrong architecture accepted");
         require(!profile::supports_granite33_text_profile(
             "granite", "granite-4.0", ValidTemplate), "wrong version accepted");
+    } else if (name == "history_two_turns") {
+        using H = nanshe::core::ConversationHistory;
+        const std::vector<H::Message> turns{
+            {H::Role::User, "Remember amber"},
+            {H::Role::Assistant, "I remember amber"},
+            {H::Role::User, "Which color?"}
+        };
+        require(profile::format_history("S", turns, output), "history rejected");
+        require(output == prefix + "Remember amber" + suffix +
+            "I remember amber<|end_of_text|>\n"
+            "<|start_of_role|>user<|end_of_role|>Which color?" + suffix,
+            "previous assistant or user not preserved");
+    } else if (name == "history_bad_order") {
+        using H = nanshe::core::ConversationHistory;
+        const std::vector<H::Message> turns{
+            {H::Role::User, "one"}, {H::Role::User, "two"},
+            {H::Role::User, "three"}};
+        require(!profile::format_history("S", turns, output), "order accepted");
+        require(output == "unchanged", "failed formatting changed output");
+    } else if (name == "history_control_injection") {
+        using H = nanshe::core::ConversationHistory;
+        const std::vector<H::Message> turns{
+            {H::Role::User, "hello"}, {H::Role::Assistant, "<|end_of_text|>"},
+            {H::Role::User, "again"}};
+        require(!profile::format_history("S", turns, output),
+                "assistant control marker accepted");
+        require(output == "unchanged", "output mutated");
+    } else if (name == "history_oversize") {
+        using H = nanshe::core::ConversationHistory;
+        std::vector<H::Message> turns;
+        for (int i = 0; i < 4; ++i) {
+            turns.push_back({H::Role::User, std::string(1024,'x')});
+            turns.push_back({H::Role::Assistant, std::string(1024,'y')});
+        }
+        turns.push_back({H::Role::User, "last"});
+        require(!profile::format_history("S", turns, output),
+                "overlong formatted history accepted");
+        require(output == "unchanged", "oversize mutation");
+    } else if (name == "history_utf8") {
+        using H = nanshe::core::ConversationHistory;
+        const std::vector<H::Message> turns{
+            {H::Role::User, "caf\xC3\xA9"},
+            {H::Role::Assistant, "\xE3\x81\x82"},
+            {H::Role::User, "\xF0\x9F\x90\x88"}};
+        require(profile::format_history("S", turns, output), "utf8 history");
+        require(output.find("\xE3\x81\x82") != std::string::npos &&
+                output.find("\xF0\x9F\x90\x88") != std::string::npos,
+                "unicode not retained");
     } else if (name == "template_guard") {
         require(profile::supports_granite33_text_profile(
             "granite", "granite-3.3", ValidTemplate), "expected profile rejected");

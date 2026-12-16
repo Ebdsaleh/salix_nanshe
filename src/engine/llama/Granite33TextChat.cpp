@@ -74,4 +74,44 @@ bool format_single_user_turn(
     return true;
 }
 
+
+bool format_history(
+    std::string_view system,
+    const std::vector<nanshe::core::ConversationHistory::Message>& turns,
+    std::string& result) {
+    using Role = nanshe::core::ConversationHistory::Role;
+    if (system.empty() || system.size() > MaxSystemBytes ||
+        !safe_text(system) || turns.empty() || turns.size() > 33 ||
+        turns.size() % 2 == 0) return false;
+
+    // Never promote arbitrary model/user text into formatting/control tokens.
+    std::string formatted;
+    formatted.reserve(MaxHistoryFormattedBytes);
+    const auto append_message = [&formatted](
+        std::string_view role, std::string_view text) {
+        formatted.append(StartRole.data(), StartRole.size());
+        formatted.append(role.data(), role.size());
+        formatted.append(EndRole.data(), EndRole.size());
+        formatted.append(text.data(), text.size());
+        formatted.append(EndText.data(), EndText.size());
+        formatted += '\n';
+    };
+    append_message("system", system);
+    for (std::size_t i = 0; i < turns.size(); ++i) {
+        const auto required = (i % 2 == 0) ? Role::User : Role::Assistant;
+        const auto& message = turns[i];
+        if (message.role != required || message.text.size() > MaxUserBytes ||
+            !safe_text(message.text)) return false;
+        append_message(required == Role::User ? "user" : "assistant",
+                       message.text);
+        if (formatted.size() > MaxHistoryFormattedBytes) return false;
+    }
+    formatted.append(StartRole.data(), StartRole.size());
+    formatted += "assistant";
+    formatted.append(EndRole.data(), EndRole.size());
+    if (formatted.size() > MaxHistoryFormattedBytes) return false;
+    result = std::move(formatted);
+    return true;
+}
+
 } // namespace nanshe::engine::llama::chat

@@ -112,6 +112,11 @@ foreach(scenario IN ITEMS
     system_injection
     wrong_model
     template_guard
+    history_two_turns
+    history_bad_order
+    history_control_injection
+    history_oversize
+    history_utf8
 )
     add_test(NAME "nanshe.granite_format.${scenario}"
         COMMAND nanshe_granite_format_test "${scenario}")

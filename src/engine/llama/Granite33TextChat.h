@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <vector>
+#include <core/ConversationHistory.h>
 
 namespace nanshe::engine::llama::chat {
 
@@ -28,6 +30,15 @@ bool supports_granite33_text_profile(
 bool format_single_user_turn(
     std::string_view system,
     std::string_view user,
+    std::string& result);
+
+// Full bounded multi-turn instruction rendering. The final message is
+// a pending user turn; only complete preceding user/assistant pairs allowed.
+// Failures leave result unchanged. All message content remains literal text.
+constexpr std::size_t MaxHistoryFormattedBytes = 8192;
+bool format_history(
+    std::string_view system,
+    const std::vector<nanshe::core::ConversationHistory::Message>& turns,
     std::string& result);
 
 } // namespace nanshe::engine::llama::chat
