@@ -61,28 +61,58 @@ def main() -> int:
     print(text, end="")
     replies = text.count("Nanshe> ")
     verified = text.count("[Nanshe] Verified source data")
-    actual_completed = [
-        line.removeprefix("[Nanshe] CHAT_RESULT mode=").removesuffix(
-            " status=completed")
-        for line in text.splitlines()
-        if line.startswith("[Nanshe] CHAT_RESULT mode=")
-        and line.endswith(" status=completed")
-    ]
     expected_completed = ["chat", "local", "repo", "github", "web"]
-
-    sources_present = (
-        text.count("NANSHE READ-ONLY SOURCE: README.md") >= 2
-        and "NANSHE READ-ONLY SOURCE: src\\core\\InferenceWorker.cpp" in text
-        and "NANSHE GITHUB SOURCE:" in text
-        and "LIVE WEB SOURCE:" in text
-    )
+    # Associate each tool's evidence with its own completed response.
+    # A citation from some *other* turn cannot satisfy a missing source.
+    segments: dict[str, str] = {}
+    actual_completed: list[str] = []
+    buffer: list[str] = []
+    start_marker = "[Nanshe] CHAT_RESULT mode="
+    end_marker = " status=completed"
+    for line in text.splitlines():
+        if line.startswith(start_marker) and line.endswith(end_marker):
+            mode = line[len(start_marker):-len(end_marker)]
+            actual_completed.append(mode)
+            segments[mode] = "\n".join(buffer)
+            buffer = []
+        else:
+            buffer.append(line)
+    expected_sources = {
+        "local": "NANSHE READ-ONLY SOURCE: README.md",
+        "repo": "NANSHE READ-ONLY SOURCE: src\\core\\InferenceWorker.cpp",
+        "github": "NANSHE GITHUB SOURCE:",
+        "web": "LIVE WEB SOURCE:",
+    }
+    source_ok = {
+        mode: (marker in segments.get(mode, "") and
+               ("LINE " in segments.get(mode, "") if mode != "web"
+                else "EXTRACT (untrusted; text only):" in segments.get(mode, "")))
+        for mode, marker in expected_sources.items()
+    }
+    sources_present = all(source_ok.values())
+    answers_present = all("Nanshe> " in segments.get(mode, "")
+                          for mode in expected_completed)
+    repo_answers = [
+        line.split("Nanshe> ", 1)[1]
+        for line in segments.get("repo", "").splitlines()
+        if "Nanshe> " in line
+    ]
+    repo_semantic_hit = any("InferenceWorker.cpp" in answer
+                            for answer in repo_answers)
     print("CHAT-TOOLS DEMO SUMMARY expected_replies=5 completed_replies="
-          f"{replies} expected_sources=3 verified_sources={verified} "
-          f"all_three_source_classes={'yes' if sources_present else 'no'}")
+          f"{replies} expected_sources=4 verified_sources={verified} "
+          f"all_four_source_classes={'yes' if sources_present else 'no'}")
     print("CHAT-TOOLS COMPLETIONS expected=" + ",".join(expected_completed)
           + " observed=" + ",".join(actual_completed))
+    print("CHAT-TOOLS SOURCE-BY-MODE " + " ".join(
+        f"{mode}={'yes' if source_ok[mode] else 'no'}"
+        for mode in expected_sources))
+    print("REPO ANSWER QUALITY expected=InferenceWorker.cpp "
+          f"filename_named={'yes' if repo_semantic_hit else 'no'} "
+          "(separate from source integrity)")
     if (result != 0 or replies != 5 or verified != 4
-            or not sources_present or actual_completed != expected_completed):
+            or not sources_present or not answers_present
+            or actual_completed != expected_completed):
         print("[Nanshe] RED: real model or network path did not satisfy all gates.",
               file=sys.stderr)
         return 5
