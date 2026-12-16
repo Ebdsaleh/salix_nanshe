@@ -6,8 +6,10 @@
 
 namespace nanshe::engine::llama {
 
-GraniteConversationEngine::GraniteConversationEngine()
-    : history_(nanshe::core::ConversationHistory::Limits{4, 1024, 4096}) {}
+GraniteConversationEngine::GraniteConversationEngine(
+    ConversationModelProfile profile)
+    : profile_(profile),
+      history_(nanshe::core::ConversationHistory::Limits{4, 1024, 4096}) {}
 
 bool GraniteConversationEngine::load_model_asset(const std::string& path) {
     history_.clear();
@@ -28,7 +30,9 @@ std::string GraniteConversationEngine::predict_next_sequence(
         throw nanshe::core::InferenceFailure(nanshe::core::InferenceFailureCode::InvalidInput);
     try {
         const std::string answer =
-            model_.predict_granite_history(history_.snapshot());
+            profile_ == ConversationModelProfile::Qwen4
+                ? model_.predict_qwen4_history(history_.snapshot())
+                : model_.predict_granite_history(history_.snapshot());
         // Legacy Llama errors use string prefixes: strictly DEV-only.
         // A typed inference-result adapter is still future work.
         using Error = nanshe::core::InferenceFailure;
@@ -40,10 +44,13 @@ std::string GraniteConversationEngine::predict_next_sequence(
                 throw Error(Code::ModelUnavailable);
             if (answer == "Error: Prompt leaves insufficient context." ||
                 answer == "Error: Prompt token count exceeds model context." ||
-                answer == "Error: Granite prompt cannot fit model context.")
+                answer == "Error: Granite prompt cannot fit model context." ||
+                answer == "Error: Qwen4 prompt cannot fit model context.")
                 throw Error(Code::ContextLimit);
             if (answer == "Error: Granite history contains unsupported text or size." ||
-                answer == "Error: Pinned Granite template encoding mismatch.")
+                answer == "Error: Pinned Granite template encoding mismatch." ||
+                answer == "Error: Unsupported Qwen4 chat metadata." ||
+                answer == "Error: Qwen4 native chat template is unavailable.")
                 throw Error(Code::FormatRejected);
             throw Error(Code::BackendError);
         }
