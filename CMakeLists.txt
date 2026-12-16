@@ -80,6 +80,19 @@ if(WIN32)
 endif()
 
 if(WIN32)
+    # Explicit operator-controlled private session save/resume; no autosave.
+    add_library(nanshe_checkpoint_store STATIC
+        src/platform/windows/NansheCheckpointStore.cpp)
+    target_include_directories(nanshe_checkpoint_store PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(nanshe_checkpoint_store PUBLIC nanshe_core)
+    target_compile_features(nanshe_checkpoint_store PUBLIC cxx_std_17)
+    if(MSVC)
+        target_compile_options(nanshe_checkpoint_store PRIVATE /W4 /WX)
+    endif()
+endif()
+
+if(WIN32)
     # Public GitHub HTTPS-only exact-commit read; no model or credentials.
     add_library(nanshe_github_read_core STATIC
         src/platform/windows/NansheGithubRead.cpp)
@@ -200,7 +213,8 @@ if(NANSHE_ENABLE_LLAMA)
             src/engine/llama/GraniteConversationEngine.cpp)
         target_link_libraries(nanshe-model-conversation PRIVATE
             nanshe_llama_engine nanshe_core nanshe_local_read_core
-            nanshe_github_read_core nanshe_web_research_core)
+            nanshe_github_read_core nanshe_web_research_core
+            nanshe_checkpoint_store)
         target_compile_options(nanshe-model-conversation PRIVATE /W4 /WX)
         if(BUILD_TESTING)
             add_test(NAME nanshe.granite_conversation.unavailable_model
