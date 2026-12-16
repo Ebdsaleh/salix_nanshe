@@ -62,3 +62,23 @@ After source compiles and actual replay is recorded on the exact commit,
 we can add owner-controlled expected markers and a quality rubric. Continue
 read-only local files/GitHub and sourced web research independently under
 the canonical owner directive; PR #1 stays draft and unmerged.
+
+
+## Automatically archived private model replay
+
+After a GREEN sync-model run at the current exact source revision,
+run this one command from the existing VS2022 x64 Developer CMD:
+
+    call scripts\windows\nanshe.bat replay-model active_model "%USERPROFILE%\Desktop\SalixNanshe_OwnerChat_Replay_PRIVATE_2026-12-16.txt"
+
+This supervised model call reads an explicit private replay file and
+reuses one resident CPU Granite worker for up to thirty turns. It records
+model responses, sanitised failure reasons, and durations inside an
+immutable unique-run-ID evidence ZIP and matching Desktop transcript.
+No manual stdout redirection is needed. This is an actual model trial,
+NOT a CTest. An outcome of PASS means zero failed model/admission calls,
+not that the answers are correct, grounded or recall all prior context.
+
+Original user prompts, model outputs, and local model paths can appear
+in the evidence, which must remain PRIVATE and outside source Git.
+No external services, agent execution or automatic model download.

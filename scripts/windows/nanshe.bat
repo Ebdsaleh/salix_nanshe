@@ -27,6 +27,7 @@ if /I "%NANSHE_ACTION%"=="model-probe" goto :model_probe
 if /I "%NANSHE_ACTION%"=="model-chat" goto :model_chat
 if /I "%NANSHE_ACTION%"=="model-loopback" goto :model_loopback
 if /I "%NANSHE_ACTION%"=="model-conversation" goto :model_conversation
+if /I "%NANSHE_ACTION%"=="replay-model" goto :replay_model
 if /I "%NANSHE_ACTION%"=="set-model" goto :set_model
 if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo [NANSHE] ERROR: Unknown command "%NANSHE_ACTION%".
@@ -52,6 +53,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo   model-chat  Granite 3.3 text-only instruction probe: nanshe model-chat "MODEL.gguf" "prompt"
  echo   model-loopback  One local CPU pipe exchange: model-loopback active_model [prompt]
  echo   model-conversation  Granite chat: model-conversation active_model [--replay FILE]
+ echo   replay-model  Private logged Granite replay: replay-model active_model "prompts.txt"
  echo   set-model  Store GGUF path privately outside Git: set-model "MODEL.gguf"
  echo   coverage   Not wired yet: fails explicitly rather than claiming coverage
  echo Set NANSHE_ROOT if checkout is not in the expected ERIDU directory.
@@ -408,6 +410,58 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  exit /b %ERRORLEVEL%
 
 
+
+:replay_model
+ rem Supervised, explicit private replay through the existing local CPU worker.
+ rem Evidence remains outside source Git, including user prompts and answers.
+ call :begin_evidence
+ if errorlevel 1 exit /b 3
+ echo [NANSHE] Private Granite replay evidence: %NANSHE_RUN_ID%
+ call :replay_model_core "%~2" "%~3" >"%NANSHE_EVIDENCE_DIR%\console_output.txt" 2>&1
+ set "NANSHE_RUN_RC=%ERRORLEVEL%"
+ type "%NANSHE_EVIDENCE_DIR%\console_output.txt"
+ set "NANSHE_OUTCOME=FAIL"
+ if "%NANSHE_RUN_RC%"=="0" set "NANSHE_OUTCOME=PASS"
+ call :publish_evidence
+ if errorlevel 1 (
+     echo [NANSHE] RED: Replay evidence packaging failed; original log preserved in "%NANSHE_EVIDENCE_DIR%".
+     if "%NANSHE_RUN_RC%"=="0" exit /b 3
+ )
+ exit /b %NANSHE_RUN_RC%
+
+:replay_model_core
+ if "%~1"=="" (
+     echo [NANSHE] ERROR: Supply active_model or a trusted GGUF path.
+     exit /b 2
+ )
+ if "%~2"=="" (
+     echo [NANSHE] ERROR: Supply the explicit private replay file path.
+     exit /b 2
+ )
+ set "NANSHE_REPLAY_MODEL=%~1"
+ if /I "%~1"=="active_model" set "NANSHE_REPLAY_MODEL=%NANSHE_MODEL%"
+ if not defined NANSHE_REPLAY_MODEL (
+     echo [NANSHE] ERROR: active_model is not configured.
+     exit /b 2
+ )
+ if not exist "%NANSHE_REPLAY_MODEL%" (
+     echo [NANSHE] ERROR: Trusted Granite GGUF not found.
+     exit /b 2
+ )
+ if not exist "%~2" (
+     echo [NANSHE] ERROR: Private replay file not found.
+     exit /b 2
+ )
+ set "NANSHE_REPLAY_EXE=%NANSHE_MODEL_BUILD%\nanshe-model-conversation.exe"
+ if not exist "%NANSHE_REPLAY_EXE%" (
+     echo [NANSHE] ERROR: Replay executable not built; run sync-model first.
+     exit /b 2
+ )
+ echo [NANSHE] PRIVATE LOCAL MODEL REPLAY; THIS COMMAND DOES NOT RUN CTests.
+ echo [NANSHE] Source revision:
+ git -C "%NANSHE_ROOT%" log -1 --format="%%H"
+ "%NANSHE_REPLAY_EXE%" --replay "%NANSHE_REPLAY_MODEL%" "%~2"
+ exit /b %ERRORLEVEL%
 
 :model_conversation
  set "NANSHE_CONVERSATION_EXE=%NANSHE_MODEL_BUILD%\nanshe-model-conversation.exe"

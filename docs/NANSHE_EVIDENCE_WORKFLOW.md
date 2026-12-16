@@ -119,3 +119,13 @@ formatter declaration before the 117 expected CTests could run. The
 include-only fix is committed at `d12dbcf`. This evidence-naming change
 is a separate new candidate, not yet owner-native tested. Preserve the
 failed run archive and validate the complete new gate before acceptance.
+
+
+## Separate real Granite replay evidence
+
+The optional replay-model action archives real GGUF conversation
+outputs into the same run-ID-protected Desktop ZIP/log/sidecar layout.
+Its status is separate from native CTests; a successful process exit
+never certifies factual accuracy, long-range memory or security.
+The raw user prompts and answers are PRIVATE and never go into public
+source control. No polling or unapproved network activity is introduced.
