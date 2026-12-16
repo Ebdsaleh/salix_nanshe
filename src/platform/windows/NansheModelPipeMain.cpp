@@ -229,14 +229,30 @@ int wmain(int argc,wchar_t** argv) {
     }
     std::wstring root,pipe=nanshe::platform::windows::DefaultPipeName;
     bool once=false;
+    unsigned max_requests=0; // Zero means foreground until explicit Ctrl+C.
     for(int i=2;i<argc;++i) {
         const std::wstring_view a(argv[i]);
         if(a==L"--root"&&i+1<argc)root=argv[++i];
         else if(a==L"--pipe"&&i+1<argc)pipe=argv[++i];
         else if(a==L"--once")once=true;
+        else if(a==L"--max-requests" && i+1<argc) {
+            const std::wstring count(argv[++i]);
+            if(count.empty() || count.size()>2) return 2;
+            unsigned value=0;
+            for(const wchar_t digit:count) {
+                if(digit<L'0'||digit>L'9')return 2;
+                value=value*10+static_cast<unsigned>(digit-L'0');
+            }
+            if(value<1 || value>8) return 2;
+            max_requests=value;
+        }
         else {
             std::cerr<<"[Nanshe] Unsupported server option.\n";return 2;
         }
+    }
+    if(once && max_requests!=0) {
+        std::cerr<<"[Nanshe] --once and --max-requests are exclusive.\n";
+        return 2;
     }
     std::string path;
     if(!to_utf8(argv[1],path))return 2;
@@ -256,10 +272,13 @@ int wmain(int argc,wchar_t** argv) {
         if(!server.serve_once(pipe))rc=5;
     } else {
         // One client per accepted connection; no model parallelism.
-        while(!stop_requested.load()) {
-            if(!server.serve_once(pipe) && !stop_requested.load())
-                Sleep(50);
+        unsigned completed=0;
+        while(!stop_requested.load() &&
+              (max_requests==0 || completed<max_requests)) {
+            if(server.serve_once(pipe)) ++completed;
+            else if(!stop_requested.load()) Sleep(50);
         }
+        if(max_requests!=0 && completed<max_requests)rc=5;
     }
     worker.stop_and_join(
         nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
