@@ -217,3 +217,14 @@ answer from the selected source. The five-turn demonstration now
 checks source evidence within each matched turn and reports answer
 quality separately from tool provenance. No native source acceptance
 is claimed for these post-fd65c17 changes.
+
+## Qualified C++ symbol filename ranking
+
+After accepted 138/138 native tests and a real /repo answer at
+`7ecbc464`, source ranking now uses a conservative filename hint:
+for qualified `Class::member`, prioritize `Class.cpp`/`Class.h` over
+other code files containing a textual mention. It does not claim
+semantic/AST verification. The real Windows CTest includes an
+earlier-sorting `src/AAAReference.cpp` false-positive comment and
+still requires the real `src/core/InferenceWorker.cpp` source.
+This candidate requires a new native build and test gate.

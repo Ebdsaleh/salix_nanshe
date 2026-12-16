@@ -19,6 +19,9 @@ file(WRITE "${root}/src/core/InferenceWorker.cpp"
     "// Constructor implementation, not just docs\n"
     "InferenceWorker::InferenceWorker() {}\n")
 
+# False-positive C++ comment in a filename sorting earlier than the true implementation.
+file(WRITE "${root}/src/AAAReference.cpp"
+    "// InferenceWorker::InferenceWorker is defined elsewhere\n")
 file(WRITE "${root}/.git/private.txt" "SENTINEL_HIDDEN hidden repo metadata\n")
 file(WRITE "${outside}/outside.md" "SENTINEL_OUTSIDE SHOULD NEVER LEAK\n")
 function(expect_search label search_root query allowed marker)

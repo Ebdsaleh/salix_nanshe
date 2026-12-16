@@ -100,6 +100,23 @@ bool source_order(const std::wstring& a,const std::wstring& b) {
     if(a_src!=b_src) return a_src;
     return lower(a)<lower(b);
 }
+std::wstring base_name_without_extension(const std::wstring& path) {
+    const auto slash=path.find_last_of(L'\\');
+    const auto dot=path.find_last_of(L'.');
+    const std::size_t start=slash==std::wstring::npos?0:slash+1;
+    const std::size_t end=dot==std::wstring::npos||dot<start?
+        path.size():dot;
+    return lower(path.substr(start,end-start));
+}
+bool ranked_source_order(const std::wstring& a,const std::wstring& b,
+                         const std::wstring& class_name) {
+    if(!class_name.empty()) {
+        const bool a_named=base_name_without_extension(a)==class_name;
+        const bool b_named=base_name_without_extension(b)==class_name;
+        if(a_named!=b_named)return a_named;
+    }
+    return source_order(a,b);
+}
 void scan(SearchState& state, const std::wstring& relative,
           std::size_t depth) {
     if(state.truncated) return;
@@ -173,8 +190,19 @@ RepositoryEvidence search_local_repository(const std::wstring& allowed_root,
     // A cap hit means the candidate set is incomplete: do not claim the
     // first match is the best one or that the repository was fully searched.
     if(state.truncated) return {7,{}};
+    std::wstring class_name;
+    const auto separator=literal.find(L"::");
+    if(separator!=std::wstring::npos && separator>0) {
+        class_name=lower(literal.substr(0,separator));
+        for(wchar_t c:class_name) {
+            if(!((c>=L'a'&&c<=L'z')||(c>=L'0'&&c<=L'9')||
+                 c==L'_')) {class_name.clear();break;}
+        }
+    }
     std::sort(state.code_candidates.begin(),state.code_candidates.end(),
-              source_order);
+              [&class_name](const std::wstring& a,const std::wstring& b) {
+                  return ranked_source_order(a,b,class_name);
+              });
     std::sort(state.text_candidates.begin(),state.text_candidates.end(),
               source_order);
     const auto find_first=[&](const std::vector<std::wstring>& candidates)
