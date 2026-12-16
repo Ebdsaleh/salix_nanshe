@@ -48,7 +48,8 @@ bool same_or_under(const std::wstring& parent,
     const int prefix=static_cast<int>(parent.size());
     if(CompareStringOrdinal(parent.c_str(),prefix,child.c_str(),prefix,TRUE)
        !=CSTR_EQUAL)return false;
-    return child.size()==parent.size() || child[parent.size()]==L'\\';
+    return child.size()==parent.size() ||
+           parent.back()==L'\\' || child[parent.size()]==L'\\';
 }
 bool valid_id(std::wstring_view id) noexcept {
     if(id.empty()||id.size()>48)return false;
