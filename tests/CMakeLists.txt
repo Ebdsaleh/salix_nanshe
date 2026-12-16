@@ -260,3 +260,17 @@ if(WIN32)
           -P "${CMAKE_CURRENT_SOURCE_DIR}/RepoSearchContract.cmake")
     set_tests_properties(nanshe.repo_search.contract PROPERTIES TIMEOUT 35)
 endif()
+
+# Portable bounded checkpoint framing (NO IO, model, network or secrets).
+add_executable(nanshe_checkpoint_test ConversationCheckpoint.test.cpp)
+target_link_libraries(nanshe_checkpoint_test PRIVATE nanshe_core)
+if(MSVC)
+    target_compile_options(nanshe_checkpoint_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_checkpoint_test PRIVATE
+        -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS roundtrip tampered truncated wrong_magic limits atomic empty)
+    add_test(NAME "nanshe.checkpoint.${scenario}"
+        COMMAND nanshe_checkpoint_test "${scenario}")
+endforeach()
