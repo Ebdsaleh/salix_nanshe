@@ -97,6 +97,30 @@ if(WIN32)
 endif()
 
 if(WIN32)
+    # Live fixed-host Wikipedia search/fetch; no paid keys or arbitrary URL.
+    add_library(nanshe_web_research_core STATIC
+        src/platform/windows/NansheWebResearch.cpp)
+    target_include_directories(nanshe_web_research_core PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(nanshe_web_research_core PRIVATE winhttp)
+    target_compile_features(nanshe_web_research_core PUBLIC cxx_std_17)
+    add_executable(nanshe-web-research
+        src/platform/windows/NansheWebResearchMain.cpp)
+    target_link_libraries(nanshe-web-research PRIVATE
+        nanshe_web_research_core)
+    if(MSVC)
+        target_compile_options(nanshe_web_research_core PRIVATE /W4 /WX)
+        target_compile_options(nanshe-web-research PRIVATE /W4 /WX)
+    endif()
+    if(BUILD_TESTING)
+        add_test(NAME nanshe.web_research.offline_contract
+            COMMAND nanshe-web-research --self-test)
+        set_tests_properties(nanshe.web_research.offline_contract
+            PROPERTIES TIMEOUT 10)
+    endif()
+endif()
+
+if(WIN32)
     # Development-only process lifecycle: explicitly no model or agent execution.
     add_executable(nanshe-dev-server src/platform/windows/NansheDevServerMain.cpp)
     target_link_libraries(nanshe-dev-server PRIVATE nanshe_windows_pipe)
