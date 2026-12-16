@@ -40,6 +40,9 @@ set(first "NANSHE-20261216-125400-abc12345")
 file(MAKE_DIRECTORY "${run_root}/${first}")
 file(WRITE "${run_root}/${first}/console_output.txt" "first run: RED build\n")
 file(WRITE "${run_root}/${first}/diagnostics.txt" "build exited 1\n")
+# The binary opt-in checkpoint must be included in the immutable ZIP and
+# checksums.sha256, even when the overall run is RED.
+file(WRITE "${run_root}/${first}/synthetic.nshc" "NSHC1 synthetic fixture (no user data)\n")
 execute_process(COMMAND "${CMAKE_COMMAND}"
   "-DNANSHE_EVIDENCE_ROOT=${run_root}" "-DNANSHE_RUN_ID=${first}"
   "-DNANSHE_ARCHIVE_DIR=${desktop}" "-DNANSHE_SOURCE_ROOT=${checkout}"
@@ -49,6 +52,23 @@ if(NOT first_rc EQUAL 0)
   message(FATAL_ERROR "Failed-run archive was not produced: ${first_out} ${first_error}")
 endif()
 set(first_archive "${log_root}/archives/Nanshe_Evidence_${first}.zip")
+file(SHA256 "${run_root}/${first}/synthetic.nshc" expected_checkpoint_sha)
+file(READ "${run_root}/${first}/checksums.sha256" first_hashes)
+string(FIND "${first_hashes}"
+  "${expected_checkpoint_sha}  synthetic.nshc\n" checkpoint_hash_index)
+if(checkpoint_hash_index EQUAL -1)
+  message(FATAL_ERROR "Binary checkpoint missing from archive checksum ledger")
+endif()
+file(READ "${run_root}/${first}/manifest.txt" first_manifest)
+if(NOT first_manifest MATCHES "checkpoint_count=1")
+  message(FATAL_ERROR "Binary checkpoint count not declared in manifest")
+endif()
+execute_process(COMMAND "${CMAKE_COMMAND}" -E tar tf "${first_archive}"
+  RESULT_VARIABLE checkpoint_list_rc OUTPUT_VARIABLE checkpoint_members)
+string(FIND "${checkpoint_members}" "${first}/synthetic.nshc" checkpoint_archive_index)
+if(NOT checkpoint_list_rc EQUAL 0 OR checkpoint_archive_index EQUAL -1)
+  message(FATAL_ERROR "Binary checkpoint missing from immutable evidence ZIP")
+endif()
 file(SHA256 "${first_archive}" first_sha)
 set(second "NANSHE-20261216-125401-abc12345")
 file(MAKE_DIRECTORY "${run_root}/${second}")

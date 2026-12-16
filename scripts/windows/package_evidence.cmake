@@ -42,6 +42,24 @@ if(NOT EXISTS "${run_dir}/console_output.txt" OR
 endif()
 file(GLOB_RECURSE log_files LIST_DIRECTORIES false RELATIVE "${run_dir}" "${run_dir}/*.txt")
 list(REMOVE_ITEM log_files "manifest.txt" "checksums.sha256")
+# Binary opt-in conversation checkpoints are part of original evidence.
+# Hash their exact bytes without putting their plaintext contents in a
+# public source repo or confusing checkpoint_count with text log_count.
+file(GLOB checkpoint_files LIST_DIRECTORIES false RELATIVE "${run_dir}"
+    "${run_dir}/*.nshc")
+foreach(checkpoint IN LISTS checkpoint_files)
+  if(NOT checkpoint MATCHES "^[A-Za-z0-9_-]+[.]nshc$")
+    message(FATAL_ERROR "Unsafe checkpoint artifact name")
+  endif()
+  if(IS_SYMLINK "${run_dir}/${checkpoint}")
+    message(FATAL_ERROR "Checkpoint symlink cannot be archived")
+  endif()
+  file(SIZE "${run_dir}/${checkpoint}" checkpoint_size)
+  if(checkpoint_size LESS 11 OR checkpoint_size GREATER 8192)
+    message(FATAL_ERROR "Invalid checkpoint binary artifact length")
+  endif()
+endforeach()
+list(LENGTH checkpoint_files checkpoint_count)
 if(NOT log_files)
   message(FATAL_ERROR "No evidence logs available")
 endif()
@@ -70,11 +88,16 @@ file(WRITE "${run_dir}/manifest.txt"
   "Salix Nanshe developer evidence\nrun_id=${NANSHE_RUN_ID}\ncreated=${created}\n"
   "source_head=${source_head}\noutcome=${NANSHE_OUTCOME}\n"
   "exit_code=${NANSHE_EXIT_CODE}\nlog_count=${log_count}\n"
+  "checkpoint_count=${checkpoint_count}\n"
   "note=local developer logs; native validation must be assessed from contents\n")
 set(checksum_lines "")
 foreach(log IN LISTS log_files)
   file(SHA256 "${run_dir}/${log}" file_hash)
   string(APPEND checksum_lines "${file_hash}  ${log}\n")
+endforeach()
+foreach(checkpoint IN LISTS checkpoint_files)
+  file(SHA256 "${run_dir}/${checkpoint}" binary_sha)
+  string(APPEND checksum_lines "${binary_sha}  ${checkpoint}\n")
 endforeach()
 file(WRITE "${run_dir}/checksums.sha256" "${checksum_lines}")
 # Each run gets a permanent immutable ZIP under SalixNanshe/archives.
@@ -110,6 +133,13 @@ foreach(log IN LISTS log_files)
   if(at EQUAL -1)
     file(REMOVE "${part}")
     message(FATAL_ERROR "Evidence ZIP is missing original log ${log}")
+  endif()
+endforeach()
+foreach(checkpoint IN LISTS checkpoint_files)
+  string(FIND "${zip_members}" "${NANSHE_RUN_ID}/${checkpoint}" at)
+  if(at EQUAL -1)
+    file(REMOVE "${part}")
+    message(FATAL_ERROR "Evidence ZIP is missing original checkpoint ${checkpoint}")
   endif()
 endforeach()
 file(RENAME "${part}" "${archive}" NO_REPLACE RESULT rename_rc)
