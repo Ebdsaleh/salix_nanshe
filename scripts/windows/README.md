@@ -294,3 +294,27 @@ Do not chain a model-loopback experiment. Stop on compilation or
 CTest failure and preserve original logs. `stop_and_join` is blocking
 and does not interrupt a live model decode; it guarantees engine
 lifetime only. See `docs/INFERENCE_WORKER_V1.md`.
+
+## Per-run evidence bundle (new source candidate)
+
+`sync-model` automatically captures the complete CPU build/test
+transcript under a unique run directory, stores the actual CTest output
+and discovery files inside that directory, and packages the run to the
+Desktop with integrity checks. You should only need to upload
+`console_output.txt` and `Nanshe_Evidence.zip` from the Desktop.
+The full command transcript is replayed in the terminal after the
+pipeline returns; it is not streamed live during compilation. RED
+build/test results are packaged without suppressing the original error
+status. Prior run archives are preserved, and user-specific paths remain
+outside public source control.
+
+For the existing root-level scattered CTest files, explicitly run
+`call scripts\windows\nanshe.bat archive-legacy` once. They are
+moved into an identified legacy directory only **after** ZIP and
+SHA-256 verification. It does not build/test, and its console_output
+file marks it as historical evidence.
+
+The archive CMake test adds one to the existing suite; expected next
+native opt-in CPU `sync-model` is **93/93** (92 prior candidate + 1).
+See `docs/NANSHE_EVIDENCE_WORKFLOW.md` for archive structure, privacy,
+and restore details.

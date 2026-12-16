@@ -217,3 +217,18 @@ is wired in this checkpoint.
 The previously accepted source `e22dbb1` passed **76/76 native CPU
 CTests**. This worker candidate expects **92**, pending ERIDU MSVC.
 See [worker lifecycle contract](docs/INFERENCE_WORKER_V1.md).
+
+## Automatically grouped native evidence
+
+`call scripts\windows\nanshe.bat sync-model` now groups its CMD
+transcript and generated CTest logs under one unique run ID, verifies a
+ZIP, and publishes **Desktop/console_output.txt** plus
+**Desktop/Nanshe_Evidence.zip**. Previous run ZIPs remain immutable.
+This includes RED runs; no GGUF model is launched. Old ungrouped
+`nanshe-ctest-*.txt` logs can be explicitly archived and organized
+with `nanshe.bat archive-legacy`. See
+[Windows evidence workflow](docs/NANSHE_EVIDENCE_WORKFLOW.md).
+
+The current source introduces one archive contract CTest in addition
+to the 16 model-free worker tests. The last owner-native CPU result
+is 76/76; **93 CPU CTests are expected**, pending ERIDU validation.
