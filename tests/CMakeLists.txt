@@ -174,3 +174,35 @@ foreach(scenario IN ITEMS
         COMMAND nanshe_dispatch_contract_test "${scenario}")
     set_tests_properties("nanshe.dispatch.${scenario}" PROPERTIES TIMEOUT 10)
 endforeach()
+
+# One uniquely owned model-free IEngine, single worker thread, bounded queue.
+# Shutdown is safe for engine lifetime but cannot interrupt active model decode.
+add_executable(nanshe_worker_contract_test InferenceWorker.test.cpp)
+target_link_libraries(nanshe_worker_contract_test PRIVATE nanshe_core)
+if(MSVC)
+    target_compile_options(nanshe_worker_contract_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_worker_contract_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    null_engine
+    one_job
+    fifo
+    backend_failure
+    invalid_prompt
+    full_pending
+    cancel_queued
+    stop_discard
+    stop_drain
+    lifetime
+    stop_empty
+    inflight_finish_before_engine_destroy
+    failed_then_next
+    future_outlives_worker
+    queued_cancel_on_destruct
+    invalid_limits
+)
+    add_test(NAME "nanshe.worker.${scenario}"
+        COMMAND nanshe_worker_contract_test "${scenario}")
+    set_tests_properties("nanshe.worker.${scenario}" PROPERTIES TIMEOUT 10)
+endforeach()

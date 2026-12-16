@@ -11,6 +11,7 @@ add_library(nanshe_core STATIC
     src/core/PromptRequestProcessor.cpp
     src/core/ConversationHistory.cpp
     src/core/InferenceDispatchQueue.cpp
+    src/core/InferenceWorker.cpp
     src/transport/FrameProtocol.cpp
 )
 target_include_directories(nanshe_core PUBLIC
