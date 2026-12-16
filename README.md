@@ -203,3 +203,17 @@ new `nanshe.dispatch.*` CTests join the existing core suite. The last
 owner-native baseline is **59/59 CTests GREEN**; the new optional CPU
 candidate expects **76**, still requiring MSVC validation. See
 [dispatch queue contract](docs/INFERENCE_DISPATCH_QUEUE_V1.md).
+
+## Worker lifetime ownership candidate (model-free)
+
+The new C++17 `InferenceWorker` accepts exclusive engine ownership,
+runs exactly one decode thread, resolves bounded completion futures,
+sanitizes exceptions, and joins before engine destruction. Sixteen
+independent `nanshe.worker.*` CTests join the existing suite.
+**Active inference cannot be cancelled yet**: stop/join can block
+until the engine naturally returns. No listener or real GGUF worker
+is wired in this checkpoint.
+
+The previously accepted source `e22dbb1` passed **76/76 native CPU
+CTests**. This worker candidate expects **92**, pending ERIDU MSVC.
+See [worker lifecycle contract](docs/INFERENCE_WORKER_V1.md).

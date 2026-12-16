@@ -111,3 +111,11 @@ inference worker and cannot interrupt a live llama.cpp decode; ownership
 and cooperative cancellation must be implemented and validated
 separately before any persistent Windows listener is promoted.
 See [dispatch queue contract](INFERENCE_DISPATCH_QUEUE_V1.md).
+
+## Engine lifetime gate (source candidate)
+
+The pure-core `InferenceWorker` transfers exclusive `IEngine`
+ownership to one decode thread and joins that thread before engine
+destruction. It cannot interrupt an in-flight engine call, and
+does not enable persistent listening, session history or agents.
+See [worker lifecycle contract](INFERENCE_WORKER_V1.md).

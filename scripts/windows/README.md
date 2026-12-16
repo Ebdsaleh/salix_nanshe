@@ -272,3 +272,25 @@ call scripts\windows\nanshe.bat sync-model
 Require actual 76/76 CTests and zero failures. Preserve original
 RED/GREEN console logs. Do not chain a GGUF runtime probe to this
 queue-validation step. See `docs/INFERENCE_DISPATCH_QUEUE_V1.md`.
+
+## One-worker lifecycle source gate
+
+The core now includes a separately tested **model-free** worker
+lifecycle with exclusive `IEngine` ownership, a single execution
+thread, bounded futures and drain/discard shutdown semantics. It
+does not start an always-listening Windows service or call llama.cpp
+in native tests. Sixteen new `nanshe.worker.*` CTests are registered,
+for **92 expected CPU-model tests** (89 normal no-model Windows tests).
+Local g++17 strict precheck 16/16 GREEN; exact-source ERIDU MSVC
+validation remains pending.
+
+Run from the clean VS2022 x64 Developer CMD checkout:
+
+```bat
+call scripts\windows\nanshe.bat sync-model
+```
+
+Do not chain a model-loopback experiment. Stop on compilation or
+CTest failure and preserve original logs. `stop_and_join` is blocking
+and does not interrupt a live model decode; it guarantees engine
+lifetime only. See `docs/INFERENCE_WORKER_V1.md`.
