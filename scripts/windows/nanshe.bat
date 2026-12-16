@@ -33,6 +33,8 @@ if /I "%NANSHE_ACTION%"=="replay-model" goto :replay_model
 if /I "%NANSHE_ACTION%"=="ground-file" goto :ground_file
 if /I "%NANSHE_ACTION%"=="github-file" goto :github_file
 if /I "%NANSHE_ACTION%"=="ground-github" goto :ground_github
+if /I "%NANSHE_ACTION%"=="web-search" goto :web_search
+if /I "%NANSHE_ACTION%"=="ground-web" goto :ground_web
 if /I "%NANSHE_ACTION%"=="set-model" goto :set_model
 if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo [NANSHE] ERROR: Unknown command "%NANSHE_ACTION%".
@@ -456,6 +458,38 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  )
  "%NANSHE_READ_EXE%" "%~2" "%~3"
  exit /b %ERRORLEVEL%
+:web_search
+ if "%~2"=="" exit /b 2
+ if not "%~3"=="" exit /b 2
+ if not exist "%NANSHE_MODEL_BUILD%\nanshe-web-research.exe" exit /b 2
+ "%NANSHE_MODEL_BUILD%\nanshe-web-research.exe" "%~2"
+ exit /b %ERRORLEVEL%
+
+:ground_web
+ call :begin_evidence
+ if errorlevel 1 exit /b 3
+ echo [NANSHE] Live Wikipedia research evidence: %NANSHE_RUN_ID%
+ call :ground_web_core "%~2" "%~3" >"%NANSHE_EVIDENCE_DIR%\console_output.txt" 2>"%NANSHE_EVIDENCE_DIR%\model_backend_diagnostics.txt"
+ set "NANSHE_RUN_RC=%ERRORLEVEL%"
+ type "%NANSHE_EVIDENCE_DIR%\console_output.txt"
+ echo [NANSHE] Private backend diagnostics retained.
+ set "NANSHE_OUTCOME=FAIL"
+ if "%NANSHE_RUN_RC%"=="0" set "NANSHE_OUTCOME=PASS"
+ call :publish_evidence
+ if errorlevel 1 exit /b 3
+ exit /b %NANSHE_RUN_RC%
+
+:ground_web_core
+ if "%~1"=="" exit /b 2
+ if "%~2"=="" exit /b 2
+ set "NANSHE_WEB_MODEL=%~1"
+ if /I "%~1"=="active_model" set "NANSHE_WEB_MODEL=%NANSHE_MODEL%"
+ if not defined NANSHE_WEB_MODEL exit /b 2
+ if not exist "%NANSHE_WEB_MODEL%" exit /b 2
+ if not exist "%NANSHE_MODEL_BUILD%\nanshe-model-conversation.exe" exit /b 2
+ "%NANSHE_MODEL_BUILD%\nanshe-model-conversation.exe" --answer-web "%NANSHE_WEB_MODEL%" "%~2"
+ exit /b %ERRORLEVEL%
+
 :github_file
  if "%~2"=="" exit /b 2
  if "%~3"=="" exit /b 2

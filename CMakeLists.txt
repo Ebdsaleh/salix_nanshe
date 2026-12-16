@@ -194,7 +194,7 @@ if(NANSHE_ENABLE_LLAMA)
             src/engine/llama/GraniteConversationEngine.cpp)
         target_link_libraries(nanshe-model-conversation PRIVATE
             nanshe_llama_engine nanshe_core nanshe_local_read_core
-            nanshe_github_read_core)
+            nanshe_github_read_core nanshe_web_research_core)
         target_compile_options(nanshe-model-conversation PRIVATE /W4 /WX)
         if(BUILD_TESTING)
             add_test(NAME nanshe.granite_conversation.unavailable_model

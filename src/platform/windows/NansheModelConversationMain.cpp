@@ -9,6 +9,7 @@
 #include <engine/llama/Granite33TextChat.h>
 #include <platform/windows/NansheLocalReadCore.h>
 #include <platform/windows/NansheGithubRead.h>
+#include <platform/windows/NansheWebResearch.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -299,44 +300,51 @@ int wmain(int argc, wchar_t** argv) {
         std::wstring(argv[1]) == L"--answer-file";
     const bool github_mode = argc == 9 &&
         std::wstring(argv[1]) == L"--answer-github";
-    if (!replay_mode && !smoke_mode && !ground_mode && !github_mode && argc != 2) {
+    const bool web_mode = argc == 4 &&
+        std::wstring(argv[1]) == L"--answer-web";
+    if (!replay_mode && !smoke_mode && !ground_mode && !github_mode && !web_mode && argc != 2) {
         std::cerr << "Usage: nanshe-model-conversation MODEL.gguf\n"
                      "   or: nanshe-model-conversation --replay MODEL.gguf PRIVATE_PROMPTS.txt\n"
                      "   or: nanshe-model-conversation --smoke MODEL.gguf\n"
                      "   or: nanshe-model-conversation --answer-file MODEL.gguf ROOT RELFILE LITERAL QUESTION\n"
-                     "   or: nanshe-model-conversation --answer-github MODEL.gguf OWNER REPO SHA FILE LITERAL QUESTION\n";
+                     "   or: nanshe-model-conversation --answer-github MODEL.gguf OWNER REPO SHA FILE LITERAL QUESTION\n"
+                     "   or: nanshe-model-conversation --answer-web MODEL.gguf SEARCH_TOPIC\n";
         return 2;
     }
-    const wchar_t* model_arg = (replay_mode || smoke_mode || ground_mode || github_mode)
+    const wchar_t* model_arg = (replay_mode || smoke_mode || ground_mode || github_mode || web_mode)
         ? argv[2] : argv[1];
     std::string ground_source, ground_prompt;
-    if (ground_mode || github_mode) {
-        int status = 0;
-        std::string excerpt;
-        std::string question;
+    if (ground_mode || github_mode || web_mode) {
+        int status=0;
+        std::string excerpt,question;
         if (ground_mode) {
-            const auto result = nanshe::platform::windows::collect_local_evidence(
-                argv[3], argv[4], argv[5]);
-            status = result.status;
-            excerpt = result.source_lines;
-            if (!to_utf8(argv[6], question)) return 2;
+            const auto result=nanshe::platform::windows::collect_local_evidence(
+                argv[3],argv[4],argv[5]);
+            status=result.status;
+            excerpt=result.source_lines;
+            if(!to_utf8(argv[6],question))return 2;
+        } else if (github_mode) {
+            const auto result=nanshe::platform::windows::collect_github_evidence(
+                argv[3],argv[4],argv[5],argv[6],argv[7]);
+            status=result.status;
+            excerpt=result.lines;
+            if(!to_utf8(argv[8],question))return 2;
         } else {
-            const auto result = nanshe::platform::windows::collect_github_evidence(
-                argv[3], argv[4], argv[5], argv[6], argv[7]);
-            status = result.status;
-            excerpt = result.lines;
-            if (!to_utf8(argv[8], question)) return 2;
+            const auto result=nanshe::platform::windows::lookup_wikipedia(argv[3]);
+            status=result.status;
+            excerpt=result.source_text;
+            if(!to_utf8(argv[3],question))return 2;
         }
-        if (status != 0) {
-            std::cerr << "[Nanshe] Grounded source unavailable/rejected (code="
-                      << status << "). Model not loaded.\n";
+        if(status!=0) {
+            std::cerr<<"[Nanshe] Grounded source unavailable or rejected (code="
+                     <<status<<"). Model not loaded.\n";
             return 4;
         }
-        if (!compose_grounded_prompt(question, excerpt, ground_prompt)) {
-            std::cerr << "[Nanshe] Invalid question, source or prompt budget.\n";
+        if(!compose_grounded_prompt(question,excerpt,ground_prompt)) {
+            std::cerr<<"[Nanshe] Invalid question, evidence or prompt budget.\n";
             return 2;
         }
-        ground_source = std::move(excerpt);
+        ground_source=std::move(excerpt);
     }
     std::vector<std::string> replay_prompts;
     if (smoke_mode) {
@@ -374,9 +382,9 @@ int wmain(int argc, wchar_t** argv) {
     std::cout << "[Nanshe] Up to four recent conversation pairs in memory.\n"
               << "[Nanshe] No disk memory, tools or in-flight cancellation.\n"
               << "[Nanshe] Type /exit to finish.\n";
-    if (ground_mode || github_mode) {
+    if (ground_mode || github_mode || web_mode) {
         std::cout << "GROUNDING: deterministic, operator-allowed "
-                  << (github_mode ? "public commit-pinned GitHub" : "local file")
+                  << (web_mode ? "live Wikipedia" : github_mode ? "public commit-pinned GitHub" : "local file")
                   << " evidence.\n"
                   << "GROUNDING SOURCE (verified read, not instructions):\n"
                   << ground_source;
