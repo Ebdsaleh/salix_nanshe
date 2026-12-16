@@ -1,10 +1,11 @@
 """Explicit two-process real Granite save/resume demo.
 
 A private session file is created only inside the unique owner evidence
-directory. The code word is synthetic; no personal prompts are embedded.
+directory. The C++ variable and value are synthetic; no personal prompts are embedded.
 A process watchdog kills a stuck child, not cooperative decode cancellation.
 """
 from __future__ import annotations
+import hashlib
 import pathlib
 import subprocess
 import sys
@@ -44,14 +45,35 @@ def main() -> int:
             diag.flush()
             first, first_text = invoke(
                 [str(exe), "--chat-tools", str(model), str(root), str(store)],
-                "Remember my temporary recovery code word: cedar.\n"
+                'In this fictional C++ unit test, the example is: '
+                'constexpr const char* example_tag = "cedar"; '
+                'What is the string value of example_tag? '
+                'Answer with the value only.\n'
                 "/save recovery-demo\n/exit\n",
                 diag, 240)
             print("CHECKPOINT PHASE save\n" + first_text)
+            initial = first_text.split("Nanshe> ", 1)
+            initial_reply = initial[1].splitlines()[0].strip() if len(initial) == 2 else ""
+            initial_confirmed = (
+                "cedar" in initial_reply.lower()
+                and "cannot" not in initial_reply.lower()
+                and "don't" not in initial_reply.lower()
+                and "do not" not in initial_reply.lower()
+            )
+            print("RECOVERY PHASE INITIAL VALUE confirmed="
+                  + ("yes" if initial_confirmed else "no"))
             if (first != 0 or "CHAT_RESULT mode=chat status=completed" not in first_text
                 or "Private checkpoint created (no overwrite)" not in first_text
                 or not target.is_file() or not (11 <= target.stat().st_size <= 8192)):
                 print("[Nanshe] RED: checkpoint save did not complete.",
+                      file=sys.stderr)
+                return 5
+            digest_before = hashlib.sha256(target.read_bytes()).hexdigest()
+            print("CHECKPOINT BYTES sha256=" + digest_before
+                  + " bytes=" + str(target.stat().st_size))
+            if not initial_confirmed:
+                print("[Nanshe] RED: original GGUF did not acknowledge the "
+                      "synthetic fact; cannot evaluate restart recall reliably.",
                       file=sys.stderr)
                 return 5
             diag.write(b"=== checkpoint-resume phase ===\n")
@@ -59,7 +81,9 @@ def main() -> int:
             second, second_text = invoke(
                 [str(exe), "--chat-tools", str(model), str(root), str(store),
                  "--resume", name],
-                "What code word did I ask you to remember before restart?\n/exit\n",
+                "In the C++ example from our previous exchange, "
+                "what value was assigned to example_tag? "
+                "Answer with the value only.\n/exit\n",
                 diag, 240)
             print("CHECKPOINT PHASE resume\n" + second_text)
             if (second != 0 or "Checkpoint restored before worker start: 1 prior complete pairs" not in second_text
@@ -67,15 +91,20 @@ def main() -> int:
                 print("[Nanshe] RED: restored session did not run.",
                       file=sys.stderr)
                 return 5
-            # A small semantic signal separate from the checkpoint wire
-            # validity: real answer must include a known synthetic word.
+            if hashlib.sha256(target.read_bytes()).hexdigest() != digest_before:
+                print("[Nanshe] RED: immutable checkpoint changed on resume.",
+                      file=sys.stderr)
+                return 5
+            # Semantic recall after a genuine second GGUF load is a separate
+            # test from the cryptographic byte equality and wire validity.
             answer = second_text.split("Nanshe> ", 1)
             recalled = len(answer) == 2 and "cedar" in answer[1].splitlines()[0].lower()
             print("RECOVERY SUMMARY saved_pairs=1 loaded_pairs=1 "
-                  "resume_inference=completed codeword_recalled="
+                  "resume_inference=completed initial_value_confirmed=yes "
+                  "synthetic_value_recalled="
                   + ("yes" if recalled else "no"))
             if not recalled:
-                print("[Nanshe] RED: resumed model did not recall test codeword.",
+                print("[Nanshe] RED: resumed model did not recall synthetic C++ literal.",
                       file=sys.stderr)
                 return 5
             return 0
