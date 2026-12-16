@@ -10,7 +10,7 @@ int wmain(int argc, wchar_t** argv) {
             argv[2], argv[3], argv[4]);
         if (result.status != 0) return result.status;
         if (result.source_lines.size() > 700) return 5;
-        std::cout << "GROUNDED bytes=" << result.source_lines.size() << '\\n'
+        std::cout << "GROUNDED bytes=" << result.source_lines.size() << '\n'
                   << result.source_lines;
         return 0;
     }
