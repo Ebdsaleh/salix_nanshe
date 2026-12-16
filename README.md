@@ -256,3 +256,18 @@ orphan user turn. No disk memory, external tools, VCCC integration, model
 download, service, network listener or active decode cancellation exists
 yet. Strict '<' text refusal remains in this development profile.
 See docs/GRANITE_CONVERSATION_DEMO_V1.md for exact evidence requirements.
+
+
+## Private automated Granite chat relay (new candidate)
+
+An opt-in foreground replay processes 1–30 private operator prompts
+without writing them into public Git. After native sync-model validation:
+
+    call scripts\windows\nanshe.bat model-conversation active_model --replay "C:\PRIVATE\prompts.txt"
+
+Each UTF-8 line supplies one turn; an optional trailing /exit ends input.
+One CPU model remains loaded. Per-turn outcome, fixed failure category and
+elapsed milliseconds are displayed, followed by a completed/failed count.
+Exit 5 means at least one request failed. This is actual model smoke/quality
+evidence when run, not proof of semantically correct answers or 30-turn
+long-term recall. See docs/CONVERSATION_REPLAY_V1.md.

@@ -8,6 +8,7 @@
 #include <engine/llama/GraniteConversationEngine.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -54,6 +55,7 @@ const char* failure_label(nanshe::core::InferenceFailureCode code) noexcept {
 bool read_replay_prompts(std::istream& source,
                          std::vector<std::string>& prompts) {
     std::vector<std::string> parsed;
+    nanshe::core::ConversationHistory validator;
     std::string line;
     std::size_t bytes = 0;
     while (std::getline(source, line)) {
@@ -64,7 +66,9 @@ bool read_replay_prompts(std::istream& source,
             line.find('\r') != std::string::npos)
             return false;
         bytes += line.size();
-        if (bytes > 30000 || parsed.size() >= 30) return false;
+        if (bytes > 30000 || parsed.size() >= 30 ||
+            !validator.append_user(line)) return false;
+        validator.discard_pending();
         parsed.push_back(std::move(line));
     }
     if (source.bad() || parsed.empty()) return false;
@@ -87,6 +91,8 @@ int replay_parser_self_test() {
     if (read_replay_prompts(overflow, prompts)) return 4;
     std::istringstream null_input(std::string("a\0b\n",4));
     if (read_replay_prompts(null_input, prompts)) return 5;
+    std::istringstream malformed(std::string("\xC0\xAF\n"));
+    if (read_replay_prompts(malformed, prompts)) return 6;
     std::cout << "PASS: bounded replay parser, CRLF, exit, invalid cases\n";
     return 0;
 }

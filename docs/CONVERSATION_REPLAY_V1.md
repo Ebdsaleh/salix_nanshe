@@ -1,0 +1,64 @@
+# Nanshe private-input automated Granite chat replay v1
+
+Date: 16 December 2026 (Australia/Brisbane).
+Status: source candidate; ERIDU model-backed replay NOT YET executed.
+
+## Purpose
+
+Replay up to 30 real user prompts sequentially through ONE resident Granite
+3.3 CPU model and the supervised InferenceWorker, without repeated loads.
+This is a real GGUF functional exercise, not a mock, background agent,
+network request or cloud inference. The replay uses the same recent-history
+window as the interactive TALK console.
+
+## Operator commands (VS2022 x64 Developer CMD)
+
+First run the native CPU model gate, currently expected to register
+117 CTests at this source candidate:
+
+    call scripts\windows\nanshe.bat sync-model
+
+After GREEN, keep original operator prompts OUTSIDE public source control.
+Prepare a UTF-8 LF/CRLF file with one user message per line; 1–30 prompts,
+1024 bytes per line and maximum file size 32 KiB. Optional final /exit
+ends the replay without sending that word to the model.
+
+    call scripts\windows\nanshe.bat model-conversation active_model --replay "C:\PRIVATE\prompts.txt"
+
+A trusted explicit GGUF path can replace active_model. Input is never
+executed as a shell command, a tool directive or a source-code instruction.
+The tool never searches arbitrary local files for prompts. It prints each
+submitted prompt/reply, fixed failure category, per-turn monotonic
+milliseconds, and one total/completed/failed summary; exit code 5 means
+at least one model/admission failure. Invalid files fail before model load.
+
+No output file is written automatically. If you redirect stdout/stderr,
+choose a PRIVATE path: the model backend can print local model paths
+and metadata. Do not commit raw owner prompts or generation transcripts
+to the public repository.
+
+## Reliability and evidence scope
+
+A no-model replay-parser CTest checks CRLF, /exit, oversized/empty/invalid
+lines, embedded NUL, malformed UTF-8 and 31-turn rejection. Model-free
+CTests cannot verify real inference, recall, correctness or reliability.
+
+Owner evidence at c53eec4 showed 9 completed replies and 13 reported
+generation failures across 22 submitted model prompts. The original
+code rejected any less-than character in model output, including ordinary
+C++ templates, and discarded error categories. The new source allows
+literal angle brackets while blocking Granite special-token prefixes and
+reports fixed, sanitized failure categories. These changes are
+hypotheses/mitigations until the native model-backed replay is observed.
+
+A completed result says only that one worker request returned text.
+Actual quality, context recall and factual claims require a separate
+rubric with expected markers and independent review. Only four recent
+complete turn pairs are retained. No disk persistence, service, tools,
+in-flight cancellation, hard generation timeout or VCCC integration.
+A stalled active decode may still block the foreground process.
+
+After source compiles and actual replay is recorded on the exact commit,
+we can add owner-controlled expected markers and a quality rubric. Continue
+read-only local files/GitHub and sourced web research independently under
+the canonical owner directive; PR #1 stays draft and unmerged.
