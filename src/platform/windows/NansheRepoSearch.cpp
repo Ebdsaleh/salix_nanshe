@@ -18,11 +18,13 @@ constexpr std::size_t MaxDepth = 5;
 constexpr std::size_t MaxEvidence = 700;
 struct SearchState {
     const std::wstring& root;
-    const std::wstring& literal;
     std::size_t dirs = 0;
     std::size_t files = 0;
     bool truncated = false;
-    std::string evidence;
+    // Collect a bounded set before reading contents. Searching docs first
+    // previously mistook a sentence *about* a function for its definition.
+    std::vector<std::wstring> code_candidates;
+    std::vector<std::wstring> text_candidates;
 };
 struct Entry {
     std::wstring name;
@@ -65,6 +67,14 @@ bool readable_extension(const std::wstring& name) {
            ext == L".cmake" || ext == L".bat" || ext == L".yaml" ||
            ext == L".yml" || ext == L".json";
 }
+bool source_extension(const std::wstring& name) {
+    const auto period = name.rfind(L'.');
+    if(period == std::wstring::npos) return false;
+    const auto ext = lower(name.substr(period));
+    return ext == L".h" || ext == L".hpp" || ext == L".c" ||
+           ext == L".cc" || ext == L".cpp" || ext == L".py" ||
+           ext == L".lua" || ext == L".cmake" || ext == L".bat";
+}
 bool root_is_plain_directory(const std::wstring& root) {
     if(root.empty() || root.size() > 4096) return false;
     HANDLE h=CreateFileW(root.c_str(), FILE_READ_ATTRIBUTES,
@@ -81,16 +91,18 @@ bool root_is_plain_directory(const std::wstring& root) {
     return valid;
 }
 bool entry_order(const Entry& a,const Entry& b) {
-    // Prefer root README.md as a user-facing project overview; the rest
-    // follows a stable lexical order rather than filesystem enumeration.
-    const bool overview_a=lower(a.name)==L"readme.md";
-    const bool overview_b=lower(b.name)==L"readme.md";
-    if(overview_a!=overview_b) return overview_a;
     return lower(a.name)<lower(b.name);
+}
+bool source_order(const std::wstring& a,const std::wstring& b) {
+    // Prefer real project source over fixtures, scripts or documentation.
+    const bool a_src=a.rfind(L"src\\",0)==0;
+    const bool b_src=b.rfind(L"src\\",0)==0;
+    if(a_src!=b_src) return a_src;
+    return lower(a)<lower(b);
 }
 void scan(SearchState& state, const std::wstring& relative,
           std::size_t depth) {
-    if(!state.evidence.empty() || state.truncated) return;
+    if(state.truncated) return;
     if(depth>MaxDepth || state.dirs>=MaxFolders) {
         state.truncated=true; return;
     }
@@ -125,7 +137,7 @@ void scan(SearchState& state, const std::wstring& relative,
     std::sort(files.begin(),files.end(),entry_order);
     std::sort(folders.begin(),folders.end(),entry_order);
     for(const auto& file:files) {
-        if(state.files>=MaxFiles) { state.truncated=true; return; }
+        if(state.files>=MaxFiles) {state.truncated=true;return;}
         ++state.files;
         const unsigned long long length =
             (static_cast<unsigned long long>(file.high)<<32) | file.low;
@@ -133,16 +145,13 @@ void scan(SearchState& state, const std::wstring& relative,
         std::wstring rel=relative;
         if(!rel.empty())rel+=L'\\';
         rel+=file.name;
-        auto excerpt=nanshe::platform::windows::collect_local_evidence(
-            state.root,rel,state.literal);
-        if(excerpt.status!=0)continue; // rejected or no line match
-        if(excerpt.source_lines.empty() ||
-           excerpt.source_lines.size()>MaxEvidence) continue;
-        state.evidence=std::move(excerpt.source_lines);
-        return;
+        if(source_extension(file.name))
+            state.code_candidates.push_back(std::move(rel));
+        else
+            state.text_candidates.push_back(std::move(rel));
     }
     for(const auto& folder:folders) {
-        if(state.truncated || !state.evidence.empty())return;
+        if(state.truncated)return;
         std::wstring rel=relative;
         if(!rel.empty())rel+=L'\\';
         rel+=folder.name;
@@ -159,9 +168,29 @@ RepositoryEvidence search_local_repository(const std::wstring& allowed_root,
     for(wchar_t c:literal) {
         if(c<0x20 || c>0x7e) return {2,{}};
     }
-    SearchState state{allowed_root,literal};
+    SearchState state{allowed_root};
     scan(state,L"",0);
-    if(!state.evidence.empty()) return {0,std::move(state.evidence)};
-    return {state.truncated?7:6,{}};
+    // A cap hit means the candidate set is incomplete: do not claim the
+    // first match is the best one or that the repository was fully searched.
+    if(state.truncated) return {7,{}};
+    std::sort(state.code_candidates.begin(),state.code_candidates.end(),
+              source_order);
+    std::sort(state.text_candidates.begin(),state.text_candidates.end(),
+              source_order);
+    const auto find_first=[&](const std::vector<std::wstring>& candidates)
+        -> RepositoryEvidence {
+        for(const auto& rel:candidates) {
+            const auto excerpt =
+                nanshe::platform::windows::collect_local_evidence(
+                    state.root,rel,literal);
+            if(excerpt.status==0 && !excerpt.source_lines.empty() &&
+               excerpt.source_lines.size()<=MaxEvidence)
+                return {0,excerpt.source_lines};
+        }
+        return {6,{}};
+    };
+    const auto source=find_first(state.code_candidates);
+    if(source.status==0) return source;
+    return find_first(state.text_candidates);
 }
 }
