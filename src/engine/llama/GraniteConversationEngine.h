@@ -10,9 +10,11 @@ namespace nanshe::engine::llama {
 
 // One local in-memory Granite conversation, exclusively worker-owned.
 // No multi-client sessions, authentication, tools or listener.
+enum class ConversationModelProfile { Granite33, Qwen4 };
 class GraniteConversationEngine final : public nanshe::core::IEngine {
 public:
-    GraniteConversationEngine();
+    explicit GraniteConversationEngine(
+        ConversationModelProfile profile = ConversationModelProfile::Granite33);
     bool load_model_asset(const std::string& path) override;
     void unload_model_asset() override;
     std::string predict_next_sequence(const std::string& input) override;
@@ -22,6 +24,7 @@ public:
     // takes ownership. No model inference, IO, or implicit persistence.
     bool restore_conversation(const nanshe::core::ConversationHistory& source);
 private:
+    ConversationModelProfile profile_ = ConversationModelProfile::Granite33;
     Llama_Engine model_;
     nanshe::core::ConversationHistory history_;
 };
