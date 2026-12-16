@@ -100,5 +100,41 @@ string(REPEAT "x" 239 ascii_prefix)
 file(WRITE "${root}/utf8-boundary.txt" "${ascii_prefix}é suffix\n")
 expect_read(utf8_cut_safe "${root}" "utf8-boundary.txt" TRUE "[TRUNCATED]")
 
+
+# Regression: two long matching README lines previously exceeded the
+# 700-byte source budget in an actual resident-model chat session.
+string(REPEAT "A" 360 long_a)
+string(REPEAT "B" 360 long_b)
+file(WRITE "${root}/grounding-long.txt"
+    "Granite 3.3 2B Q4_K_M ${long_a}\n"
+    "Granite is referenced again ${long_b}\n"
+    "No matching keyword here\n")
+execute_process(
+  COMMAND "${NANSHE_READER}" --test-grounded-evidence
+          "${root}" "grounding-long.txt" "Granite"
+  RESULT_VARIABLE ground_rc
+  OUTPUT_VARIABLE ground_out
+  ERROR_VARIABLE ground_err
+  TIMEOUT 10)
+if(NOT ground_rc EQUAL 0)
+  message(FATAL_ERROR "grounded READ cap regression rejected real long lines: ${ground_rc}; ${ground_err}")
+endif()
+string(FIND "${ground_out}" "LINE 1: Granite 3.3 2B Q4_K_M" first_match)
+string(FIND "${ground_out}" "LINE 2: Granite is referenced again" second_match)
+if(first_match EQUAL -1 OR second_match EQUAL -1)
+  message(FATAL_ERROR "grounding truncated away source name/line references")
+endif()
+string(LENGTH "${ground_out}" ground_bytes)
+if(ground_bytes GREATER 750)
+  message(FATAL_ERROR "grounded READ evidence oversized despite safe cap")
+endif()
+execute_process(
+  COMMAND "${NANSHE_READER}" --test-grounded-evidence
+          "${root}" "../Allowed Root-sibling/private.txt" "SIBLING"
+  RESULT_VARIABLE escaped_rc OUTPUT_VARIABLE escaped_out TIMEOUT 10)
+if(escaped_rc EQUAL 0 OR NOT escaped_out STREQUAL "")
+  message(FATAL_ERROR "grounding regression path escape was admitted")
+endif()
+
 file(REMOVE_RECURSE "${NANSHE_TEST_ROOT}/nanshe_read_${nonce}")
 message(STATUS "Nanshe explicit-root read-only contract PASS")

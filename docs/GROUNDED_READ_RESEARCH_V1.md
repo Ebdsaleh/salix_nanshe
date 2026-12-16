@@ -111,3 +111,17 @@ backed NSH1 response frames were demonstrated. A GitHub model answer
 was unnecessarily hesitant; the Wikipedia excerpt cut mid-word.
 The new source candidate now prefers complete excerpt sentences and
 direct evidence-based phrasing. Native/real-model revalidation pending.
+
+## 16 December 2026 — evidence packing regression (chat-tools demo RED)
+
+Owner-native interactive demo at f2a6e906 passed 127/127 CTests but
+returned only 3/4 expected model responses. The failed local README
+command was rejected BEFORE inference: diagnostics reported code=5.
+Two long 240-byte lines, provenance and the truncation marker exceeded
+the 700-byte source limit. This was not a Granite context failure.
+
+The source candidate keeps CLI read-file/find-file 240-byte display
+unchanged but caps model-bound lines at 144 UTF-8-safe bytes, retaining
+line numbers and relative path. The existing Windows local-read CTest
+now runs actual HANDLE reads on two long matches plus a traversal
+rejection. Native acceptance and four-turn rerun are pending.
