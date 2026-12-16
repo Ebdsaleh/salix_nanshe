@@ -250,3 +250,13 @@ if(WIN32)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/LocalReadContract.cmake")
     set_tests_properties(nanshe.local_read.contract PROPERTIES TIMEOUT 20)
 endif()
+
+# Bounded actual filesystem repository scan: real Windows HANDLE reader.
+if(WIN32)
+    add_test(NAME nanshe.repo_search.contract
+        COMMAND "${CMAKE_COMMAND}"
+          "-DNANSHE_REPO_SEARCH:FILEPATH=$<TARGET_FILE:nanshe-repo-search>"
+          "-DNANSHE_TEST_ROOT:PATH=${CMAKE_CURRENT_BINARY_DIR}"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/RepoSearchContract.cmake")
+    set_tests_properties(nanshe.repo_search.contract PROPERTIES TIMEOUT 35)
+endif()

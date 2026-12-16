@@ -8,6 +8,7 @@
 #include <engine/llama/GraniteConversationEngine.h>
 #include <engine/llama/Granite33TextChat.h>
 #include <platform/windows/NansheLocalReadCore.h>
+#include <platform/windows/NansheRepoSearch.h>
 #include <platform/windows/NansheGithubRead.h>
 #include <platform/windows/NansheWebResearch.h>
 
@@ -261,7 +262,7 @@ int grounded_prompt_self_test() {
 }
 
 
-enum class OperatorTool { None, File, Github, Web, Invalid };
+enum class OperatorTool { None, File, Repo, Github, Web, Invalid };
 struct OperatorCommand {
     OperatorTool type = OperatorTool::None;
     std::vector<std::string> fields;
@@ -272,11 +273,14 @@ OperatorCommand parse_operator_command(std::string_view input) {
     std::size_t count=0;
     if (input.rfind("/file ",0)==0) {
         command.type=OperatorTool::File;content=input.substr(6);count=3;
+    } else if (input.rfind("/repo ",0)==0) {
+        command.type=OperatorTool::Repo;content=input.substr(6);count=2;
     } else if (input.rfind("/github ",0)==0) {
         command.type=OperatorTool::Github;content=input.substr(8);count=6;
     } else if (input.rfind("/web ",0)==0) {
         command.type=OperatorTool::Web;content=input.substr(5);count=1;
     } else if (input.rfind("/file",0)==0 ||
+               input.rfind("/repo",0)==0 ||
                input.rfind("/github",0)==0 ||
                input.rfind("/web",0)==0) {
         command.type=OperatorTool::Invalid;return command;
@@ -328,6 +332,10 @@ int tool_command_parser_self_test() {
         "/file README.md|Granite|Which model is used?");
     if(file.type!=OperatorTool::File||file.fields.size()!=3||
        file.fields[2]!="Which model is used?")return 1;
+    const auto repo=parse_operator_command(
+        "/repo InferenceWorker|Where is the worker defined?");
+    if(repo.type!=OperatorTool::Repo||repo.fields.size()!=2||
+       repo.fields[0]!="InferenceWorker")return 6;
     const auto github=parse_operator_command(
         "/github Ebdsaleh|salix_nanshe|0123456789abcdef0123456789abcdef01234567|README.md|Granite|What is it?");
     if(github.type!=OperatorTool::Github||github.fields.size()!=6)return 2;
@@ -336,6 +344,7 @@ int tool_command_parser_self_test() {
     if(parse_operator_command("Hello Nanshe").type!=OperatorTool::None||
        parse_operator_command("/file README.md|Granite").type!=OperatorTool::Invalid||
        parse_operator_command("/github ").type!=OperatorTool::Invalid||
+       parse_operator_command("/repo ").type!=OperatorTool::Invalid||
        parse_operator_command("/file README.md|Granite|question|extra").type!=OperatorTool::Invalid||
        parse_operator_command("/web ").type!=OperatorTool::Invalid)
         return 4;
@@ -569,6 +578,7 @@ int wmain(int argc, wchar_t** argv) {
         std::cout << "[Nanshe] Interactive bounded READ and RESEARCH commands.\n"
                   << "[Nanshe] Allowed local root chosen at launch.\n"
                   << "[Nanshe] /file relative.txt|literal|question\n"
+                  << "[Nanshe] /repo literal|question (bounded source discovery)\n"
                   << "[Nanshe] /github owner|repo|40HEX|path|literal|question\n"
                   << "[Nanshe] /web topic\n"
                   << "[Nanshe] Ordinary text chats with the same resident model.\n";
@@ -613,6 +623,15 @@ int wmain(int argc, wchar_t** argv) {
                         status=r.status;evidence=std::move(r.source_lines);
                     }
                     question=command.fields[2];
+                } else if(command.type==OperatorTool::Repo) {
+                    actual_mode="repo";
+                    std::wstring needle;
+                    if(to_wide(command.fields[0],needle)) {
+                        auto r=nanshe::platform::windows::search_local_repository(
+                            argv[3],needle);
+                        status=r.status;evidence=std::move(r.lines);
+                    }
+                    question=command.fields[1];
                 } else if(command.type==OperatorTool::Github) {
                     actual_mode="github";
                     std::wstring owner,repository,revision,rel,needle;

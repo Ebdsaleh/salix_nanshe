@@ -31,6 +31,7 @@ if /I "%NANSHE_ACTION%"=="chat-tools" goto :chat_tools
 if /I "%NANSHE_ACTION%"=="chat-tools-demo" goto :chat_tools_demo
 if /I "%NANSHE_ACTION%"=="read-file" goto :read_file
 if /I "%NANSHE_ACTION%"=="find-file" goto :find_file
+if /I "%NANSHE_ACTION%"=="repo-search" goto :repo_search
 if /I "%NANSHE_ACTION%"=="replay-model" goto :replay_model
 if /I "%NANSHE_ACTION%"=="ground-file" goto :ground_file
 if /I "%NANSHE_ACTION%"=="github-file" goto :github_file
@@ -66,6 +67,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo   read-file   Explicit read-only excerpt: read-file "ALLOWED_ROOT" "relative.txt"
  echo   ground-file Operator-allowed Granite source answer: ground-file active_model "ROOT" "FILE" "LITERAL" "QUESTION"
  echo   find-file   Literal file search: find-file "ALLOWED_ROOT" "relative.txt" "text"
+ echo   repo-search Explicit recursive repo READ: repo-search "ALLOWED_ROOT" "ASCII_LITERAL"
  echo   replay-model  Private logged Granite replay: replay-model active_model ^<--smoke^|"prompts.txt"^>
  echo   set-model  Store GGUF path privately outside Git: set-model "MODEL.gguf"
  echo   coverage   Not wired yet: fails explicitly rather than claiming coverage
@@ -423,6 +425,15 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  exit /b %ERRORLEVEL%
 
 
+
+:repo_search
+ rem Explicit root, bounded repository scan, no model or writes.
+ if "%~2"=="" exit /b 2
+ if "%~3"=="" exit /b 2
+ if not "%~4"=="" exit /b 2
+ if not exist "%NANSHE_MODEL_BUILD%\nanshe-repo-search.exe" exit /b 2
+ "%NANSHE_MODEL_BUILD%\nanshe-repo-search.exe" "%~2" "%~3"
+ exit /b %ERRORLEVEL%
 
 :find_file
  rem Same allowlisted HANDLE reader: case-sensitive one-file literal search.
