@@ -1,4 +1,5 @@
 #include <engine/llama/GraniteConversationEngine.h>
+#include <engine/llama/Granite33TextChat.h>
 #include <core/InferenceFailure.h>
 #include <stdexcept>
 #include <utility>
