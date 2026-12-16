@@ -92,20 +92,22 @@ bool literal_query_ok(std::wstring_view text) noexcept {
     }
     return true;
 }
-std::size_t utf8_prefix_bytes(std::string_view text) noexcept {
+std::size_t utf8_prefix_bytes(std::string_view text,
+                              std::size_t column_limit) noexcept {
     // Caller validates full file UTF-8. Never cut a multibyte scalar.
     std::size_t count = 0;
-    while (count < text.size() && count < MaxColumns) {
+    while (count < text.size() && count < column_limit) {
         const auto byte = static_cast<unsigned char>(text[count]);
         const std::size_t len = byte < 0x80 ? 1 :
             byte < 0xe0 ? 2 : byte < 0xf0 ? 3 : 4;
-        if (len > MaxColumns - count) break;
+        if (len > column_limit - count) break;
         count += len;
     }
     return count;
 }
-void write_excerpt_line(std::size_t number, std::string_view line, std::ostream& out) {
-    const std::size_t shown = utf8_prefix_bytes(line);
+void write_excerpt_line(std::size_t number, std::string_view line,
+                        std::ostream& out, std::size_t columns) {
+    const std::size_t shown = utf8_prefix_bytes(line, columns);
     out << "LINE " << number << ": ";
     out.write(line.data(), static_cast<std::streamsize>(shown));
     if (shown < line.size()) out << " [TRUNCATED]";
@@ -114,7 +116,7 @@ void write_excerpt_line(std::size_t number, std::string_view line, std::ostream&
 
 int read_excerpt(const std::wstring& allowed_root, const std::wstring& rel,
                  const std::wstring* literal, std::ostream& out,
-                 std::size_t max_matches) {
+                 std::size_t max_matches, std::size_t columns) {
     if (allowed_root.empty() || allowed_root.size() > 4096 || !relative_ok(rel) ||
         (literal && !literal_query_ok(*literal)))
         return 2;
@@ -181,7 +183,7 @@ int read_excerpt(const std::wstring& allowed_root, const std::wstring& rel,
                 truncated_matches = true;
                 break;
             }
-            write_excerpt_line(line_no, line, out);
+            write_excerpt_line(line_no, line, out, columns);
             ++matched;
         }
         if (end == std::string::npos) { cursor = data.size(); break; }
@@ -203,14 +205,19 @@ namespace nanshe::platform::windows {
 
 int print_local_excerpt(const std::wstring& root, const std::wstring& rel,
                         const std::wstring* literal, std::ostream& output) {
-    return read_excerpt(root, rel, literal, output, MaxMatches);
+    return read_excerpt(root, rel, literal, output, MaxMatches, MaxColumns);
 }
 
 LocalEvidence collect_local_evidence(const std::wstring& root,
                                      const std::wstring& rel,
                                      const std::wstring& literal) {
     std::ostringstream captured;
-    const int status = read_excerpt(root, rel, &literal, captured, 2);
+    // A narrower, source-preserving excerpt prevents two long lines from
+    // exceeding the 700-byte model grounding budget. The standalone
+    // read-file/find-file CLI still displays up to 240 bytes per line.
+    constexpr std::size_t ModelColumns = 144;
+    const int status = read_excerpt(root, rel, &literal, captured,
+                                    2, ModelColumns);
     if (status != 0) return {status, {}};
     const std::string rendered = captured.str();
     // Two bounded line excerpts + provenance must fit one worker prompt.
