@@ -211,6 +211,24 @@ std::size_t prefix(std::string_view text,std::size_t cap) noexcept {
     }
     return pos;
 }
+std::size_t complete_excerpt_bytes(std::string_view text,
+                                   std::size_t cap) noexcept {
+    const std::size_t limit=prefix(text,cap);
+    if(limit==text.size())return limit;
+    // Prefer the last fully terminated sentence; avoid truncating a
+    // source mid-word, which previously caused an unnecessary refusal.
+    std::size_t last_sentence=0, last_boundary=0;
+    for(std::size_t i=0;i<limit;++i) {
+        if((text[i]=='.'||text[i]=='!'||text[i]=='?') &&
+           (i+1==text.size()||text[i+1]==' '||text[i+1]=='\n'))
+            last_sentence=i+1;
+        if(text[i]==' '||text[i]=='\n')last_boundary=i;
+    }
+    if(last_sentence>=80)return last_sentence;
+    if(last_boundary>=40)return last_boundary;
+    return limit;
+}
+
 } // namespace
 
 namespace nanshe::platform::windows {
@@ -233,7 +251,7 @@ WebEvidence lookup_wikipedia(const std::wstring& query) {
     if(!fetch(path,response))return {3,{}};
     std::string extract;
     if(!parse_extract(response,extract))return {4,{}};
-    const std::size_t length=prefix(extract,380);
+    const std::size_t length=complete_excerpt_bytes(extract,480);
     const std::string shortened=extract.substr(0,length);
     const std::string url="https://en.wikipedia.org/wiki/"+encoded_title;
     std::string evidence="LIVE WEB SOURCE: "+url+"\n";
@@ -255,6 +273,15 @@ bool web_research_contract_self_test() {
        return false;
     if(parse_extract(R"({"query":{"pages":[{"missing":true}]}})",extract))
         return false;
+    const std::string sentence=
+        "Resource acquisition is initialization (RAII) manages scope. "
+        "Resources are released when objects are destroyed. A third clause "
+        "must never appear half complete in the final source snippet.";
+    const std::size_t n=complete_excerpt_bytes(sentence,117);
+    if(n==0 || sentence.substr(0,n).back()!='.' ||
+       sentence.substr(0,n).find("Resources are released")==std::string::npos)
+        return false;
+
     return true;
 }
 } // namespace nanshe::platform::windows
