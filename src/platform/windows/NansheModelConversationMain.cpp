@@ -276,7 +276,7 @@ int grounded_prompt_self_test() {
 }
 
 
-enum class OperatorTool { None, File, Repo, Github, Web, Invalid };
+enum class OperatorTool { None, File, Repo, Where, Github, Web, Invalid };
 struct OperatorCommand {
     OperatorTool type = OperatorTool::None;
     std::vector<std::string> fields;
@@ -289,12 +289,15 @@ OperatorCommand parse_operator_command(std::string_view input) {
         command.type=OperatorTool::File;content=input.substr(6);count=3;
     } else if (input.rfind("/repo ",0)==0) {
         command.type=OperatorTool::Repo;content=input.substr(6);count=2;
+    } else if (input.rfind("/where ",0)==0) {
+        command.type=OperatorTool::Where;content=input.substr(7);count=1;
     } else if (input.rfind("/github ",0)==0) {
         command.type=OperatorTool::Github;content=input.substr(8);count=6;
     } else if (input.rfind("/web ",0)==0) {
         command.type=OperatorTool::Web;content=input.substr(5);count=1;
     } else if (input.rfind("/file",0)==0 ||
                input.rfind("/repo",0)==0 ||
+               input.rfind("/where",0)==0 ||
                input.rfind("/github",0)==0 ||
                input.rfind("/web",0)==0) {
         command.type=OperatorTool::Invalid;return command;
@@ -350,6 +353,9 @@ int tool_command_parser_self_test() {
         "/repo InferenceWorker|Where is the worker defined?");
     if(repo.type!=OperatorTool::Repo||repo.fields.size()!=2||
        repo.fields[0]!="InferenceWorker")return 6;
+    const auto where=parse_operator_command("/where InferenceWorker::InferenceWorker");
+    if(where.type!=OperatorTool::Where||where.fields.size()!=1||
+       where.fields[0]!="InferenceWorker::InferenceWorker")return 7;
     const auto github=parse_operator_command(
         "/github Ebdsaleh|salix_nanshe|0123456789abcdef0123456789abcdef01234567|README.md|Granite|What is it?");
     if(github.type!=OperatorTool::Github||github.fields.size()!=6)return 2;
@@ -359,6 +365,8 @@ int tool_command_parser_self_test() {
        parse_operator_command("/file README.md|Granite").type!=OperatorTool::Invalid||
        parse_operator_command("/github ").type!=OperatorTool::Invalid||
        parse_operator_command("/repo ").type!=OperatorTool::Invalid||
+       parse_operator_command("/where ").type!=OperatorTool::Invalid||
+       parse_operator_command("/where Symbol|extra").type!=OperatorTool::Invalid||
        parse_operator_command("/file README.md|Granite|question|extra").type!=OperatorTool::Invalid||
        parse_operator_command("/web ").type!=OperatorTool::Invalid)
         return 4;
@@ -623,6 +631,7 @@ int wmain(int argc, wchar_t** argv) {
                   << "[Nanshe] Allowed local root chosen at launch.\n"
                   << "[Nanshe] /file relative.txt|literal|question\n"
                   << "[Nanshe] /repo literal|question (bounded source discovery)\n"
+                  << "[Nanshe] /where literal (verified path, no model call)\n"
                   << "[Nanshe] /github owner|repo|40HEX|path|literal|question\n"
                   << "[Nanshe] /web topic\n"
                   << "[Nanshe] Ordinary text chats with the same resident model.\n";
@@ -687,6 +696,26 @@ int wmain(int argc, wchar_t** argv) {
             const auto command=parse_operator_command(prompt);
             if(command.type==OperatorTool::Invalid) {
                 std::cerr<<"[Nanshe] Invalid explicit tool command syntax.\n";
+                continue;
+            }
+            if(command.type==OperatorTool::Where) {
+                // A source location is a deterministic question. Do NOT
+                // spend tokens or claim a generative answer for it.
+                std::wstring literal;
+                if(!to_wide(command.fields[0],literal)) {
+                    std::cerr<<"[Nanshe] Invalid deterministic search literal.\n";
+                    continue;
+                }
+                const auto result=nanshe::platform::windows::
+                    search_local_repository(argv[3],literal);
+                if(result.status!=0) {
+                    std::cerr<<"[Nanshe] Deterministic source lookup failed (code="
+                             <<result.status<<").\n";
+                    continue;
+                }
+                std::cout<<"Nanshe SOURCE LOCATION (deterministic, no GGUF inference):\n"
+                         <<result.lines
+                         <<"[Nanshe] CHAT_RESULT mode=where status=completed\n";
                 continue;
             }
             if(command.type!=OperatorTool::None) {
