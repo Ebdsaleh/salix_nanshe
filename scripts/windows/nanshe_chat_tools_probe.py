@@ -12,7 +12,7 @@ import sys
 PROMPTS = (
     "Hello Nanshe. Give a one-sentence introduction.",
     "/file README.md|Granite|Which local model is documented?",
-    "/repo Granite|Which local model is documented?",
+    "/repo InferenceWorker::InferenceWorker|Which C++ file defines the inference worker constructor?",
     "/github Ebdsaleh|salix_nanshe|ff6f0c4db9306a10547c32a6aec7e61405e5d0a1|README.md|Granite|Which local model is documented?",
     "/web RAII",
     "/exit",
@@ -71,7 +71,8 @@ def main() -> int:
     expected_completed = ["chat", "local", "repo", "github", "web"]
 
     sources_present = (
-        text.count("NANSHE READ-ONLY SOURCE: README.md") >= 4
+        text.count("NANSHE READ-ONLY SOURCE: README.md") >= 2
+        and "NANSHE READ-ONLY SOURCE: src\\core\\InferenceWorker.cpp" in text
         and "NANSHE GITHUB SOURCE:" in text
         and "LIVE WEB SOURCE:" in text
     )

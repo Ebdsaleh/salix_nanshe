@@ -169,3 +169,17 @@ Total supervised child watchdog is 360s, still a kill rather than
 cooperative in-flight decoder cancellation. Native expected CTests
 are 128, including one new real-Windows repo search contract.
 The new source and live five-turn demo are NOT YET native verified.
+
+## Stronger actual repository discovery demonstration
+
+The earlier five-turn owner-native PASS verified /repo dispatch but
+searched for Granite, a term also present in the root README. The
+updated live five-turn fixture searches for the exact C++ symbol
+`InferenceWorker::InferenceWorker`, which is defined in
+`src/core/InferenceWorker.cpp`. The functional gate now requires the
+actual root-allowlisted cited source path and all four independent
+completion modes (chat, local file, repo, GitHub and web = 5 turns).
+That proves directory traversal reached a nested C++ file rather
+than merely repeating a top-level README lookup. It remains a
+deterministic literal search, not autonomous semantic code search.
+Source candidate only; ERIDU validation pending.
