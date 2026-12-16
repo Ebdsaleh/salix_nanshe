@@ -113,6 +113,51 @@ int replay_parser_self_test() {
     return 0;
 }
 
+
+const std::vector<std::string>& builtin_smoke_prompts() {
+    // Public, synthetic dialogue only; never copy owner-private transcripts
+    // into the source repository. Each prompt is bounded and single-line.
+    static const std::vector<std::string> prompts{
+        "Hello Nanshe. Introduce yourself briefly in one sentence.",
+        "For this test, remember that my temporary code word is cedar. Reply briefly.",
+        "What temporary code word did I just give you?",
+        "In one sentence, what is encapsulation in C++?",
+        "Please repeat the temporary code word I mentioned earlier, if it is still in context.",
+        "What does std::vector<int> store? Give one short sentence.",
+        "Name one reason to prefer RAII in C++.",
+        "For the next few turns, remember the test number is 42.",
+        "What test number did I just tell you?",
+        "Give one sentence describing a unit test.",
+        "Can you still recall my recent test number?",
+        "What does a factory method do? Keep it concise.",
+        "Give one example of a safe read-only GitHub operation.",
+        "Please remember that the temporary project codename is Lantern.",
+        "What was the temporary project codename?",
+        "What is a bounded queue? Answer briefly.",
+        "How might a chatbot avoid unbounded memory growth?",
+        "Can you recall the recent project codename, if it remains in context?",
+        "Explain in one sentence why a model response is not a verified source.",
+        "Give a short closing summary of this conversation without inventing access to tools.",
+    };
+    return prompts;
+}
+
+int smoke_fixture_self_test() {
+    const auto& expected = builtin_smoke_prompts();
+    if (expected.size() != 20) return 1;
+    std::ostringstream input_text;
+    for (const auto& prompt : expected) {
+        if (prompt.empty() || prompt.size() > 1024) return 2;
+        input_text << prompt << '\n';
+    }
+    input_text << "/exit\n";
+    std::istringstream input(input_text.str());
+    std::vector<std::string> parsed;
+    if (!read_replay_prompts(input, parsed) || parsed != expected) return 3;
+    std::cout << "PASS: 20 public smoke prompts parsed without model or private input\n";
+    return 0;
+}
+
 int missing_model_test() {
     auto engine =
         std::make_unique<nanshe::engine::llama::GraniteConversationEngine>();
@@ -140,15 +185,23 @@ int wmain(int argc, wchar_t** argv) {
         return missing_model_test();
     if (argc == 2 && std::wstring(argv[1]) == L"--self-test-replay-parser")
         return replay_parser_self_test();
+    if (argc == 2 && std::wstring(argv[1]) == L"--self-test-smoke-fixture")
+        return smoke_fixture_self_test();
     const bool replay_mode = argc == 4 &&
         std::wstring(argv[1]) == L"--replay";
-    if ((replay_mode && argc != 4) || (!replay_mode && argc != 2)) {
+    const bool smoke_mode = argc == 3 &&
+        std::wstring(argv[1]) == L"--smoke";
+    if (!replay_mode && !smoke_mode && argc != 2) {
         std::cerr << "Usage: nanshe-model-conversation MODEL.gguf\n"
-                     "   or: nanshe-model-conversation --replay MODEL.gguf PRIVATE_PROMPTS.txt\n";
+                     "   or: nanshe-model-conversation --replay MODEL.gguf PRIVATE_PROMPTS.txt\n"
+                     "   or: nanshe-model-conversation --smoke MODEL.gguf\n";
         return 2;
     }
-    const wchar_t* model_arg = replay_mode ? argv[2] : argv[1];
+    const wchar_t* model_arg = (replay_mode || smoke_mode) ? argv[2] : argv[1];
     std::vector<std::string> replay_prompts;
+    if (smoke_mode) {
+        replay_prompts = builtin_smoke_prompts();
+    }
     if (replay_mode) {
         const std::filesystem::path replay_path(argv[3]);
         std::error_code error;
@@ -181,7 +234,10 @@ int wmain(int argc, wchar_t** argv) {
     std::cout << "[Nanshe] Up to four recent conversation pairs in memory.\n"
               << "[Nanshe] No disk memory, tools or in-flight cancellation.\n"
               << "[Nanshe] Type /exit to finish.\n";
-    if (replay_mode) {
+    if (replay_mode || smoke_mode) {
+        if (smoke_mode) {
+            std::cout << "[Nanshe] Synthetic public 20-turn smoke replay; no input file.\n";
+        }
         std::size_t completed = 0, failed = 0;
         std::int64_t elapsed_ms = 0;
         for (std::size_t i = 0; i < replay_prompts.size(); ++i) {

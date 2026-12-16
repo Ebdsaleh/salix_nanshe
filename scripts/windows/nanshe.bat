@@ -53,7 +53,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo   model-chat  Granite 3.3 text-only instruction probe: nanshe model-chat "MODEL.gguf" "prompt"
  echo   model-loopback  One local CPU pipe exchange: model-loopback active_model [prompt]
  echo   model-conversation  Granite chat: model-conversation active_model [--replay FILE]
- echo   replay-model  Private logged Granite replay: replay-model active_model "prompts.txt"
+ echo   replay-model  Private logged Granite replay: replay-model active_model ^<--smoke^|"prompts.txt"^>
  echo   set-model  Store GGUF path privately outside Git: set-model "MODEL.gguf"
  echo   coverage   Not wired yet: fails explicitly rather than claiming coverage
  echo Set NANSHE_ROOT if checkout is not in the expected ERIDU directory.
@@ -448,9 +448,11 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
      echo [NANSHE] ERROR: Trusted Granite GGUF not found.
      exit /b 2
  )
- if not exist "%~2" (
-     echo [NANSHE] ERROR: Private replay file not found.
-     exit /b 2
+ if /I not "%~2"=="--smoke" (
+     if not exist "%~2" (
+         echo [NANSHE] ERROR: Private replay file not found.
+         exit /b 2
+     )
  )
  set "NANSHE_REPLAY_EXE=%NANSHE_MODEL_BUILD%\nanshe-model-conversation.exe"
  if not exist "%NANSHE_REPLAY_EXE%" (
@@ -460,7 +462,12 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo [NANSHE] PRIVATE LOCAL MODEL REPLAY; THIS COMMAND DOES NOT RUN CTests.
  echo [NANSHE] Source revision:
  git -C "%NANSHE_ROOT%" log -1 --format="%%H"
- "%NANSHE_REPLAY_EXE%" --replay "%NANSHE_REPLAY_MODEL%" "%~2"
+ if /I "%~2"=="--smoke" (
+     echo [NANSHE] Synthetic smoke fixture requested; no private replay file required.
+     "%NANSHE_REPLAY_EXE%" --smoke "%NANSHE_REPLAY_MODEL%"
+ ) else (
+     "%NANSHE_REPLAY_EXE%" --replay "%NANSHE_REPLAY_MODEL%" "%~2"
+ )
  exit /b %ERRORLEVEL%
 
 :model_conversation

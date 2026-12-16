@@ -82,3 +82,29 @@ not that the answers are correct, grounded or recall all prior context.
 Original user prompts, model outputs, and local model paths can appear
 in the evidence, which must remain PRIVATE and outside source Git.
 No external services, agent execution or automatic model download.
+
+
+## Self-contained synthetic 20-turn model smoke — no Desktop file required
+
+Owner evidence from 16 December confirms the original private 22-prompt file
+was absent from the assumed Desktop path, so the previous replay-model run
+failed before loading Granite. That was a path/input-preflight failure, not
+a GGUF decode failure. To avoid blocking the first functional gate on a
+manual attachment download, Nanshe now includes a small, PUBLIC, synthetic
+20-turn dialogue (with recent-word, number and project-codename recall
+probes, and a C++ angle-bracket prompt). **No private owner text is embedded.**
+
+After source build and CTests are native GREEN, run from VS2022 x64 CMD:
+
+    call scripts\windows\nanshe.bat replay-model active_model --smoke
+
+This loads the existing trusted local CPU Granite model ONCE and runs the
+same worker, bounded history, per-turn timings, sanitised failure
+categories and immutable private evidence packaging as replay-model.
+The new no-model `nanshe.granite_conversation.smoke_fixture` CTest validates
+that exactly 20 safe synthetic prompts fit the replay parser, without
+loading a GGUF. Expected CPU CTest total after this source revision: **118**.
+An actual GGUF smoke remains a SEPARATE owner-native gate and is NOT yet
+verified. Completion counts never prove semantic accuracy. The original
+22-prompt owner-private replay remains available later by explicitly
+supplying its trusted file path; do not publish it in source control.
