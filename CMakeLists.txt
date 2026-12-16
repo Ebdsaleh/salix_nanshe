@@ -58,6 +58,16 @@ if(WIN32)
 endif()
 
 if(WIN32)
+    # Explicit operator-allowlisted local text reader, no model or tool broker.
+    add_executable(nanshe-local-read
+        src/platform/windows/NansheLocalReadMain.cpp)
+    target_compile_features(nanshe-local-read PRIVATE cxx_std_17)
+    if(MSVC)
+        target_compile_options(nanshe-local-read PRIVATE /W4 /WX)
+    endif()
+endif()
+
+if(WIN32)
     # Development-only process lifecycle: explicitly no model or agent execution.
     add_executable(nanshe-dev-server src/platform/windows/NansheDevServerMain.cpp)
     target_link_libraries(nanshe-dev-server PRIVATE nanshe_windows_pipe)
