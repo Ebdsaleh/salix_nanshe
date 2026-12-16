@@ -74,6 +74,29 @@ if(WIN32)
 endif()
 
 if(WIN32)
+    # Public GitHub HTTPS-only exact-commit read; no model or credentials.
+    add_library(nanshe_github_read_core STATIC
+        src/platform/windows/NansheGithubRead.cpp)
+    target_include_directories(nanshe_github_read_core PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(nanshe_github_read_core PRIVATE winhttp)
+    target_compile_features(nanshe_github_read_core PUBLIC cxx_std_17)
+    add_executable(nanshe-github-read
+        src/platform/windows/NansheGithubReadMain.cpp)
+    target_link_libraries(nanshe-github-read PRIVATE nanshe_github_read_core)
+    if(MSVC)
+        target_compile_options(nanshe_github_read_core PRIVATE /W4 /WX)
+        target_compile_options(nanshe-github-read PRIVATE /W4 /WX)
+    endif()
+    if(BUILD_TESTING)
+        add_test(NAME nanshe.github_read.offline_contract
+            COMMAND nanshe-github-read --self-test)
+        set_tests_properties(nanshe.github_read.offline_contract
+            PROPERTIES TIMEOUT 10)
+    endif()
+endif()
+
+if(WIN32)
     # Development-only process lifecycle: explicitly no model or agent execution.
     add_executable(nanshe-dev-server src/platform/windows/NansheDevServerMain.cpp)
     target_link_libraries(nanshe-dev-server PRIVATE nanshe_windows_pipe)
