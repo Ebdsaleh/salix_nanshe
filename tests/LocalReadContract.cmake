@@ -56,5 +56,49 @@ if(symlink_result STREQUAL "0")
 else()
   message(STATUS "Symlink negative fixture SKIPPED: ${symlink_result}")
 endif()
+
+# Explicit FIND uses the same handle-confirmed file within the same root.
+function(expect_find label root_arg relative_arg pattern allowed marker)
+  execute_process(COMMAND "${NANSHE_READER}" --find
+    "${root_arg}" "${relative_arg}" "${pattern}"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 10)
+  if(allowed)
+    if(NOT rc EQUAL 0)
+      message(FATAL_ERROR "${label}: allowed FIND rejected (rc=${rc}): ${error}")
+    endif()
+    string(FIND "${output}" "${marker}" match)
+    if(match EQUAL -1)
+      message(FATAL_ERROR "${label}: expected line citation/match missing")
+    endif()
+  else()
+    if(rc EQUAL 0)
+      message(FATAL_ERROR "${label}: prohibited FIND was admitted: ${output}")
+    endif()
+    string(FIND "${output}" "SIBLING DATA MUST NOT LEAK" leak)
+    if(NOT leak EQUAL -1)
+      message(FATAL_ERROR "${label}: outside content leaked")
+    endif()
+  endif()
+endfunction()
+
+expect_find(first_match "${root}" "sample.txt" "second" TRUE "LINE 2: second line")
+expect_find(cpp_match "${root}" "sub folder/cpp.txt"
+            "std::vector<int>" TRUE "LINE 1: std::vector<int>")
+expect_find(no_match "${root}" "sample.txt" "NoSuchTerm" TRUE "MATCHES shown=0")
+expect_find(traversal_denied "${root}" "../Allowed Root-sibling/private.txt"
+            "SIBLING" FALSE "")
+expect_find(control_query_denied "${root}" "sample.txt" "bad${escape}" FALSE "")
+string(REPEAT "skip\n" 84 prior_lines)
+file(WRITE "${root}/later.txt" "${prior_lines}needle on line 85\n")
+expect_find(after_excerpt_limit "${root}" "later.txt" "needle"
+            TRUE "LINE 85: needle on line 85")
+string(REPEAT "needle\n" 22 many_matches)
+file(WRITE "${root}/twenty-two.txt" "${many_matches}")
+expect_find(match_count_cap "${root}" "twenty-two.txt" "needle"
+            TRUE "[TRUNCATED after 20 matching lines]")
+string(REPEAT "x" 239 ascii_prefix)
+file(WRITE "${root}/utf8-boundary.txt" "${ascii_prefix}é suffix\n")
+expect_read(utf8_cut_safe "${root}" "utf8-boundary.txt" TRUE "[TRUNCATED]")
+
 file(REMOVE_RECURSE "${NANSHE_TEST_ROOT}/nanshe_read_${nonce}")
 message(STATUS "Nanshe explicit-root read-only contract PASS")

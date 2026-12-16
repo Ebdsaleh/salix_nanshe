@@ -2,14 +2,13 @@
 
 Experimental C++17 local inference service and planned local-first chatbot/agent network.
 
-**Windows status (2026-12-15):** The portable core, named-pipe transport,
-two-process DEV demonstrator and opt-in llama.cpp CPU backend have been built
-and tested on ERIDU. The model build passed **32/32 native CTests** at
-`82920d7`, and an owner-supplied Granite 3.3 2B Q4_K_M GGUF produced a real
-single-turn raw text completion on the CPU. The NEW Granite instruction-chat
-candidate adds a guarded text-only profile and tests, but has **NOT YET**
-passed native validation. This is not a production Windows chatbot or agent
-network.
+**Windows status (2026-12-16):** ERIDU accepted **122/122 CPU-model CTests**
+at `9623be4`. The local Granite 3.3 2B Q4_K_M model completed **20/20
+real CPU conversation turns**, with **5/6** narrow recall probes matched.
+The explicit-root read-only text tool also returned line-cited README text.
+No production daemon, autonomous file tools, persistent memory, web research,
+in-flight decode cancellation or independent security acceptance is claimed.
+Latest source may include additional native-pending changes.
 
 ## ERIDU / Windows x64 Developer CMD
 
@@ -38,7 +37,7 @@ cmake --build out\win-x64-Debug --parallel 4
 ctest --test-dir out\win-x64-Debug --output-on-failure
 ```
 
-ERIDU confirmed the normal Windows DEV workflow at 31/31 native CTests (source `2072eb4`). The opt-in llama.cpp CPU build later passed 32/32 native CTests (source `82920d7`). One actual owner-supplied Granite GGUF raw-generation probe succeeded at that source. The new instruction-formatting candidate is not yet MSVC-tested; see the latest checkpoint below. Portable simulation or Linux tests cannot replace that gate. `NANSHE_BUILD_RUNTIME=ON` is currently supported only on OpenBSD, where the vendor's `llama` CMake target is linked to the original daemon; Windows deliberately fails configuration if this is requested. The user-supplied model/llama inference path has not been validated by this checkpoint. CUDA/RTX work and agent orchestration are subsequent milestones.
+Historical gates were 31/31 (`2072eb4`) and 32/32 (`82920d7`); the current accepted ERIDU gate is **122/122 at `9623be4`**. That same owner transcript includes a 20-turn real Granite replay and a read-only local text demonstration. Newer source changes still require their own native gate; portable simulation cannot replace it. `NANSHE_BUILD_RUNTIME=ON` is currently supported only on OpenBSD, where the vendor's `llama` CMake target is linked to the original daemon; Windows deliberately fails configuration if this is requested. The user-supplied model/llama inference path has not been validated by this checkpoint. CUDA/RTX work and agent orchestration are subsequent milestones.
 
 ## Architecture
 

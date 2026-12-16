@@ -46,3 +46,22 @@ After native CTests pass, execute the command on the real repo README,
 retain its line references as separate developer evidence, and extend
 READ toward bounded list/search and authorised GitHub retrieval.
 No automatic model tool execution or independent security acceptance.
+
+
+## Explicit single-file FIND (same authority, same limits)
+
+The following form searches exactly one operator-selected file without
+expanding the root or allowing autonomous model tool execution:
+
+    call scripts\\windows\\nanshe.bat find-file "%CD%" "README.md" "Granite"
+
+The search term is a **case-sensitive literal**, not a regex or glob,
+and must contain 1–96 printable ASCII characters. The tool still opens
+and verifies the same Windows file handles, caps files at 16,384 bytes,
+and prints line references for up to 20 matching lines. It can find text
+beyond the 80-line excerpt cap; an overflow is explicitly marked.
+Both read and find now truncate long line displays at valid UTF-8 code
+point boundaries rather than mid-sequence. Native fixture additions
+exercise C++ angle brackets, absent literals, denied paths, control
+characters, line 85, match caps and UTF-8 boundary truncation. The
+source revision is unverified on ERIDU until the next native run.
