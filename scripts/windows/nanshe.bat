@@ -28,6 +28,7 @@ if /I "%NANSHE_ACTION%"=="model-chat" goto :model_chat
 if /I "%NANSHE_ACTION%"=="model-loopback" goto :model_loopback
 if /I "%NANSHE_ACTION%"=="model-conversation" goto :model_conversation
 if /I "%NANSHE_ACTION%"=="chat-tools" goto :chat_tools
+if /I "%NANSHE_ACTION%"=="chat-tools-resume" goto :chat_tools_resume
 if /I "%NANSHE_ACTION%"=="chat-tools-demo" goto :chat_tools_demo
 if /I "%NANSHE_ACTION%"=="read-file" goto :read_file
 if /I "%NANSHE_ACTION%"=="find-file" goto :find_file
@@ -689,17 +690,36 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  exit /b %ERRORLEVEL%
 
 :chat_tools
- rem Supervised foreground operator tool commands; one resident GGUF worker.
+ rem Operator-selected local root; optional isolated private checkpoint dir.
  if "%~2"=="" exit /b 2
  if "%~3"=="" exit /b 2
- if not "%~4"=="" exit /b 2
+ if not "%~5"=="" exit /b 2
  set "NANSHE_CHAT_MODEL=%~2"
  if /I "%~2"=="active_model" set "NANSHE_CHAT_MODEL=%NANSHE_MODEL%"
  if not defined NANSHE_CHAT_MODEL exit /b 2
  if not exist "%NANSHE_CHAT_MODEL%" exit /b 2
  if not exist "%~3\" exit /b 2
  if not exist "%NANSHE_MODEL_BUILD%\nanshe-model-conversation.exe" exit /b 2
- "%NANSHE_MODEL_BUILD%\nanshe-model-conversation.exe" --chat-tools "%NANSHE_CHAT_MODEL%" "%~3"
+ if "%~4"=="" (
+     "%NANSHE_MODEL_BUILD%\nanshe-model-conversation.exe" --chat-tools "%NANSHE_CHAT_MODEL%" "%~3"
+ ) else (
+     "%NANSHE_MODEL_BUILD%\nanshe-model-conversation.exe" --chat-tools "%NANSHE_CHAT_MODEL%" "%~3" "%~4"
+ )
+ exit /b %ERRORLEVEL%
+
+:chat_tools_resume
+ rem Resume is explicitly invoked, never automatic.
+ if "%~2"=="" exit /b 2
+ if "%~3"=="" exit /b 2
+ if "%~4"=="" exit /b 2
+ if "%~5"=="" exit /b 2
+ if not "%~6"=="" exit /b 2
+ set "NANSHE_RESUME_MODEL=%~2"
+ if /I "%~2"=="active_model" set "NANSHE_RESUME_MODEL=%NANSHE_MODEL%"
+ if not defined NANSHE_RESUME_MODEL exit /b 2
+ if not exist "%NANSHE_RESUME_MODEL%" exit /b 2
+ if not exist "%NANSHE_MODEL_BUILD%\nanshe-model-conversation.exe" exit /b 2
+ "%NANSHE_MODEL_BUILD%\nanshe-model-conversation.exe" --chat-tools "%NANSHE_RESUME_MODEL%" "%~3" "%~4" --resume "%~5"
  exit /b %ERRORLEVEL%
 
 :model_conversation

@@ -9,6 +9,7 @@
 #include <engine/llama/Granite33TextChat.h>
 #include <platform/windows/NansheLocalReadCore.h>
 #include <platform/windows/NansheRepoSearch.h>
+#include <platform/windows/NansheCheckpointStore.h>
 #include <platform/windows/NansheGithubRead.h>
 #include <platform/windows/NansheWebResearch.h>
 
@@ -400,8 +401,10 @@ int wmain(int argc, wchar_t** argv) {
         std::wstring(argv[1]) == L"--answer-github";
     const bool web_mode = argc == 4 &&
         std::wstring(argv[1]) == L"--answer-web";
-    const bool chat_tools_mode = argc == 4 &&
-        std::wstring(argv[1]) == L"--chat-tools";
+    const bool chat_tools_mode =
+        (argc == 4 || argc == 5 || argc == 7) &&
+        std::wstring(argv[1]) == L"--chat-tools" &&
+        (argc != 7 || std::wstring(argv[5]) == L"--resume");
     if (!replay_mode && !smoke_mode && !ground_mode && !github_mode && !web_mode && !chat_tools_mode && argc != 2) {
         std::cerr << "Usage: nanshe-model-conversation MODEL.gguf\n"
                      "   or: nanshe-model-conversation --replay MODEL.gguf PRIVATE_PROMPTS.txt\n"
@@ -409,7 +412,7 @@ int wmain(int argc, wchar_t** argv) {
                      "   or: nanshe-model-conversation --answer-file MODEL.gguf ROOT RELFILE LITERAL QUESTION\n"
                      "   or: nanshe-model-conversation --answer-github MODEL.gguf OWNER REPO SHA FILE LITERAL QUESTION\n"
                      "   or: nanshe-model-conversation --answer-web MODEL.gguf SEARCH_TOPIC\n"
-                     "   or: nanshe-model-conversation --chat-tools MODEL.gguf ALLOWED_ROOT\n";
+                     "   or: nanshe-model-conversation --chat-tools MODEL.gguf ALLOWED_ROOT [CHECKPOINT_DIR [--resume ID]]\n";
         return 2;
     }
     const wchar_t* model_arg = (replay_mode || smoke_mode || ground_mode || github_mode || web_mode || chat_tools_mode)
@@ -465,6 +468,29 @@ int wmain(int argc, wchar_t** argv) {
             return 2;
         }
     }
+    // No disk writes unless an operator explicitly provides an isolated,
+    // existing private checkpoint directory and later types /save ID.
+    const bool session_enabled = chat_tools_mode && argc >= 5;
+    const bool session_resumed = chat_tools_mode && argc == 7;
+    std::wstring session_root;
+    nanshe::core::ConversationHistory observed_history({4,1024,4096});
+    if (session_enabled) {
+        session_root = argv[4];
+        if (!nanshe::platform::windows::checkpoint_storage_allowed(
+                argv[3], session_root)) {
+            std::cerr << "[Nanshe] Checkpoint directory must already exist "
+                         "outside the authorised source root.\n";
+            return 2;
+        }
+        if (session_resumed) {
+            if (!nanshe::platform::windows::load_conversation_checkpoint(
+                    argv[3],session_root,argv[6],observed_history)) {
+                std::cerr << "[Nanshe] Explicit resume rejected: missing, "
+                             "corrupt, or unsafe private checkpoint.\n";
+                return 2;
+            }
+        }
+    }
     std::string path;
     if (!to_utf8(model_arg, path)) {
         std::cerr << "[Nanshe] Invalid Unicode model path.\n";
@@ -479,9 +505,14 @@ int wmain(int argc, wchar_t** argv) {
         std::cerr << "[Nanshe] GGUF model load failed.\n";
         return 3;
     }
+    if (session_resumed && !engine->restore_conversation(observed_history)) {
+        std::cerr << "[Nanshe] Validated checkpoint could not prime Granite.\n";
+        return 4;
+    }
     nanshe::core::InferenceWorker worker(std::move(engine), 1, 1024);
+    bool checkpoint_consistent=true;
     std::cout << "[Nanshe] Up to four recent conversation pairs in memory.\n"
-              << "[Nanshe] No disk memory, tools or in-flight cancellation.\n"
+              << "[Nanshe] No automatic disk memory, no autonomous tools or in-flight cancellation.\n"
               << "[Nanshe] Type /exit to finish.\n";
     if (ground_mode || github_mode || web_mode) {
         std::cout << "GROUNDING: deterministic, operator-allowed "
@@ -582,6 +613,14 @@ int wmain(int argc, wchar_t** argv) {
                   << "[Nanshe] /github owner|repo|40HEX|path|literal|question\n"
                   << "[Nanshe] /web topic\n"
                   << "[Nanshe] Ordinary text chats with the same resident model.\n";
+        if (session_enabled) {
+            std::cout << "[Nanshe] Checkpoint directory explicitly selected; "
+                      << "type /save NAME to create a new private checkpoint.\n";
+            if (session_resumed)
+                std::cout << "[Nanshe] Checkpoint restored before worker start: "
+                          << observed_history.complete_pairs()
+                          << " prior complete pairs.\n";
+        }
     }
     for (;;) {
         std::cout << "You> " << std::flush;
@@ -596,6 +635,33 @@ int wmain(int argc, wchar_t** argv) {
         if (std::cin.eof() && std::cin.gcount() == 0) break;
         const std::string prompt(input);
         if (prompt == "/quit" || prompt == "/exit") break;
+        if (chat_tools_mode &&
+            (prompt == "/save" || prompt.rfind("/save ",0)==0)) {
+            if (!session_enabled || !checkpoint_consistent) {
+                std::cerr << "[Nanshe] Checkpoint saving unavailable. "
+                             "Provide an explicit private checkpoint dir "
+                             "at launch; no automatic writes occur.\n";
+                continue;
+            }
+            std::wstring checkpoint_id;
+            if (prompt.size()<=6 ||
+                !to_wide(std::string_view(prompt).substr(6),checkpoint_id)) {
+                std::cerr << "[Nanshe] Use /save NAME (1..48 ASCII letters, "
+                             "numbers, underscore or hyphen).\n";
+                continue;
+            }
+            if (nanshe::platform::windows::save_conversation_checkpoint(
+                    argv[3],session_root,checkpoint_id,observed_history)) {
+                std::cout << "[Nanshe] Private checkpoint created (no overwrite), "
+                          << observed_history.complete_pairs()
+                          << " completed pairs; no autosave enabled.\n";
+            } else {
+                std::cerr << "[Nanshe] Save refused: invalid ID, existing file "
+                             "or unavailable private directory.\n";
+            }
+            continue;
+        }
+
         if (prompt.empty() || prompt.size() > 1024) {
             std::cerr << "[Nanshe] Enter 1..1024 UTF-8 bytes.\n";
             if (std::cin.eof()) break;
@@ -677,6 +743,16 @@ int wmain(int argc, wchar_t** argv) {
         const auto answer = ticket.result.get();
         if (answer.code ==
             nanshe::core::InferenceWorker::ResultCode::Completed) {
+            if (session_enabled && checkpoint_consistent) {
+                const auto before=observed_history;
+                if (!observed_history.append_user(submitted) ||
+                    !observed_history.append_assistant(answer.text)) {
+                    observed_history=before;
+                    checkpoint_consistent=false;
+                    std::cerr << "[Nanshe] Checkpoint mirror failed; "
+                                 "session saving disabled for safety.\n";
+                }
+            }
             std::cout << "Nanshe> " << answer.text << '\n';
             if (!cited_source.empty()) {
                 std::cout << "[Nanshe] Retrieved source references (verified):\n"
