@@ -6,6 +6,7 @@ The timeout kills a stuck child, it does not cancel llama decode cooperatively.
 """
 from __future__ import annotations
 import pathlib
+import tempfile
 import subprocess
 import sys
 
@@ -25,7 +26,50 @@ REPO_PROMPTS = (
     "/exit",
 )
 
+
+def offline_watchdog_self_test() -> int:
+    """Prove raw transcript survives termination without a real GGUF."""
+    child_script = (
+        "import sys,time\n"
+        "sys.stdout.write('[Nanshe] CHAT_PHASE mode=repo "
+        "state=inference-start\\n')\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(10)\n"
+    )
+    try:
+        with tempfile.TemporaryDirectory(prefix="nanshe_watchdog_") as temp:
+            root = pathlib.Path(temp)
+            transcript = root / "partial_stdout.txt"
+            diagnostics = root / "diagnostics.txt"
+            timed_out = False
+            with transcript.open("xb") as output, diagnostics.open("xb") as errors:
+                with subprocess.Popen(
+                    [sys.executable, "-u", "-c", child_script],
+                    stdin=subprocess.DEVNULL, stdout=output,
+                    stderr=errors, shell=False,
+                ) as process:
+                    try:
+                        process.communicate(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
+                        process.kill()
+                        process.communicate()
+            preserved = transcript.read_text(encoding="utf-8")
+            if (not timed_out or
+                "[Nanshe] CHAT_PHASE mode=repo state=inference-start"
+                    not in preserved or
+                not diagnostics.is_file()):
+                print("RED: timed-out child partial stdout was not retained.")
+                return 1
+    except OSError as error:
+        print("RED: supervisor self-test: " + type(error).__name__)
+        return 1
+    print("PASS: supervised watchdog preserves flushed partial stdout")
+    return 0
+
 def main() -> int:
+    if len(sys.argv) == 2 and sys.argv[1] == "--self-test-watchdog":
+        return offline_watchdog_self_test()
     focus_repo = len(sys.argv) == 6 and sys.argv[5] == "--repo-only"
     if len(sys.argv) != 5 and not focus_repo:
         print("Usage: chat_tools_probe.py CONVERSATION_EXE GGUF ROOT "

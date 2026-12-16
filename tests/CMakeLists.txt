@@ -285,3 +285,17 @@ if(WIN32)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckpointStoreContract.cmake")
     set_tests_properties(nanshe.checkpoint.windows_storage PROPERTIES TIMEOUT 25)
 endif()
+
+# Model-free real process kill/partial-output fixture; no GGUF or network.
+# Only register if the system Python launcher exists (ERIDU provides py -3).
+if(WIN32)
+    find_program(NANSHE_PYTHON_LAUNCHER NAMES py)
+    if(NANSHE_PYTHON_LAUNCHER)
+        add_test(NAME nanshe.chat_tools.partial_stdout_watchdog
+            COMMAND "${NANSHE_PYTHON_LAUNCHER}" -3
+                "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/windows/nanshe_chat_tools_probe.py"
+                --self-test-watchdog)
+        set_tests_properties(nanshe.chat_tools.partial_stdout_watchdog
+            PROPERTIES TIMEOUT 15)
+    endif()
+endif()
