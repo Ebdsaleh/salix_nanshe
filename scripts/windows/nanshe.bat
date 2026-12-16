@@ -441,9 +441,12 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  call :begin_evidence
  if errorlevel 1 exit /b 3
  echo [NANSHE] Private Granite replay evidence: %NANSHE_RUN_ID%
- call :replay_model_core "%~2" "%~3" >"%NANSHE_EVIDENCE_DIR%\console_output.txt" 2>&1
+ rem Keep backend stderr in a distinct private evidence member. It may
+ rem emit during generation and otherwise corrupt structured replay lines.
+ call :replay_model_core "%~2" "%~3" >"%NANSHE_EVIDENCE_DIR%\console_output.txt" 2>"%NANSHE_EVIDENCE_DIR%\model_backend_diagnostics.txt"
  set "NANSHE_RUN_RC=%ERRORLEVEL%"
  type "%NANSHE_EVIDENCE_DIR%\console_output.txt"
+ echo [NANSHE] Private backend stderr: "%NANSHE_EVIDENCE_DIR%\model_backend_diagnostics.txt"
  set "NANSHE_OUTCOME=FAIL"
  if "%NANSHE_RUN_RC%"=="0" set "NANSHE_OUTCOME=PASS"
  call :publish_evidence

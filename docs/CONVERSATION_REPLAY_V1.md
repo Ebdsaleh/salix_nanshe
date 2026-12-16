@@ -140,3 +140,18 @@ not applied to private owner inputs. A no-model
 `nanshe.granite_conversation.recall_scoring` CTest covers the
 deterministic markers and matching rules. CPU model suite is
 expected to register **121 CTests** at this unverified source.
+
+
+## Evidence separation after live 20-turn acceptance
+
+The real CPU-only owner run at source `9623be4` completed **20/20**
+model responses and scored **5/6** narrowly defined recall markers.
+The single missed marker was the later Lantern probe; this is an
+observed quality miss, not a generation failure. Total measured inference
+elapsed time was 474,026 ms. A llama.cpp backend logging line
+interleaved with an answer around turn 16 when stdout and stderr were
+combined. The runner now keeps structured turn output in
+`console_output.txt` and places backend stderr in a separate private
+`model_backend_diagnostics.txt`, both included and SHA-256 checked in
+an immutable per-run ZIP. This is a source candidate pending ERIDU
+verification; the original combined raw evidence remains unchanged.
