@@ -252,7 +252,7 @@ int rooted_contract_test(const std::wstring& root) {
     const auto recovery=proxy.predict_next_sequence(
         "/repo InferenceWorker::InferenceWorker|Where is the constructor?");
     if(recovery.find("SYNTHETIC TEST ONLY:")==std::string::npos ||
-       recovery.find("NANSHE READ-ONLY SOURCE: src\\\\core\\\\InferenceWorker.cpp")
+       recovery.find("NANSHE READ-ONLY SOURCE: src\\core\\InferenceWorker.cpp")
            ==std::string::npos) return 6;
     worker.stop_and_join(
         nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
