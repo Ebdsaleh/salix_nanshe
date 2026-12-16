@@ -33,6 +33,16 @@ struct Entry {
 bool is_dots(const std::wstring& name) noexcept {
     return name == L"." || name == L"..";
 }
+bool safe_component(const std::wstring& name) {
+    if(name.empty() || name.size()>120 ||
+       name.back()==L'.' || name.back()==L' ') return false;
+    for(wchar_t c:name) {
+        if(c<0x20 || c==0x7f || c==L'\\' ||
+           c==L'/' || c==L':' || c==L'|' ||
+           c==L'<' || c==L'>' || c==L'"') return false;
+    }
+    return true;
+}
 std::wstring lower(std::wstring text) {
     for (wchar_t& c : text) c = static_cast<wchar_t>(std::towlower(c));
     return text;
@@ -95,12 +105,14 @@ void scan(SearchState& state, const std::wstring& relative,
     if(search==INVALID_HANDLE_VALUE) return;
     std::vector<Entry> files,folders;
     constexpr std::size_t MaxEntriesPerDirectory=2048;
+    std::size_t visited_entries=0;
     do {
-        if(files.size()+folders.size()>=MaxEntriesPerDirectory) {
+        if(++visited_entries>MaxEntriesPerDirectory) {
             state.truncated=true;break;
         }
         const std::wstring name=data.cFileName;
-        if(is_dots(name) || (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        if(is_dots(name) || !safe_component(name) ||
+           (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
             continue;
         Entry e{name,data.dwFileAttributes,data.nFileSizeHigh,data.nFileSizeLow};
         if(e.attrs & FILE_ATTRIBUTE_DIRECTORY) {
