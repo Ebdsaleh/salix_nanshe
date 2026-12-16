@@ -10,6 +10,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 add_library(nanshe_core STATIC
     src/core/PromptRequestProcessor.cpp
     src/core/ConversationHistory.cpp
+    src/core/ConversationSessions.h
     src/core/InferenceDispatchQueue.cpp
     src/core/InferenceWorker.cpp
     src/transport/FrameProtocol.cpp

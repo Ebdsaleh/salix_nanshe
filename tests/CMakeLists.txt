@@ -213,3 +213,19 @@ add_test(NAME nanshe.evidence.archive_contract
         "-DNANSHE_SOURCE_DIR:PATH=${CMAKE_SOURCE_DIR}"
         -P "${CMAKE_SOURCE_DIR}/tests/EvidenceArchiveContract.cmake")
 set_tests_properties(nanshe.evidence.archive_contract PROPERTIES TIMEOUT 30)
+
+# Bounded per-session history isolation; no listener or model required.
+add_executable(nanshe_sessions_contract_test ConversationSessions.test.cpp)
+target_link_libraries(nanshe_sessions_contract_test PRIVATE nanshe_core)
+if(MSVC)
+    target_compile_options(nanshe_sessions_contract_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_sessions_contract_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    create isolation pending capacity close_stale id_nonreuse reclaim
+    eviction reset unknown_atomic invalid_limits invalid_utf8
+)
+    add_test(NAME "nanshe.sessions.${scenario}"
+        COMMAND nanshe_sessions_contract_test "${scenario}")
+endforeach()
