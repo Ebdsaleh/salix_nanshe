@@ -183,3 +183,37 @@ That proves directory traversal reached a nested C++ file rather
 than merely repeating a top-level README lookup. It remains a
 deterministic literal search, not autonomous semantic code search.
 Source candidate only; ERIDU validation pending.
+
+## 16 December owner evidence and source-selection remediation
+
+Owner-native source fd65c17: MSVC CPU-model build succeeded and all
+**137/137 CTests passed** in run NANSHE-20261216-223713-59fd1964.
+The five-turn real resident Granite demonstration in distinct run
+NANSHE-20261216-223747-f823552f completed 5/5 model requests but
+returned **RED** because `/repo InferenceWorker::InferenceWorker`
+retrieved docs/GROUNDED_READ_RESEARCH_V1.md rather than the real
+src/core/InferenceWorker.cpp constructor definition. Granite accurately
+reported insufficient source evidence; this was a retrieval-selection
+failure, not a model-call failure. Private checkpoint run
+NANSHE-20261216-225108-fc7a7c0b passed save, restore and recalled
+the synthetic C++ literal `cedar` across two real model processes.
+ZIP CRC and same-run per-member SHA-256 checks passed; the binary
+184-byte checkpoint has its own valid ledger SHA entry.
+
+The source candidate now collects at most 512 candidate files beneath
+the operator-approved root, scanning at most 96 folders, depth five,
+and at most 2048 enumerated directory entries per directory. Search
+prioritises eligible source-code extensions, particularly `src/`,
+BEFORE following documentation as a fallback. A test deliberately
+places a misleading documentation mention next to the real constructor
+definition and asserts the correct source filename and line. A scan
+that reaches capacity fails closed rather than silently claiming a
+complete search. No extra filesystem authority was granted.
+
+`/where InferenceWorker::InferenceWorker` is a new optional explicit
+deterministic lookup that prints the source provenance without invoking
+Granite; `/repo symbol|question` still asks the resident model to
+answer from the selected source. The five-turn demonstration now
+checks source evidence within each matched turn and reports answer
+quality separately from tool provenance. No native source acceptance
+is claimed for these post-fd65c17 changes.

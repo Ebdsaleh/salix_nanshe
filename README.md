@@ -2,13 +2,16 @@
 
 Experimental C++17 local inference service and planned local-first chatbot/agent network.
 
-**Windows status (2026-12-16):** ERIDU accepted **126/126 CPU-model CTests**
-at `ec31e08`. The local Granite 3.3 2B Q4_K_M model completed **20/20
-real CPU conversation turns**, with **5/6** narrow recall probes matched.
-The explicit-root read-only text tool also returned line-cited README text.
-No production daemon, autonomous file tools, persistent memory, web research,
-in-flight decode cancellation or independent security acceptance is claimed.
-Latest source may include additional native-pending changes.
+**Windows status (2026-12-16):** ERIDU accepted **137/137 CPU-model CTests**
+at `fd65c17`. A supervised five-turn Granite demo completed all 5 real
+inference calls, but its functional gate was **RED**: repository search
+selected a documentation mention instead of the constructor's C++ definition.
+A separate two-process checkpoint demonstration was **GREEN**: the explicitly
+saved synthetic value was restored and recalled. Source-ranking remediation
+after `fd65c17` remains pending native validation.
+No production daemon, autonomous tool grants, automatic disk memory,
+general web search, in-flight decode cancellation or independent security
+acceptance is claimed.
 
 ## ERIDU / Windows x64 Developer CMD
 
@@ -37,7 +40,7 @@ cmake --build out\win-x64-Debug --parallel 4
 ctest --test-dir out\win-x64-Debug --output-on-failure
 ```
 
-Historical gates were 31/31 (`2072eb4`) and 32/32 (`82920d7`); the current accepted ERIDU gate is **122/122 at `9623be4`**. That same owner transcript includes a 20-turn real Granite replay and a read-only local text demonstration. Newer source changes still require their own native gate; portable simulation cannot replace it. `NANSHE_BUILD_RUNTIME=ON` is currently supported only on OpenBSD, where the vendor's `llama` CMake target is linked to the original daemon; Windows deliberately fails configuration if this is requested. The user-supplied model/llama inference path has not been validated by this checkpoint. CUDA/RTX work and agent orchestration are subsequent milestones.
+Historical gates were 31/31 (`2072eb4`) and 32/32 (`82920d7`); the latest accepted ERIDU gate is **137/137 at `fd65c17`**. That same owner transcript includes a 20-turn real Granite replay and a read-only local text demonstration. Newer source changes still require their own native gate; portable simulation cannot replace it. `NANSHE_BUILD_RUNTIME=ON` is currently supported only on OpenBSD, where the vendor's `llama` CMake target is linked to the original daemon; Windows deliberately fails configuration if this is requested. The user-supplied model/llama inference path has not been validated by this checkpoint. CUDA/RTX work and agent orchestration are subsequent milestones.
 
 ## Architecture
 
@@ -277,10 +280,13 @@ After build, launch in x64 Developer CMD:
 
     call scripts\windows\nanshe.bat chat-tools active_model "%CD%"
 
-Use ordinary conversation, or explicit /file, /github and /web
-commands within the same resident-model session; /exit terminates.
-Source text cannot itself dispatch tools; no implicit root/network
-permissions or persistence are introduced. A separate supervised
-chat-tools-demo action automates four real grounded turns with
-private immutable run-ID evidence and a total child watchdog.
-Current chat-tools candidate is not yet ERIDU-native accepted.
+Use ordinary conversation, explicit `/file`, `/repo`, `/github`
+and `/web` source-backed questions, or `/where SYMBOL` for an exact,
+deterministic source location **without spending Granite tokens**.
+`/exit` terminates the foreground session. The five-turn supervised
+`chat-tools-demo` requires ordinary chat plus four grounded source
+classes. The previous demo's wrong documentation-first repository
+match is under source-first remediation; current candidate is native
+pending. An optional operator-selected private directory enables
+`/save ID` and explicit `chat-tools-resume`; checkpoints contain
+unencrypted conversation text, never auto-save, and are not a service.
