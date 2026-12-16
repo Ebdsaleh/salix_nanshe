@@ -305,7 +305,12 @@ int contract_test() {
     if(!client||!accepted ||
        reply.type!=nanshe::transport::FrameType::Response ||
        reply.text!="SYNTHETIC TEST ONLY: contract hello")return 3;
-    std::cout<<"PASS: model-pipe worker/protocol/ACK local contract (FAKE engine only)\n";
+    const auto stop=proxy.predict_next_sequence("/shutdown");
+    if(stop.find("Nanshe shutting down")==std::string::npos ||
+       !stop_requested.load() ||
+       stop.find("SYNTHETIC TEST ONLY")!=std::string::npos)return 4;
+    std::cout<<"PASS: model-pipe worker/protocol/ACK and deterministic shutdown "
+                "(FAKE engine only)\n";
     return 0;
 }
 }
