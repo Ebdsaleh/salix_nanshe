@@ -82,14 +82,14 @@ bool fetch(const std::wstring& path,std::string& output) {
     if(!WinHttpSendRequest(req.h,WINHTTP_NO_ADDITIONAL_HEADERS,0,
         WINHTTP_NO_REQUEST_DATA,0,0,0) ||
        !WinHttpReceiveResponse(req.h,nullptr))return false;
-    DWORD status=0,size=sizeof(status);
+    DWORD status=0,size=static_cast<DWORD>(sizeof(status));
     if(!WinHttpQueryHeaders(req.h,WINHTTP_QUERY_STATUS_CODE|
         WINHTTP_QUERY_FLAG_NUMBER,WINHTTP_HEADER_NAME_BY_INDEX,&status,
         &size,WINHTTP_NO_HEADER_INDEX)||status!=200)return false;
     std::string bytes;
     for(;;) {
         char chunk[1024];DWORD count=0;
-        if(!WinHttpReadData(req.h,chunk,sizeof(chunk),&count))return false;
+        if(!WinHttpReadData(req.h,chunk,static_cast<DWORD>(sizeof(chunk)),&count))return false;
         if(count==0)break;
         if(static_cast<std::size_t>(count)>MaxResponseBytes-bytes.size())
             return false;
