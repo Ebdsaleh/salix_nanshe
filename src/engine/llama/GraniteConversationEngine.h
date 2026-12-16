@@ -18,6 +18,9 @@ public:
     std::string predict_next_sequence(const std::string& input) override;
     std::size_t get_memory_footprint() const override;
     void clear_compute_state() override;
+    // Restore only validated complete conversation pairs BEFORE the worker
+    // takes ownership. No model inference, IO, or implicit persistence.
+    bool restore_conversation(const nanshe::core::ConversationHistory& source);
 private:
     Llama_Engine model_;
     nanshe::core::ConversationHistory history_;

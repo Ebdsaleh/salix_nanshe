@@ -60,6 +60,26 @@ std::string GraniteConversationEngine::predict_next_sequence(
     }
 }
 
+
+bool GraniteConversationEngine::restore_conversation(
+    const nanshe::core::ConversationHistory& source) {
+    if(source.has_pending_user() || source.complete_pairs()>4 ||
+       source.bytes_in_use()>4096) return false;
+    const auto entries=source.snapshot();
+    if(entries.size()%2!=0 || entries.size()>8)return false;
+    nanshe::core::ConversationHistory checked({4,1024,4096});
+    for(std::size_t i=0;i<entries.size();i+=2) {
+        if(entries[i].role!=nanshe::core::ConversationHistory::Role::User ||
+           entries[i+1].role!=nanshe::core::ConversationHistory::Role::Assistant ||
+           !checked.append_user(entries[i].text) ||
+           !checked.append_assistant(entries[i+1].text))return false;
+    }
+    if(checked.complete_pairs()!=entries.size()/2)return false;
+    history_=std::move(checked);
+    model_.clear_compute_state();
+    return true;
+}
+
 std::size_t GraniteConversationEngine::get_memory_footprint() const {
     return model_.get_memory_footprint();
 }
