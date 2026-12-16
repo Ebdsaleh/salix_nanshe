@@ -32,6 +32,7 @@ if /I "%NANSHE_ACTION%"=="chat-tools-resume" goto :chat_tools_resume
 if /I "%NANSHE_ACTION%"=="checkpoint-demo" goto :checkpoint_demo
 if /I "%NANSHE_ACTION%"=="chat-tools-demo" goto :chat_tools_demo
 if /I "%NANSHE_ACTION%"=="repo-answer-demo" goto :repo_answer_demo
+if /I "%NANSHE_ACTION%"=="repo-explain-demo" goto :repo_explain_demo
 if /I "%NANSHE_ACTION%"=="read-file" goto :read_file
 if /I "%NANSHE_ACTION%"=="find-file" goto :find_file
 if /I "%NANSHE_ACTION%"=="repo-search" goto :repo_search
@@ -662,6 +663,34 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  ) else (
      "%NANSHE_REPLAY_EXE%" --replay "%NANSHE_REPLAY_MODEL%" "%~2"
  )
+ exit /b %ERRORLEVEL%
+
+
+:repo_explain_demo
+ rem Real Granite explanation, source line context and deterministic expected facts.
+ call :begin_evidence
+ if errorlevel 1 exit /b 3
+ echo [NANSHE] Source-grounded C++ explanation demo: %NANSHE_RUN_ID%
+ call :repo_explain_demo_core "%~2" "%~3" >"%NANSHE_EVIDENCE_DIR%\console_output.txt" 2>"%NANSHE_EVIDENCE_DIR%\runner_stderr.txt"
+ set "NANSHE_RUN_RC=%ERRORLEVEL%"
+ type "%NANSHE_EVIDENCE_DIR%\console_output.txt"
+ echo [NANSHE] Private partial child transcript and backend stderr archived.
+ set "NANSHE_OUTCOME=FAIL"
+ if "%NANSHE_RUN_RC%"=="0" set "NANSHE_OUTCOME=PASS"
+ call :publish_evidence
+ if errorlevel 1 exit /b 3
+ exit /b %NANSHE_RUN_RC%
+
+:repo_explain_demo_core
+ if "%~1"=="" exit /b 2
+ if "%~2"=="" exit /b 2
+ set "NANSHE_EXPLAIN_MODEL=%~1"
+ if /I "%~1"=="active_model" set "NANSHE_EXPLAIN_MODEL=%NANSHE_MODEL%"
+ if not defined NANSHE_EXPLAIN_MODEL exit /b 2
+ if not exist "%NANSHE_EXPLAIN_MODEL%" exit /b 2
+ if not exist "%~2\" exit /b 2
+ if not exist "%NANSHE_MODEL_BUILD%\nanshe-model-conversation.exe" exit /b 2
+ py -3 "%NANSHE_SCRIPT_DIR%nanshe_chat_tools_probe.py" "%NANSHE_MODEL_BUILD%\nanshe-model-conversation.exe" "%NANSHE_EXPLAIN_MODEL%" "%~2" "%NANSHE_EVIDENCE_DIR%\model_backend_diagnostics.txt" --explain-only
  exit /b %ERRORLEVEL%
 
 :repo_answer_demo

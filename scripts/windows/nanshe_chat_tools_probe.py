@@ -25,6 +25,10 @@ REPO_PROMPTS = (
     "/repo InferenceWorker::InferenceWorker|Which C++ file defines the inference worker constructor?",
     "/exit",
 )
+REPO_EXPLAIN_PROMPTS = (
+    "/repo InferenceWorker::InferenceWorker|Which members does the constructor initialise in the shown C++ source?",
+    "/exit",
+)
 
 
 def offline_watchdog_self_test() -> int:
@@ -71,9 +75,10 @@ def main() -> int:
     if len(sys.argv) == 2 and sys.argv[1] == "--self-test-watchdog":
         return offline_watchdog_self_test()
     focus_repo = len(sys.argv) == 6 and sys.argv[5] == "--repo-only"
-    if len(sys.argv) != 5 and not focus_repo:
+    focus_explain = len(sys.argv) == 6 and sys.argv[5] == "--explain-only"
+    if len(sys.argv) != 5 and not focus_repo and not focus_explain:
         print("Usage: chat_tools_probe.py CONVERSATION_EXE GGUF ROOT "
-              "DIAGNOSTICS [--repo-only]", file=sys.stderr)
+              "DIAGNOSTICS [--repo-only|--explain-only]", file=sys.stderr)
         return 2
     exe, gguf, root, diagnostics = map(pathlib.Path, sys.argv[1:5])
     if not exe.is_file() or not gguf.is_file() or not root.is_dir():
@@ -84,8 +89,9 @@ def main() -> int:
         print("[Nanshe] Immutable diagnostics destination collision.",
               file=sys.stderr)
         return 2
-    requested_prompts = REPO_PROMPTS if focus_repo else PROMPTS
-    watchdog = 210 if focus_repo else 480
+    requested_prompts = (REPO_EXPLAIN_PROMPTS if focus_explain else
+                         REPO_PROMPTS if focus_repo else PROMPTS)
+    watchdog = 210 if (focus_repo or focus_explain) else 480
     conversation = ("\n".join(requested_prompts) + "\n").encode("utf-8")
     raw_path = diagnostics.parent / "chat_tools_child_stdout.txt"
     if raw_path.exists():
@@ -141,7 +147,7 @@ def main() -> int:
     replies = text.count("Nanshe> ")
     verified = text.count("[Nanshe] Verified source data")
     expected_completed = (
-        ["repo"] if focus_repo else ["chat", "local", "repo", "github", "web"]
+        ["repo"] if (focus_repo or focus_explain) else ["chat", "local", "repo", "github", "web"]
     )
     # Associate each tool's evidence with its own completed response.
     # A citation from some *other* turn cannot satisfy a missing source.
@@ -171,7 +177,7 @@ def main() -> int:
         for mode, marker in expected_sources.items()
     }
     sources_present = (
-        source_ok["repo"] if focus_repo else all(source_ok.values())
+        source_ok["repo"] if (focus_repo or focus_explain) else all(source_ok.values())
     )
     answers_present = all("Nanshe> " in segments.get(mode, "")
                           for mode in expected_completed)
@@ -180,10 +186,18 @@ def main() -> int:
         for line in segments.get("repo", "").splitlines()
         if "Nanshe> " in line
     ]
-    repo_semantic_hit = any("InferenceWorker.cpp" in answer
-                            for answer in repo_answers)
+    repo_semantic_hit = (
+        any("queue_" in answer and "engine_" in answer
+            for answer in repo_answers)
+        if focus_explain else
+        any("InferenceWorker.cpp" in answer for answer in repo_answers)
+    )
+    repo_has_context = (
+        "LINE 12:" in segments.get("repo", "")
+        if focus_explain else True
+    )
     expected_count = len(expected_completed)
-    expected_source_count = 1 if focus_repo else 4
+    expected_source_count = 1 if (focus_repo or focus_explain) else 4
     print(f"CHAT-TOOLS DEMO SUMMARY expected_replies={expected_count} "
           f"completed_replies={replies} "
           f"expected_sources={expected_source_count} "
@@ -194,19 +208,26 @@ def main() -> int:
     print("CHAT-TOOLS SOURCE-BY-MODE " + " ".join(
         f"{mode}={'yes' if source_ok[mode] else 'no'}"
         for mode in expected_sources))
-    print("REPO ANSWER QUALITY expected=InferenceWorker.cpp "
-          f"filename_named={'yes' if repo_semantic_hit else 'no'} "
-          "(separate from source integrity)")
+    if focus_explain:
+        print("REPO EXPLANATION QUALITY expected=queue_,engine_ "
+              f"initializer_names_present={'yes' if repo_semantic_hit else 'no'} "
+              f"implementation_context_present={'yes' if repo_has_context else 'no'}")
+    else:
+        print("REPO ANSWER QUALITY expected=InferenceWorker.cpp "
+              f"filename_named={'yes' if repo_semantic_hit else 'no'} "
+              "(separate from source integrity)")
     if (return_code != 0 or replies != expected_count or
             verified != expected_source_count or
             not sources_present or not answers_present or
             actual_completed != expected_completed or
-            (focus_repo and not repo_semantic_hit)):
+            ((focus_repo or focus_explain) and not repo_semantic_hit) or
+            (focus_explain and not repo_has_context)):
         print("[Nanshe] RED: real model or network path did not satisfy all gates.",
               file=sys.stderr)
         return 5
     print("[Nanshe] Foreground "
-          + ("repo-only" if focus_repo else "five-turn")
+          + ("repo-explain" if focus_explain else
+             "repo-only" if focus_repo else "five-turn")
           + " model+retrieval demonstration completed. "
           "Model factuality and citations require separate review.")
     return 0
