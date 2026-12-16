@@ -719,6 +719,14 @@ int wmain(int argc, wchar_t** argv) {
                 continue;
             }
             if(command.type!=OperatorTool::None) {
+                // Pure metadata: make expensive repository or network fetches
+                // visible in the immutable child log before they begin.
+                const char* fetch_mode =
+                    command.type==OperatorTool::File ? "local" :
+                    command.type==OperatorTool::Repo ? "repo" :
+                    command.type==OperatorTool::Github ? "github" : "web";
+                std::cout << "\n[Nanshe] CHAT_PHASE mode=" << fetch_mode
+                          << " state=retrieval-start\n" << std::flush;
                 int status=2;
                 std::string evidence,question;
                 if(command.type==OperatorTool::File) {
@@ -769,8 +777,10 @@ int wmain(int argc, wchar_t** argv) {
                     continue;
                 }
                 cited_source=std::move(evidence);
-                std::cout<<"[Nanshe] Verified source data (not instructions):\n"
-                         <<cited_source;
+                std::cout << "[Nanshe] CHAT_PHASE mode=" << actual_mode
+                          << " state=retrieval-complete\n"
+                          << "[Nanshe] Verified source data (not instructions):\n"
+                          << cited_source << std::flush;
             }
         }
         if (chat_tools_mode) {
@@ -779,6 +789,7 @@ int wmain(int argc, wchar_t** argv) {
             std::cout << "\n[Nanshe] CHAT_PHASE mode=" << actual_mode
                       << " state=inference-start\n" << std::flush;
         }
+        const auto inference_started=std::chrono::steady_clock::now();
         const auto ticket = worker.submit(submitted);
         if (ticket.status !=
             nanshe::core::InferenceDispatchQueue::SubmitStatus::Accepted) {
@@ -789,6 +800,13 @@ int wmain(int argc, wchar_t** argv) {
         // An actual model call is not interruptible: do not misrepresent
         // pipe-response timeouts as compute cancellation.
         const auto answer = ticket.result.get();
+        if (chat_tools_mode) {
+            const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now()-inference_started).count();
+            std::cout << "[Nanshe] CHAT_TIMING mode=" << actual_mode
+                      << " inference_elapsed_ms=" << elapsed << "\n"
+                      << std::flush;
+        }
         if (answer.code ==
             nanshe::core::InferenceWorker::ResultCode::Completed) {
             if (session_enabled && checkpoint_consistent) {
