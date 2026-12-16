@@ -31,6 +31,8 @@ if /I "%NANSHE_ACTION%"=="read-file" goto :read_file
 if /I "%NANSHE_ACTION%"=="find-file" goto :find_file
 if /I "%NANSHE_ACTION%"=="replay-model" goto :replay_model
 if /I "%NANSHE_ACTION%"=="ground-file" goto :ground_file
+if /I "%NANSHE_ACTION%"=="github-file" goto :github_file
+if /I "%NANSHE_ACTION%"=="ground-github" goto :ground_github
 if /I "%NANSHE_ACTION%"=="set-model" goto :set_model
 if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo [NANSHE] ERROR: Unknown command "%NANSHE_ACTION%".
@@ -454,6 +456,47 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  )
  "%NANSHE_READ_EXE%" "%~2" "%~3"
  exit /b %ERRORLEVEL%
+:github_file
+ if "%~2"=="" exit /b 2
+ if "%~3"=="" exit /b 2
+ if "%~4"=="" exit /b 2
+ if "%~5"=="" exit /b 2
+ if "%~6"=="" exit /b 2
+ if not "%~7"=="" exit /b 2
+ if not exist "%NANSHE_MODEL_BUILD%\nanshe-github-read.exe" exit /b 2
+ "%NANSHE_MODEL_BUILD%\nanshe-github-read.exe" "%~2" "%~3" "%~4" "%~5" "%~6"
+ exit /b %ERRORLEVEL%
+
+:ground_github
+ call :begin_evidence
+ if errorlevel 1 exit /b 3
+ echo [NANSHE] Grounded public pinned GitHub run: %NANSHE_RUN_ID%
+ call :ground_github_core "%~2" "%~3" "%~4" "%~5" "%~6" "%~7" "%~8" >"%NANSHE_EVIDENCE_DIR%\console_output.txt" 2>"%NANSHE_EVIDENCE_DIR%\model_backend_diagnostics.txt"
+ set "NANSHE_RUN_RC=%ERRORLEVEL%"
+ type "%NANSHE_EVIDENCE_DIR%\console_output.txt"
+ echo [NANSHE] Private diagnostics retained with evidence.
+ set "NANSHE_OUTCOME=FAIL"
+ if "%NANSHE_RUN_RC%"=="0" set "NANSHE_OUTCOME=PASS"
+ call :publish_evidence
+ if errorlevel 1 exit /b 3
+ exit /b %NANSHE_RUN_RC%
+
+:ground_github_core
+ if "%~1"=="" exit /b 2
+ if "%~2"=="" exit /b 2
+ if "%~3"=="" exit /b 2
+ if "%~4"=="" exit /b 2
+ if "%~5"=="" exit /b 2
+ if "%~6"=="" exit /b 2
+ if "%~7"=="" exit /b 2
+ set "NANSHE_GITHUB_MODEL=%~1"
+ if /I "%~1"=="active_model" set "NANSHE_GITHUB_MODEL=%NANSHE_MODEL%"
+ if not defined NANSHE_GITHUB_MODEL exit /b 2
+ if not exist "%NANSHE_GITHUB_MODEL%" exit /b 2
+ if not exist "%NANSHE_MODEL_BUILD%\nanshe-model-conversation.exe" exit /b 2
+ "%NANSHE_MODEL_BUILD%\nanshe-model-conversation.exe" --answer-github "%NANSHE_GITHUB_MODEL%" "%~2" "%~3" "%~4" "%~5" "%~6" "%~7"
+ exit /b %ERRORLEVEL%
+
 :ground_file
  rem One explicit operator-selected local source. Never infer extra roots.
  call :begin_evidence
