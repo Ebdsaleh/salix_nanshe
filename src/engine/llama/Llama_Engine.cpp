@@ -324,6 +324,70 @@ std::string Llama_Engine::predict_granite_history(
     return "Error: Granite prompt cannot fit model context.";
 }
 
+std::string Llama_Engine::predict_qwen4_history(
+    const std::vector<nanshe::core::ConversationHistory::Message>& turns) {
+    using Role = nanshe::core::ConversationHistory::Role;
+    if (!pimpl->model || !pimpl->context || !pimpl->vocab)
+        return "Error: Engine not ready.";
+    if (turns.empty() || turns.back().role != Role::User)
+        return "Error: Pending user turn required.";
+    const auto meta = [this](const char* key) -> std::string {
+        char buffer[256]{};
+        const int32_t length = llama_model_meta_val_str(
+            pimpl->model, key, buffer, sizeof(buffer));
+        return length > 0 && static_cast<std::size_t>(length) < sizeof(buffer)
+            ? std::string(buffer,static_cast<std::size_t>(length))
+            : std::string{};
+    };
+    const auto architecture = meta("general.architecture");
+    // This is NOT a synonym for the Granite 3.3 formatter. Only
+    // Qwen-family GGUFs with a model-native template are eligible.
+    if (architecture.rfind("qwen",0) != 0)
+        return "Error: Unsupported Qwen4 chat metadata.";
+    const char* templ = llama_model_chat_template(pimpl->model,nullptr);
+    if (!templ || !*templ)
+        return "Error: Qwen4 native chat template is unavailable.";
+    for (std::size_t begin = 0; begin < turns.size(); begin += 2) {
+        std::vector<llama_chat_message> messages;
+        messages.reserve(turns.size() - begin + 1);
+        const std::string system(chat::DefaultSystem);
+        messages.push_back({"system",system.c_str()});
+        bool valid=true;
+        for (std::size_t i=begin;i<turns.size();++i) {
+            const auto expected=(i%2==0) ? Role::User : Role::Assistant;
+            if (turns[i].role!=expected || turns[i].text.size()>chat::MaxUserBytes ||
+                !chat::safe_literal_text(turns[i].text)) {
+                valid=false;break;
+            }
+            messages.push_back({
+                expected == Role::User ? "user" : "assistant",
+                turns[i].text.c_str()
+            });
+        }
+        if (!valid) return "Error: Qwen4 native chat template is unavailable.";
+        const int32_t needed=llama_chat_apply_template(
+            templ,messages.data(),static_cast<int>(messages.size()),
+            true,nullptr,0);
+        if (needed<=0)
+            return "Error: Qwen4 native chat template is unavailable.";
+        if (static_cast<std::size_t>(needed)>chat::MaxHistoryFormattedBytes) {
+            if (turns.size()-begin>1) continue; // Remove only completed pairs.
+            return "Error: Qwen4 prompt cannot fit model context.";
+        }
+        std::string formatted(static_cast<std::size_t>(needed),'\0');
+        if (llama_chat_apply_template(
+            templ,messages.data(),static_cast<int>(messages.size()),true,
+            formatted.data(),needed)!=needed)
+            return "Error: Qwen4 native chat template is unavailable.";
+        const auto answer=predict_impl(formatted,true);
+        if ((answer=="Error: Prompt leaves insufficient context." ||
+             answer=="Error: Prompt token count exceeds model context.") &&
+            turns.size()-begin>1) continue;
+        return answer;
+    }
+    return "Error: Qwen4 prompt cannot fit model context.";
+}
+
 std::size_t Llama_Engine::get_memory_footprint() const {
     // Lower bound only: excludes context, backend buffers and possible GPU memory.
     return pimpl->model ? static_cast<std::size_t>(llama_model_size(pimpl->model)) : 0;
