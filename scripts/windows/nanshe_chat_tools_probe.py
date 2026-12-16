@@ -72,9 +72,14 @@ def main() -> int:
               + type(error).__name__, file=sys.stderr)
         return 5
     try:
-        text = raw_path.read_text(encoding="utf-8", errors="strict")
-    except UnicodeError:
-        print("[Nanshe] RED: invalid UTF-8 in partial model transcript.",
+        # A hard-killed process may leave a final partial UTF-8 scalar.
+        # Preserve all preceding bytes for forensic progress analysis,
+        # while completed sessions still require strictly valid UTF-8.
+        text = raw_path.read_text(
+            encoding="utf-8", errors="replace" if timed_out else "strict"
+        )
+    except (OSError, UnicodeError):
+        print("[Nanshe] RED: unreadable or invalid model transcript.",
               file=sys.stderr)
         return 5
     print(text, end="", flush=True)
