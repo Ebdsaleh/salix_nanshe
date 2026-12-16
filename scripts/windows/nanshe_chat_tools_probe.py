@@ -33,32 +33,52 @@ def main() -> int:
               file=sys.stderr)
         return 2
     conversation = ("\n".join(PROMPTS) + "\n").encode("utf-8")
+    raw_path = diagnostics.parent / "chat_tools_child_stdout.txt"
+    if raw_path.exists():
+        print("[Nanshe] RED: immutable child stdout destination collision.",
+              file=sys.stderr)
+        return 2
+    timed_out = False
+    return_code = 5
+    # The child writes directly to a PRIVATE, run-specific file, not to a
+    # pipe whose buffered output is discarded if the watchdog must kill it.
+    # C++ emits/flushes phase and completion markers before each new turn.
     try:
-        with diagnostics.open("xb") as stderr:
+        with diagnostics.open("xb") as stderr, raw_path.open("xb") as raw_out:
             with subprocess.Popen(
                 [str(exe), "--chat-tools", str(gguf), str(root)],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=stderr, shell=False,
+                stdin=subprocess.PIPE, stdout=raw_out, stderr=stderr,
+                shell=False,
             ) as child:
                 try:
-                    stdout, _ = child.communicate(input=conversation, timeout=360)
+                    child.communicate(input=conversation, timeout=480)
                 except subprocess.TimeoutExpired:
+                    timed_out = True
                     child.kill()
                     child.communicate()
-                    print("[Nanshe] RED: one-process interactive demo watchdog killed child.",
-                          file=sys.stderr)
-                    return 5
-                result = child.returncode
+                return_code = child.returncode
     except OSError as error:
         print("[Nanshe] RED: cannot launch local model process: "
               + type(error).__name__, file=sys.stderr)
         return 5
     try:
-        text = stdout.decode("utf-8", errors="strict")
+        text = raw_path.read_text(encoding="utf-8", errors="strict")
     except UnicodeError:
-        print("[Nanshe] RED: non-UTF8 model transcript.", file=sys.stderr)
+        print("[Nanshe] RED: invalid UTF-8 in partial model transcript.",
+              file=sys.stderr)
         return 5
-    print(text, end="")
+    print(text, end="", flush=True)
+    if timed_out:
+        phase = [line for line in text.splitlines()
+                 if "CHAT_PHASE mode=" in line or "CHAT_RESULT mode=" in line]
+        print("[Nanshe] RED: model child exceeded 480-second watchdog; "
+              "preserving raw partial stdout and diagnostics.",
+              file=sys.stderr)
+        print("CHAT-TOOLS TIMEOUT observed_progress_markers="
+              + str(len(phase)))
+        for line in phase[-10:]:
+            print("CHAT-TOOLS PROGRESS " + line.strip())
+        return 5
     replies = text.count("Nanshe> ")
     verified = text.count("[Nanshe] Verified source data")
     expected_completed = ["chat", "local", "repo", "github", "web"]

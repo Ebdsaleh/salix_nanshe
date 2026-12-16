@@ -773,6 +773,12 @@ int wmain(int argc, wchar_t** argv) {
                          <<cited_source;
             }
         }
+        if (chat_tools_mode) {
+            // Flush before inference: even a hard-killed child must leave
+            // enough partial evidence to identify its last active turn.
+            std::cout << "\n[Nanshe] CHAT_PHASE mode=" << actual_mode
+                      << " state=inference-start\n" << std::flush;
+        }
         const auto ticket = worker.submit(submitted);
         if (ticket.status !=
             nanshe::core::InferenceDispatchQueue::SubmitStatus::Accepted) {
@@ -804,7 +810,7 @@ int wmain(int argc, wchar_t** argv) {
                 // Emit only after a genuine completed worker result; model
                 // output and retrieved source are distinct preceding fields.
                 std::cout << "[Nanshe] CHAT_RESULT mode=" << actual_mode
-                          << " status=completed\n";
+                          << " status=completed\n" << std::flush;
             }
         } else {
             std::cerr << "[Nanshe] Generation failed (" <<
