@@ -280,6 +280,14 @@ if(NANSHE_ENABLE_LLAMA)
                 COMMAND nanshe-model-pipe --self-test)
             set_tests_properties(nanshe.model_pipe.synthetic_worker_contract
                 PROPERTIES TIMEOUT 15)
+            add_test(NAME nanshe.model_pipe.rooted_router_contract
+                COMMAND "${CMAKE_COMMAND}"
+                  "-DNANSHE_MODEL_PIPE:FILEPATH=$<TARGET_FILE:nanshe-model-pipe>"
+                  "-DNANSHE_TEST_ROOT:PATH=${CMAKE_CURRENT_BINARY_DIR}"
+                  -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/ModelPipeRouterContract.cmake")
+            set_tests_properties(nanshe.model_pipe.rooted_router_contract
+                PROPERTIES TIMEOUT 20)
+
         endif()
 
         add_executable(nanshe-model-probe
