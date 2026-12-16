@@ -48,7 +48,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo   model-probe Run single-turn GGUF completion: nanshe model-probe "MODEL.gguf" "prompt"
  echo   model-chat  Granite 3.3 text-only instruction probe: nanshe model-chat "MODEL.gguf" "prompt"
  echo   model-loopback  One local CPU pipe exchange: model-loopback active_model [prompt]
- echo   model-conversation  Supervised Granite dialogue: model-conversation active_model
+ echo   model-conversation  Granite chat: model-conversation active_model [--replay FILE]
  echo   set-model  Store GGUF path privately outside Git: set-model "MODEL.gguf"
  echo   coverage   Not wired yet: fails explicitly rather than claiming coverage
  echo Set NANSHE_ROOT if checkout is not in the expected ERIDU directory.
@@ -395,7 +395,19 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
      exit /b 2
  )
  echo [NANSHE] LOCAL CPU Granite multi-turn demonstration, no tools or service.
- "%NANSHE_CONVERSATION_EXE%" "%NANSHE_CONVERSATION_MODEL%"
+ if /I "%~3"=="--replay" (
+     if "%~4"=="" (
+         echo [NANSHE] ERROR: Supply a private UTF-8 replay file.
+         exit /b 2
+     )
+     "%NANSHE_CONVERSATION_EXE%" --replay "%NANSHE_CONVERSATION_MODEL%" "%~4"
+ ) else (
+     if not "%~3"=="" (
+         echo [NANSHE] ERROR: Unknown model-conversation option.
+         exit /b 2
+     )
+     "%NANSHE_CONVERSATION_EXE%" "%NANSHE_CONVERSATION_MODEL%"
+ )
  exit /b %ERRORLEVEL%
 
 :set_model

@@ -137,6 +137,10 @@ if(NANSHE_ENABLE_LLAMA)
                 COMMAND nanshe-model-conversation --self-test-no-model)
             set_tests_properties(nanshe.granite_conversation.unavailable_model
                 PROPERTIES TIMEOUT 10)
+            add_test(NAME nanshe.granite_conversation.replay_parser
+                COMMAND nanshe-model-conversation --self-test-replay-parser)
+            set_tests_properties(nanshe.granite_conversation.replay_parser
+                PROPERTIES TIMEOUT 10)
         endif()
 
         add_executable(nanshe-model-probe

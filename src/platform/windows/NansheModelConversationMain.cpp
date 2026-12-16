@@ -8,6 +8,11 @@
 #include <engine/llama/GraniteConversationEngine.h>
 
 #include <cstddef>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <vector>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -45,6 +50,47 @@ const char* failure_label(nanshe::core::InferenceFailureCode code) noexcept {
     }
     return "unknown";
 }
+
+bool read_replay_prompts(std::istream& source,
+                         std::vector<std::string>& prompts) {
+    std::vector<std::string> parsed;
+    std::string line;
+    std::size_t bytes = 0;
+    while (std::getline(source, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line == "/exit") break; // transcript terminator, never model text
+        if (line.empty() || line.size() > 1024 ||
+            line.find('\0') != std::string::npos ||
+            line.find('\r') != std::string::npos)
+            return false;
+        bytes += line.size();
+        if (bytes > 30000 || parsed.size() >= 30) return false;
+        parsed.push_back(std::move(line));
+    }
+    if (source.bad() || parsed.empty()) return false;
+    prompts = std::move(parsed);
+    return true;
+}
+
+int replay_parser_self_test() {
+    std::vector<std::string> prompts;
+    std::istringstream valid("hello\r\nC++ templates\n/exit\n");
+    if (!read_replay_prompts(valid, prompts) ||
+        prompts.size() != 2 || prompts[1] != "C++ templates") return 1;
+    std::istringstream long_line(std::string(1025, 'x'));
+    if (read_replay_prompts(long_line, prompts)) return 2;
+    std::istringstream empty("\n");
+    if (read_replay_prompts(empty, prompts)) return 3;
+    std::string many;
+    for (int i = 0; i < 31; ++i) many += "test\n";
+    std::istringstream overflow(many);
+    if (read_replay_prompts(overflow, prompts)) return 4;
+    std::istringstream null_input(std::string("a\0b\n",4));
+    if (read_replay_prompts(null_input, prompts)) return 5;
+    std::cout << "PASS: bounded replay parser, CRLF, exit, invalid cases\n";
+    return 0;
+}
+
 int missing_model_test() {
     auto engine =
         std::make_unique<nanshe::engine::llama::GraniteConversationEngine>();
@@ -70,13 +116,33 @@ int missing_model_test() {
 int wmain(int argc, wchar_t** argv) {
     if (argc == 2 && std::wstring(argv[1]) == L"--self-test-no-model")
         return missing_model_test();
-    if (argc != 2) {
-        std::cerr << "Usage: nanshe-model-conversation MODEL.gguf\n";
-        std::cerr << "Local CPU conversation; type /exit to quit.\n";
+    if (argc == 2 && std::wstring(argv[1]) == L"--self-test-replay-parser")
+        return replay_parser_self_test();
+    const bool replay_mode = argc == 4 &&
+        std::wstring(argv[1]) == L"--replay";
+    if ((replay_mode && argc != 4) || (!replay_mode && argc != 2)) {
+        std::cerr << "Usage: nanshe-model-conversation MODEL.gguf\n"
+                     "   or: nanshe-model-conversation --replay MODEL.gguf PRIVATE_PROMPTS.txt\n";
         return 2;
     }
+    const wchar_t* model_arg = replay_mode ? argv[2] : argv[1];
+    std::vector<std::string> replay_prompts;
+    if (replay_mode) {
+        const std::filesystem::path replay_path(argv[3]);
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(replay_path, error) || error ||
+            std::filesystem::file_size(replay_path, error) > 32768 || error) {
+            std::cerr << "[Nanshe] Replay requires a regular local file under 32KiB.\n";
+            return 2;
+        }
+        std::ifstream input(replay_path, std::ios::binary);
+        if (!input || !read_replay_prompts(input, replay_prompts)) {
+            std::cerr << "[Nanshe] Invalid replay file (1..30 nonempty UTF-8 lines).\n";
+            return 2;
+        }
+    }
     std::string path;
-    if (!to_utf8(argv[1], path)) {
+    if (!to_utf8(model_arg, path)) {
         std::cerr << "[Nanshe] Invalid Unicode model path.\n";
         return 2;
     }
@@ -93,6 +159,44 @@ int wmain(int argc, wchar_t** argv) {
     std::cout << "[Nanshe] Up to four recent conversation pairs in memory.\n"
               << "[Nanshe] No disk memory, tools or in-flight cancellation.\n"
               << "[Nanshe] Type /exit to finish.\n";
+    if (replay_mode) {
+        std::size_t completed = 0, failed = 0;
+        std::int64_t elapsed_ms = 0;
+        for (std::size_t i = 0; i < replay_prompts.size(); ++i) {
+            const std::string& prompt = replay_prompts[i];
+            std::cout << "REPLAY turn=" << (i + 1) << " You> " << prompt << '\n';
+            const auto started = std::chrono::steady_clock::now();
+            const auto ticket = worker.submit(prompt);
+            if (ticket.status !=
+                    nanshe::core::InferenceDispatchQueue::SubmitStatus::Accepted) {
+                ++failed;
+                std::cout << "REPLAY result=admission-failed\n";
+                continue;
+            }
+            const auto outcome = ticket.result.get();
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started).count();
+            elapsed_ms += ms;
+            if (outcome.code == nanshe::core::InferenceWorker::ResultCode::Completed) {
+                ++completed;
+                std::cout << "REPLAY result=completed elapsed_ms=" << ms
+                          << " Nanshe> " << outcome.text << '\n';
+            } else {
+                ++failed;
+                std::cout << "REPLAY result=failed reason="
+                          << failure_label(outcome.failure)
+                          << " elapsed_ms=" << ms << '\n';
+            }
+        }
+        worker.stop_and_join(
+            nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+        std::cout << "REPLAY SUMMARY turns=" << replay_prompts.size()
+                  << " completed=" << completed << " failed=" << failed
+                  << " inference_elapsed_ms=" << elapsed_ms << '\n';
+        // The score is transport/model-completion only; semantic quality
+        // requires independent review of the actual generated answers.
+        return failed == 0 ? 0 : 5;
+    }
     for (;;) {
         std::cout << "You> " << std::flush;
         char input[1026]{};
