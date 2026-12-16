@@ -9,7 +9,7 @@ set(root "${top}/Allowed Root")
 set(outside "${top}/Allowed Root-neighbour")
 file(MAKE_DIRECTORY "${root}/src/core" "${root}/docs" "${root}/.git" "${outside}")
 file(WRITE "${root}/README.md" "Project: Granite 3.3 local README\n")
-file(WRITE "${root}/src/Engine.cpp" "#include <vector>\nclass InferenceWorker {};\n")
+file(WRITE "${root}/src/Engine.cpp" "#include <vector>\nclass NansheHarness {};\n")
 # Deliberate trap: the documentation quotes the exact C++ signature but
 # does NOT define it. Repository search must prefer the real source.
 file(WRITE "${root}/docs/mentions.md"
@@ -39,7 +39,7 @@ function(expect_search label search_root query allowed marker)
   endif()
 endfunction()
 expect_search(readme_first "${root}" "Granite" TRUE "LINE 1: Project: Granite 3.3")
-expect_search(nested_cpp "${root}" "InferenceWorker" TRUE "LINE 2: class InferenceWorker")
+expect_search(nested_cpp "${root}" "NansheHarness" TRUE "LINE 2: class NansheHarness")
 expect_search(definition_over_docs "${root}" "InferenceWorker::InferenceWorker"
               TRUE "NANSHE READ-ONLY SOURCE: src\\core\\InferenceWorker.cpp")
 expect_search(definition_line "${root}" "InferenceWorker::InferenceWorker"
