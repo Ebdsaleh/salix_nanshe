@@ -108,3 +108,19 @@ An actual GGUF smoke remains a SEPARATE owner-native gate and is NOT yet
 verified. Completion counts never prove semantic accuracy. The original
 22-prompt owner-private replay remains available later by explicitly
 supplying its trusted file path; do not publish it in source control.
+
+
+## 16 December 2026 — inference prompt byte-limit mismatch
+
+Source review after accepted 118/118 native CTests at f9dd534 found a
+real mismatch: `format_history()` allows up to 8192 formatted bytes,
+but `Llama_Engine::predict_impl()` unconditionally rejected requests
+above 2048 bytes. Longer conversations could therefore fail before
+token-context budgeting, and the resulting generic backend-error category
+masked the cause. The source candidate now uses an explicit tested
+byte-bound selector: 8192 for Granite role-formatted prompts and
+2048 for raw prompts. Independent llama.cpp context-token limit and
+128-token generation reserve are unchanged. Two new model-free CTests
+cover the exact boundaries. Expected CPU model suite: 120. Native
+MSVC and real Granite 20-turn generation remain pending at this SHA;
+a passing model-free fixture does NOT establish a real model fix.

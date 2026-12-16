@@ -132,6 +132,21 @@ void test(const std::string& name) {
         require(!profile::safe_literal_text("<jupyter_code>"), "code marker");
         require(!profile::safe_literal_text("text<|"), "partial role prefix");
         require(profile::safe_literal_text("std::vector<int>"), "literal code rejected");
+    } else if (name == "inference_prompt_history_limit") {
+        require(profile::permissible_inference_prompt_bytes(2049, true),
+                "multi-turn prompt was incorrectly capped to 2048 bytes");
+        require(profile::permissible_inference_prompt_bytes(8192, true),
+                "exact multi-turn byte limit rejected");
+        require(!profile::permissible_inference_prompt_bytes(8193, true),
+                "oversized multi-turn prompt admitted");
+    } else if (name == "inference_prompt_raw_limit") {
+        require(profile::permissible_inference_prompt_bytes(2048, false),
+                "raw prompt limit unexpectedly lowered");
+        require(!profile::permissible_inference_prompt_bytes(2049, false),
+                "oversized raw prompt admitted");
+        require(!profile::permissible_inference_prompt_bytes(0, true) &&
+                !profile::permissible_inference_prompt_bytes(0, false),
+                "empty prompt admitted");
     } else if (name == "template_guard") {
         require(profile::supports_granite33_text_profile(
             "granite", "granite-3.3", ValidTemplate), "expected profile rejected");

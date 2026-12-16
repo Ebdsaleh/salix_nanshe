@@ -120,6 +120,8 @@ foreach(scenario IN ITEMS
     angle_brackets_code
     history_angle_brackets
     token_prefix_guard
+    inference_prompt_history_limit
+    inference_prompt_raw_limit
 )
     add_test(NAME "nanshe.granite_format.${scenario}"
         COMMAND nanshe_granite_format_test "${scenario}")

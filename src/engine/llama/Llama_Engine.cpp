@@ -126,7 +126,7 @@ std::string Llama_Engine::predict_next_sequence(const std::string& input) {
 
 std::string Llama_Engine::predict_impl(const std::string& input, bool parse_special) {
     if (!pimpl->context || !pimpl->vocab) return "Error: Engine not ready.";
-    if (input.empty() || input.size() > chat::MaxFormattedBytes) {
+    if (!chat::permissible_inference_prompt_bytes(input.size(), parse_special)) {
         return "Error: Formatted prompt is too large.";
     }
 

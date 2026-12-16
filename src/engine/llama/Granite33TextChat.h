@@ -40,6 +40,16 @@ bool safe_literal_text(std::string_view content) noexcept;
 // a pending user turn; only complete preceding user/assistant pairs allowed.
 // Failures leave result unchanged. All message content remains literal text.
 constexpr std::size_t MaxHistoryFormattedBytes = 8192;
+
+// Raw completions keep the original 2048-byte bound; Granite role-formatted
+// multi-turn prompts use the independent 8192-byte bound. Token context
+// capacity (2048 tokens) remains checked after llama_tokenize.
+inline constexpr bool permissible_inference_prompt_bytes(
+    std::size_t count, bool parse_special) noexcept {
+    return count != 0 &&
+           count <= (parse_special ? MaxHistoryFormattedBytes
+                                  : MaxFormattedBytes);
+}
 bool format_history(
     std::string_view system,
     const std::vector<nanshe::core::ConversationHistory::Message>& turns,
