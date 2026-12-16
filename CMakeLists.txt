@@ -264,6 +264,24 @@ if(NANSHE_ENABLE_LLAMA)
                 PROPERTIES TIMEOUT 10)
         endif()
 
+
+        # Explicitly launched real-model same-user NSH1 pipe endpoint for
+        # VCCC; GUI never owns the model or an inference worker.
+        add_executable(nanshe-model-pipe
+            src/platform/windows/NansheModelPipeMain.cpp
+            src/engine/llama/GraniteConversationEngine.cpp)
+        target_link_libraries(nanshe-model-pipe PRIVATE
+            nanshe_llama_engine nanshe_core nanshe_windows_pipe
+            nanshe_local_read_core nanshe_github_read_core
+            nanshe_web_research_core)
+        target_compile_options(nanshe-model-pipe PRIVATE /W4 /WX)
+        if(BUILD_TESTING)
+            add_test(NAME nanshe.model_pipe.synthetic_worker_contract
+                COMMAND nanshe-model-pipe --self-test)
+            set_tests_properties(nanshe.model_pipe.synthetic_worker_contract
+                PROPERTIES TIMEOUT 15)
+        endif()
+
         add_executable(nanshe-model-probe
             src/platform/windows/NansheModelProbeMain.cpp)
         # The probe directly includes llama.h for the offline template test;
