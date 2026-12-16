@@ -4,6 +4,8 @@
 
 #include <core/IEngine.h>
 #include <memory>
+#include <vector>
+#include <core/ConversationHistory.h>
 
 
 namespace nanshe::engine::llama {
@@ -19,6 +21,8 @@ namespace nanshe::engine::llama {
         // A separate, fail-closed Granite 3.3 text-only instruction probe.
         // No tools, conversation persistence, or arbitrary Jinja evaluation.
         std::string predict_granite_single_turn(const std::string& user_text);
+        std::string predict_granite_history(
+            const std::vector<nanshe::core::ConversationHistory::Message>& turns);
         size_t get_memory_footprint() const override;
         void clear_compute_state() override;
     

@@ -4,6 +4,7 @@
 #include <llama.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -260,6 +261,67 @@ std::string Llama_Engine::predict_granite_single_turn(const std::string& user) {
 
     // The formatted role markers must be parsed as vocabulary special tokens.
     return predict_impl(formatted, true);
+}
+
+
+std::string Llama_Engine::predict_granite_history(
+    const std::vector<nanshe::core::ConversationHistory::Message>& turns) {
+    using Role = nanshe::core::ConversationHistory::Role;
+    if (!pimpl->model || !pimpl->context || !pimpl->vocab)
+        return "Error: Engine not ready.";
+    const auto meta = [this](const char* name) -> std::string {
+        char value[256]{};
+        const int32_t count = llama_model_meta_val_str(
+            pimpl->model, name, value, sizeof(value));
+        if (count <= 0 || static_cast<std::size_t>(count) >= sizeof(value))
+            return {};
+        return std::string(value);
+    };
+    const char* templ = llama_model_chat_template(pimpl->model, nullptr);
+    if (!templ || !chat::supports_granite33_text_profile(
+            meta("general.architecture"), meta("general.basename"), templ))
+        return "Error: Unsupported Granite 3.3 chat metadata.";
+    if (turns.empty() || turns.back().role != Role::User)
+        return "Error: Pending user turn required.";
+
+    // Retry a token-overflowing prompt with oldest complete pairs removed.
+    // The newest pending user is never removed. Actual history is unchanged.
+    for (std::size_t begin = 0; begin < turns.size(); begin += 2) {
+        std::vector<nanshe::core::ConversationHistory::Message> window(
+            turns.begin() + static_cast<std::ptrdiff_t>(begin), turns.end());
+        std::string formatted;
+        if (!chat::format_history(chat::DefaultSystem, window, formatted)) {
+            if (window.size() >= 3) continue;
+            return "Error: Granite history contains unsupported text or size.";
+        }
+        const std::string system(chat::DefaultSystem);
+        std::vector<llama_chat_message> ref;
+        ref.reserve(window.size() + 1);
+        ref.push_back({"system", system.c_str()});
+        for (const auto& message : window) {
+            ref.push_back({
+                message.role == Role::User ? "user" : "assistant",
+                message.text.c_str()
+            });
+        }
+        const int count = static_cast<int>(ref.size());
+        const int32_t required = llama_chat_apply_template(
+            "granite", ref.data(), count, true, nullptr, 0);
+        if (required <= 0 || static_cast<std::size_t>(required) != formatted.size())
+            return "Error: Pinned Granite template encoding mismatch.";
+        std::string reference(static_cast<std::size_t>(required), '\0');
+        const int32_t written = llama_chat_apply_template(
+            "granite", ref.data(), count, true, reference.data(), required);
+        if (written != required || reference != formatted)
+            return "Error: Pinned Granite template encoding mismatch.";
+
+        const std::string answer = predict_impl(formatted, true);
+        if ((answer == "Error: Prompt leaves insufficient context." ||
+             answer == "Error: Prompt token count exceeds model context.") &&
+            window.size() >= 3) continue;
+        return answer;
+    }
+    return "Error: Granite prompt cannot fit model context.";
 }
 
 std::size_t Llama_Engine::get_memory_footprint() const {
