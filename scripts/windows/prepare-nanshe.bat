@@ -81,6 +81,8 @@ if not defined NANSHE_LOG_DIR (
         set "NANSHE_LOG_DIR=%NANSHE_ROOT%\out\logs"
     )
 )
+rem The upload pair is published to Desktop; allow an explicit alternate path.
+if not defined NANSHE_ARCHIVE_DIR set "NANSHE_ARCHIVE_DIR=%USERPROFILE%\Desktop"
 set "NANSHE_DAEMON_EXE=%NANSHE_BUILD%\src\daemon\nanshe-d.exe"
 set "NANSHE_CLIENT_EXE=%NANSHE_BUILD%\nanshe-win-client.exe"
 set "NANSHE_DEMO_EXE=%NANSHE_BUILD%\nanshe-dev-server.exe"

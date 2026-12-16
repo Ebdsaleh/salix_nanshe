@@ -10,6 +10,7 @@ if /I "%NANSHE_ACTION%"=="status" goto :status
 if /I "%NANSHE_ACTION%"=="doctor" goto :doctor
 if /I "%NANSHE_ACTION%"=="pull" goto :pull
 if /I "%NANSHE_ACTION%"=="sync-model" goto :sync_model
+if /I "%NANSHE_ACTION%"=="archive-legacy" goto :archive_legacy
 if /I "%NANSHE_ACTION%"=="configure" goto :configure
 if /I "%NANSHE_ACTION%"=="build" goto :build
 if /I "%NANSHE_ACTION%"=="tests" goto :tests
@@ -33,7 +34,8 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo   status     Repository SHA, branch and working-tree status (read-only)
  echo   doctor     Windows compiler, Ninja, CMake and CTest preflight
  echo   pull       Explicit clean-tree-only Git pull --ff-only
- echo   sync-model Clean-tree fast-forward, print SHA, CPU model-full + all CTests, status
+ echo   sync-model Clean-tree pull, CPU build/all tests, Desktop console and evidence ZIP
+ echo   archive-legacy Explicitly archive/organize old flat CTest logs (no new tests)
  echo   configure  Configure separate out\win-x64-Debug or Release build
  echo   build      Build the selected configuration
  echo   tests      CTest with discovery guard and retained output log
@@ -97,10 +99,27 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  exit /b %ERRORLEVEL%
 
 
+
 :sync_model
- rem Explicit opt-in workflow: no pulls from ordinary full/model-full.
- rem The existing pull action rejects dirty trees and refuses rebases/resets.
- rem Once pulled, redispatch to the current on-disk runner for build and tests.
+ rem Every sync-model invocation gets its own immutable evidence run folder.
+ call :begin_evidence
+ if errorlevel 1 exit /b 3
+ echo [NANSHE] Evidence run: %NANSHE_RUN_ID%
+ echo [NANSHE] Capturing build and CTests; full transcript prints at completion.
+ call :sync_model_core >"%NANSHE_EVIDENCE_DIR%\console_output.txt" 2>&1
+ set "NANSHE_RUN_RC=%ERRORLEVEL%"
+ type "%NANSHE_EVIDENCE_DIR%\console_output.txt"
+ set "NANSHE_OUTCOME=PASS"
+ if not "%NANSHE_RUN_RC%"=="0" set "NANSHE_OUTCOME=FAIL"
+ call :publish_evidence
+ if errorlevel 1 (
+     echo [NANSHE] RED: Evidence packaging failed. Original logs remain in "%NANSHE_EVIDENCE_DIR%".
+     if "%NANSHE_RUN_RC%"=="0" exit /b 3
+ )
+ exit /b %NANSHE_RUN_RC%
+
+:sync_model_core
+ rem Preserve existing sequence and failure propagation: do not run a GGUF.
  call "%~f0" pull
  if errorlevel 1 exit /b 1
  git -C "%NANSHE_ROOT%" log -1 --oneline
@@ -111,6 +130,61 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  if errorlevel 1 exit /b 1
  call "%~f0" status
  exit /b %ERRORLEVEL%
+
+:begin_evidence
+ if not defined NANSHE_ARCHIVE_DIR (
+     echo [NANSHE] RED: No Desktop archive path. Set NANSHE_ARCHIVE_DIR.
+     exit /b 3
+ )
+ if not exist "%NANSHE_ARCHIVE_DIR%\" (
+     echo [NANSHE] RED: Desktop archive directory missing: "%NANSHE_ARCHIVE_DIR%".
+     exit /b 3
+ )
+ set "NANSHE_RUN_ID="
+ for /f "delims=" %%R in ('cmake -P "%~dp0new_run_id.cmake"') do set "NANSHE_RUN_ID=%%R"
+ if not defined NANSHE_RUN_ID (
+     echo [NANSHE] RED: Could not create an evidence run ID.
+     exit /b 3
+ )
+ set "NANSHE_EVIDENCE_ROOT=%NANSHE_LOG_DIR%\runs"
+ set "NANSHE_EVIDENCE_DIR=%NANSHE_EVIDENCE_ROOT%\%NANSHE_RUN_ID%"
+ if exist "%NANSHE_EVIDENCE_DIR%" (
+     echo [NANSHE] RED: Evidence directory collision; refusing overwrite.
+     exit /b 3
+ )
+ mkdir "%NANSHE_EVIDENCE_DIR%"
+ if errorlevel 1 (
+     echo [NANSHE] RED: Cannot create evidence directory.
+     exit /b 3
+ )
+ exit /b 0
+
+:publish_evidence
+ cmake "-DNANSHE_EVIDENCE_ROOT:PATH=%NANSHE_EVIDENCE_ROOT%" "-DNANSHE_RUN_ID:STRING=%NANSHE_RUN_ID%" "-DNANSHE_ARCHIVE_DIR:PATH=%NANSHE_ARCHIVE_DIR%" "-DNANSHE_SOURCE_ROOT:PATH=%NANSHE_ROOT%" "-DNANSHE_OUTCOME:STRING=%NANSHE_OUTCOME%" "-DNANSHE_EXIT_CODE:STRING=%NANSHE_RUN_RC%" -P "%~dp0package_evidence.cmake"
+ if errorlevel 1 exit /b 1
+ echo [NANSHE] Evidence ready: Desktop console_output.txt and Nanshe_Evidence.zip
+ exit /b 0
+
+:archive_legacy
+ rem This is EXPLICIT: do not silently move older root-level evidence.
+ call :begin_evidence
+ if errorlevel 1 exit /b 3
+ cmake "-DNANSHE_LOG_DIR:PATH=%NANSHE_LOG_DIR%" "-DNANSHE_RUN_ID:STRING=%NANSHE_RUN_ID%" "-DNANSHE_LEGACY_STAGE:STRING=PREPARE" -P "%~dp0organize_legacy.cmake"
+ if errorlevel 1 (
+     echo [NANSHE] RED: Legacy evidence staging failed; originals untouched.
+     exit /b 1
+ )
+ set "NANSHE_OUTCOME=MANUAL"
+ set "NANSHE_RUN_RC=0"
+ call :publish_evidence
+ if errorlevel 1 exit /b 1
+ cmake "-DNANSHE_LOG_DIR:PATH=%NANSHE_LOG_DIR%" "-DNANSHE_RUN_ID:STRING=%NANSHE_RUN_ID%" "-DNANSHE_LEGACY_STAGE:STRING=FINALIZE" -P "%~dp0organize_legacy.cmake"
+ if errorlevel 1 (
+     echo [NANSHE] RED: ZIP exists but some old logs could not be relocated.
+     exit /b 1
+ )
+ echo [NANSHE] GREEN: Older flat CTest logs organized after ZIP and SHA-256 verification.
+ exit /b 0
 
 :configure
  call "%~f0" doctor
@@ -142,8 +216,13 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  if not exist "%NANSHE_LOG_DIR%" mkdir "%NANSHE_LOG_DIR%"
  if errorlevel 1 exit /b 1
  set "NANSHE_TEST_ID=%RANDOM%-%RANDOM%"
- set "NANSHE_DISCOVERY_LOG=%NANSHE_LOG_DIR%\nanshe-ctest-discovery-%NANSHE_TEST_ID%.txt"
- set "NANSHE_TEST_LOG=%NANSHE_LOG_DIR%\nanshe-ctest-%NANSHE_TEST_ID%.txt"
+ if defined NANSHE_EVIDENCE_DIR (
+     set "NANSHE_DISCOVERY_LOG=%NANSHE_EVIDENCE_DIR%\ctest-discovery-%NANSHE_TEST_ID%.txt"
+     set "NANSHE_TEST_LOG=%NANSHE_EVIDENCE_DIR%\ctest-%NANSHE_TEST_ID%.txt"
+ ) else (
+     set "NANSHE_DISCOVERY_LOG=%NANSHE_LOG_DIR%\nanshe-ctest-discovery-%NANSHE_TEST_ID%.txt"
+     set "NANSHE_TEST_LOG=%NANSHE_LOG_DIR%\nanshe-ctest-%NANSHE_TEST_ID%.txt"
+ )
  if exist "%NANSHE_DISCOVERY_LOG%" exit /b 3
  if exist "%NANSHE_TEST_LOG%" exit /b 3
  ctest --test-dir "%NANSHE_BUILD%" -N >"%NANSHE_DISCOVERY_LOG%" 2>&1
