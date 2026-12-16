@@ -117,6 +117,9 @@ foreach(scenario IN ITEMS
     history_control_injection
     history_oversize
     history_utf8
+    angle_brackets_code
+    history_angle_brackets
+    token_prefix_guard
 )
     add_test(NAME "nanshe.granite_format.${scenario}"
         COMMAND nanshe_granite_format_test "${scenario}")

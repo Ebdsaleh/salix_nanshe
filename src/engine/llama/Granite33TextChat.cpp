@@ -9,15 +9,31 @@ constexpr std::string_view EndRole = "<|end_of_role|>";
 constexpr std::string_view EndText = "<|end_of_text|>";
 
 bool safe_text(std::string_view content) noexcept {
-    return !content.empty() &&
-           content.find('\0') == std::string_view::npos &&
-           content.find('<') == std::string_view::npos;
+    return safe_literal_text(content);
 }
 
 bool contains(std::string_view haystack, std::string_view needle) noexcept {
     return haystack.find(needle) != std::string_view::npos;
 }
 } // namespace
+
+
+bool safe_literal_text(std::string_view content) noexcept {
+    // The pinned Granite vocabulary includes role, FIM and structured
+    // control tokens. Refuse prefixes that could be parsed as specials,
+    // even when an attacker omits the closing delimiter. Plain '<' and
+    // C++ templates remain literal user/model text.
+    if (content.empty() ||
+        content.find('\0') != std::string_view::npos) return false;
+    constexpr const char* prefixes[] = {
+        "<|", "<fim_", "<gh_", "<issue_", "<commit_",
+        "<jupyter_", "<filename", "<empty_output", "<reponame"
+    };
+    for (const char* prefix : prefixes) {
+        if (content.find(prefix) != std::string_view::npos) return false;
+    }
+    return true;
+}
 
 bool supports_granite33_text_profile(
     std::string_view architecture,

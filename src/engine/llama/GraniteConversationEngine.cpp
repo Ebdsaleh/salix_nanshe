@@ -30,7 +30,7 @@ std::string GraniteConversationEngine::predict_next_sequence(
         // Legacy Llama errors use string prefixes: strictly DEV-only.
         // A typed inference-result adapter is still future work.
         if (answer.empty() || answer.compare(0, 7, "Error: ") == 0 ||
-            answer.find('<') != std::string::npos ||
+            !chat::safe_literal_text(answer) ||
             !history_.append_assistant(answer))
             throw std::runtime_error("conversation generation failed");
         return answer;

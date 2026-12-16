@@ -32,6 +32,10 @@ bool format_single_user_turn(
     std::string_view user,
     std::string& result);
 
+// For parse_special=true: reject known Granite control-token forms,
+// not ordinary C++ angle brackets such as std::vector<int>.
+bool safe_literal_text(std::string_view content) noexcept;
+
 // Full bounded multi-turn instruction rendering. The final message is
 // a pending user turn; only complete preceding user/assistant pairs allowed.
 // Failures leave result unchanged. All message content remains literal text.

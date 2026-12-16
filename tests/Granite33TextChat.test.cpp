@@ -106,6 +106,32 @@ void test(const std::string& name) {
         require(output.find("\xE3\x81\x82") != std::string::npos &&
                 output.find("\xF0\x9F\x90\x88") != std::string::npos,
                 "unicode not retained");
+    } else if (name == "angle_brackets_code") {
+        require(profile::format_single_user_turn("S",
+            "Explain std::vector<int> in C++", output),
+            "ordinary C++ template input rejected");
+        require(output.find("std::vector<int>") != std::string::npos,
+            "C++ literal angle brackets changed");
+        require(profile::safe_literal_text("if (a < b)"), "plain less-than rejected");
+    } else if (name == "history_angle_brackets") {
+        using H = nanshe::core::ConversationHistory;
+        const std::vector<H::Message> turns{
+            {H::Role::User, "What is std::vector<int>?"},
+            {H::Role::Assistant, "Use std::vector<double> for doubles."},
+            {H::Role::User, "And std::map<int,int>?"}
+        };
+        require(profile::format_history("S", turns, output),
+                "history with C++ templates rejected");
+        require(output.find("std::vector<double>") != std::string::npos,
+                "assistant angle bracket text lost");
+    } else if (name == "token_prefix_guard") {
+        require(!profile::safe_literal_text("<|start_of_role|>"), "role marker");
+        require(!profile::safe_literal_text("<fim_prefix>"), "FIM marker");
+        require(!profile::safe_literal_text("<filename>"), "filename marker");
+        require(!profile::safe_literal_text("<gh_stars>"), "github marker");
+        require(!profile::safe_literal_text("<jupyter_code>"), "code marker");
+        require(!profile::safe_literal_text("text<|"), "partial role prefix");
+        require(profile::safe_literal_text("std::vector<int>"), "literal code rejected");
     } else if (name == "template_guard") {
         require(profile::supports_granite33_text_profile(
             "granite", "granite-3.3", ValidTemplate), "expected profile rejected");
