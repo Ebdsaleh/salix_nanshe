@@ -125,6 +125,20 @@ if(NANSHE_ENABLE_LLAMA)
     endif()
 
     if(WIN32)
+        # One foreground, CPU-only interactive Granite conversation.
+        add_executable(nanshe-model-conversation
+            src/platform/windows/NansheModelConversationMain.cpp
+            src/engine/llama/GraniteConversationEngine.cpp)
+        target_link_libraries(nanshe-model-conversation PRIVATE
+            nanshe_llama_engine nanshe_core)
+        target_compile_options(nanshe-model-conversation PRIVATE /W4 /WX)
+        if(BUILD_TESTING)
+            add_test(NAME nanshe.granite_conversation.unavailable_model
+                COMMAND nanshe-model-conversation --self-test-no-model)
+            set_tests_properties(nanshe.granite_conversation.unavailable_model
+                PROPERTIES TIMEOUT 10)
+        endif()
+
         add_executable(nanshe-model-probe
             src/platform/windows/NansheModelProbeMain.cpp)
         # The probe directly includes llama.h for the offline template test;

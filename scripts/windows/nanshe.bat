@@ -23,6 +23,7 @@ if /I "%NANSHE_ACTION%"=="model-full" goto :model_full
 if /I "%NANSHE_ACTION%"=="model-probe" goto :model_probe
 if /I "%NANSHE_ACTION%"=="model-chat" goto :model_chat
 if /I "%NANSHE_ACTION%"=="model-loopback" goto :model_loopback
+if /I "%NANSHE_ACTION%"=="model-conversation" goto :model_conversation
 if /I "%NANSHE_ACTION%"=="set-model" goto :set_model
 if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo [NANSHE] ERROR: Unknown command "%NANSHE_ACTION%".
@@ -47,6 +48,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo   model-probe Run single-turn GGUF completion: nanshe model-probe "MODEL.gguf" "prompt"
  echo   model-chat  Granite 3.3 text-only instruction probe: nanshe model-chat "MODEL.gguf" "prompt"
  echo   model-loopback  One local CPU pipe exchange: model-loopback active_model [prompt]
+ echo   model-conversation  Supervised Granite dialogue: model-conversation active_model
  echo   set-model  Store GGUF path privately outside Git: set-model "MODEL.gguf"
  echo   coverage   Not wired yet: fails explicitly rather than claiming coverage
  echo Set NANSHE_ROOT if checkout is not in the expected ERIDU directory.
@@ -370,6 +372,31 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  "%NANSHE_MODEL_LOOPBACK_EXE%" "%NANSHE_LOOPBACK_MODEL%" "%NANSHE_LOOPBACK_PROMPT%"
  exit /b %ERRORLEVEL%
 
+
+
+:model_conversation
+ set "NANSHE_CONVERSATION_EXE=%NANSHE_MODEL_BUILD%\nanshe-model-conversation.exe"
+ if not exist "%NANSHE_CONVERSATION_EXE%" (
+     echo [NANSHE] ERROR: Conversation executable missing. Run model-full.
+     exit /b 2
+ )
+ if "%~2"=="" (
+     echo [NANSHE] ERROR: Provide active_model or a trusted GGUF path.
+     exit /b 2
+ )
+ set "NANSHE_CONVERSATION_MODEL=%~2"
+ if /I "%~2"=="active_model" set "NANSHE_CONVERSATION_MODEL=%NANSHE_MODEL%"
+ if not defined NANSHE_CONVERSATION_MODEL (
+     echo [NANSHE] ERROR: No active model configured.
+     exit /b 2
+ )
+ if not exist "%NANSHE_CONVERSATION_MODEL%" (
+     echo [NANSHE] ERROR: Granite model file not found.
+     exit /b 2
+ )
+ echo [NANSHE] LOCAL CPU Granite multi-turn demonstration, no tools or service.
+ "%NANSHE_CONVERSATION_EXE%" "%NANSHE_CONVERSATION_MODEL%"
+ exit /b %ERRORLEVEL%
 
 :set_model
  rem Save only in this Windows user profile, never in the Git checkout.
