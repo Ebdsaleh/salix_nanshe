@@ -1,0 +1,101 @@
+#include <core/InferenceWorker.h>
+
+#include <chrono>
+#include <stdexcept>
+#include <utility>
+
+namespace nanshe::core {
+
+InferenceWorker::InferenceWorker(std::unique_ptr<IEngine> engine,
+                                 std::size_t max_pending,
+                                 std::size_t max_prompt_bytes)
+    : queue_(max_pending, max_prompt_bytes), engine_(std::move(engine)),
+      max_outstanding_(max_pending + 1) {
+    if (!engine_) throw std::invalid_argument("inference worker needs engine ownership");
+    worker_ = std::thread([this] { run(); });
+}
+
+InferenceWorker::~InferenceWorker() {
+    stop_and_join(InferenceDispatchQueue::StopMode::DiscardPending);
+}
+
+InferenceWorker::Ticket InferenceWorker::submit(std::string_view prompt) {
+    // Hold our lock while adding both the queue job and its completion promise.
+    // The worker can acquire the queue job but cannot deliver before insertion.
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (outstanding_.size() >= max_outstanding_) {
+        return {InferenceDispatchQueue::SubmitStatus::Full, 0, {}};
+    }
+    auto request = queue_.submit(prompt);
+    if (request.status != InferenceDispatchQueue::SubmitStatus::Accepted) {
+        return {request.status, 0, {}};
+    }
+    std::promise<Result> completion;
+    auto future = completion.get_future().share();
+    outstanding_.emplace(request.id, std::move(completion));
+    return {request.status, request.id, std::move(future)};
+}
+
+bool InferenceWorker::cancel_pending(std::uint64_t id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!queue_.cancel_pending(id)) return false;
+    const auto it = outstanding_.find(id);
+    if (it != outstanding_.end()) {
+        it->second.set_value({ResultCode::Cancelled, {}});
+        outstanding_.erase(it);
+    }
+    return true;
+}
+
+std::size_t InferenceWorker::request_stop(InferenceDispatchQueue::StopMode mode) {
+    // Nonblocking stop: the dedicated worker will finish active decoding.
+    return queue_.request_stop(mode);
+}
+
+void InferenceWorker::stop_and_join(InferenceDispatchQueue::StopMode mode) {
+    request_stop(mode);
+    if (worker_.joinable()) worker_.join();
+    cancel_unresolved();
+}
+
+bool InferenceWorker::has_inflight() const { return queue_.has_inflight(); }
+bool InferenceWorker::is_closed() const { return queue_.is_closed(); }
+
+void InferenceWorker::run() noexcept {
+    using Queue = InferenceDispatchQueue;
+    for (;;) {
+        Queue::Job job;
+        const auto status = queue_.wait_next(job, std::chrono::seconds(30));
+        if (status == Queue::TakeStatus::Stopped) break;
+        if (status != Queue::TakeStatus::Acquired) continue;
+        Result outcome;
+        try {
+            outcome.text = engine_->predict_next_sequence(job.prompt);
+            outcome.code = ResultCode::Completed;
+        } catch (...) {
+            // Do not expose backend exception details to clients.
+            outcome = {ResultCode::Failed, {}};
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto it = outstanding_.find(job.id);
+            if (it != outstanding_.end()) {
+                it->second.set_value(std::move(outcome));
+                outstanding_.erase(it);
+            }
+        }
+        (void) queue_.finish(job.id);
+    }
+    cancel_unresolved();
+}
+
+void InferenceWorker::cancel_unresolved() noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& item : outstanding_) {
+        try { item.second.set_value({ResultCode::Cancelled, {}}); }
+        catch (...) {} // Cleanup path must never throw.
+    }
+    outstanding_.clear();
+}
+
+} // namespace nanshe::core
