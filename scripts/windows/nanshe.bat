@@ -27,6 +27,7 @@ if /I "%NANSHE_ACTION%"=="model-probe" goto :model_probe
 if /I "%NANSHE_ACTION%"=="model-chat" goto :model_chat
 if /I "%NANSHE_ACTION%"=="model-loopback" goto :model_loopback
 if /I "%NANSHE_ACTION%"=="model-conversation" goto :model_conversation
+if /I "%NANSHE_ACTION%"=="read-file" goto :read_file
 if /I "%NANSHE_ACTION%"=="replay-model" goto :replay_model
 if /I "%NANSHE_ACTION%"=="set-model" goto :set_model
 if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
@@ -53,6 +54,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo   model-chat  Granite 3.3 text-only instruction probe: nanshe model-chat "MODEL.gguf" "prompt"
  echo   model-loopback  One local CPU pipe exchange: model-loopback active_model [prompt]
  echo   model-conversation  Granite chat: model-conversation active_model [--replay FILE]
+ echo   read-file   Explicit read-only excerpt: read-file "ALLOWED_ROOT" "relative.txt"
  echo   replay-model  Private logged Granite replay: replay-model active_model ^<--smoke^|"prompts.txt"^>
  echo   set-model  Store GGUF path privately outside Git: set-model "MODEL.gguf"
  echo   coverage   Not wired yet: fails explicitly rather than claiming coverage
@@ -411,6 +413,28 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
 
 
 
+:read_file
+ rem Operator-selected directory allowlist; no model or auto tools.
+ if "%~2"=="" (
+     echo [NANSHE] ERROR: Supply an explicit allowed root directory.
+     exit /b 2
+ )
+ if "%~3"=="" (
+     echo [NANSHE] ERROR: Supply a relative file beneath that root.
+     exit /b 2
+ )
+ if not "%~4"=="" (
+     echo [NANSHE] ERROR: Unexpected extra read-file argument.
+     exit /b 2
+ )
+ set "NANSHE_READ_EXE=%NANSHE_MODEL_BUILD%\nanshe-local-read.exe"
+ if not exist "%NANSHE_READ_EXE%" set "NANSHE_READ_EXE=%NANSHE_BUILD%\nanshe-local-read.exe"
+ if not exist "%NANSHE_READ_EXE%" (
+     echo [NANSHE] ERROR: Reader executable absent. Run sync-model.
+     exit /b 2
+ )
+ "%NANSHE_READ_EXE%" "%~2" "%~3"
+ exit /b %ERRORLEVEL%
 :replay_model
  rem Supervised, explicit private replay through the existing local CPU worker.
  rem Evidence remains outside source Git, including user prompts and answers.

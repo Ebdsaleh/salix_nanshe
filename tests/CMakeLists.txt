@@ -240,3 +240,13 @@ foreach(scenario IN ITEMS
     add_test(NAME "nanshe.sessions.${scenario}"
         COMMAND nanshe_sessions_contract_test "${scenario}")
 endforeach()
+
+# Actual Windows HANDLE-constrained read-only file boundary fixture.
+if(WIN32)
+    add_test(NAME nanshe.local_read.contract
+        COMMAND "${CMAKE_COMMAND}"
+            "-DNANSHE_READER:FILEPATH=$<TARGET_FILE:nanshe-local-read>"
+            "-DNANSHE_TEST_ROOT:PATH=${CMAKE_CURRENT_BINARY_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/LocalReadContract.cmake")
+    set_tests_properties(nanshe.local_read.contract PROPERTIES TIMEOUT 20)
+endif()
