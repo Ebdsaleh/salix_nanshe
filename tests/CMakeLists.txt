@@ -274,3 +274,13 @@ foreach(scenario IN ITEMS roundtrip tampered truncated wrong_magic limits atomic
     add_test(NAME "nanshe.checkpoint.${scenario}"
         COMMAND nanshe_checkpoint_test "${scenario}")
 endforeach()
+
+# Actual Windows file API contract with isolated synthetic test directories.
+if(WIN32)
+    add_test(NAME nanshe.checkpoint.windows_storage
+        COMMAND "${CMAKE_COMMAND}"
+            "-DNANSHE_CHECKPOINT_EXE:FILEPATH=$<TARGET_FILE:nanshe-checkpoint-store-test>"
+            "-DNANSHE_TEST_ROOT:PATH=${CMAKE_CURRENT_BINARY_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckpointStoreContract.cmake")
+    set_tests_properties(nanshe.checkpoint.windows_storage PROPERTIES TIMEOUT 25)
+endif()

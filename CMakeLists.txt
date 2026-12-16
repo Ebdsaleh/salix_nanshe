@@ -87,8 +87,14 @@ if(WIN32)
         "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(nanshe_checkpoint_store PUBLIC nanshe_core)
     target_compile_features(nanshe_checkpoint_store PUBLIC cxx_std_17)
+    add_executable(nanshe-checkpoint-store-test
+        tests/CheckpointStore.test.cpp)
+    target_link_libraries(nanshe-checkpoint-store-test PRIVATE
+        nanshe_checkpoint_store)
+
     if(MSVC)
         target_compile_options(nanshe_checkpoint_store PRIVATE /W4 /WX)
+        target_compile_options(nanshe-checkpoint-store-test PRIVATE /W4 /WX)
     endif()
 endif()
 
