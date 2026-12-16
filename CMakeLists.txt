@@ -165,6 +165,10 @@ if(NANSHE_ENABLE_LLAMA)
                 COMMAND nanshe-model-conversation --self-test-recall-scoring)
             set_tests_properties(nanshe.granite_conversation.recall_scoring
                 PROPERTIES TIMEOUT 10)
+            add_test(NAME nanshe.granite_conversation.grounded_prompt
+                COMMAND nanshe-model-conversation --self-test-grounded-prompt)
+            set_tests_properties(nanshe.granite_conversation.grounded_prompt
+                PROPERTIES TIMEOUT 10)
         endif()
 
         add_executable(nanshe-model-probe

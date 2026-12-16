@@ -30,6 +30,7 @@ if /I "%NANSHE_ACTION%"=="model-conversation" goto :model_conversation
 if /I "%NANSHE_ACTION%"=="read-file" goto :read_file
 if /I "%NANSHE_ACTION%"=="find-file" goto :find_file
 if /I "%NANSHE_ACTION%"=="replay-model" goto :replay_model
+if /I "%NANSHE_ACTION%"=="ground-file" goto :ground_file
 if /I "%NANSHE_ACTION%"=="set-model" goto :set_model
 if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo [NANSHE] ERROR: Unknown command "%NANSHE_ACTION%".
@@ -56,6 +57,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo   model-loopback  One local CPU pipe exchange: model-loopback active_model [prompt]
  echo   model-conversation  Granite chat: model-conversation active_model [--replay FILE]
  echo   read-file   Explicit read-only excerpt: read-file "ALLOWED_ROOT" "relative.txt"
+ echo   ground-file Operator-allowed Granite source answer: ground-file active_model "ROOT" "FILE" "LITERAL" "QUESTION"
  echo   find-file   Literal file search: find-file "ALLOWED_ROOT" "relative.txt" "text"
  echo   replay-model  Private logged Granite replay: replay-model active_model ^<--smoke^|"prompts.txt"^>
  echo   set-model  Store GGUF path privately outside Git: set-model "MODEL.gguf"
@@ -452,6 +454,35 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  )
  "%NANSHE_READ_EXE%" "%~2" "%~3"
  exit /b %ERRORLEVEL%
+:ground_file
+ rem One explicit operator-selected local source. Never infer extra roots.
+ call :begin_evidence
+ if errorlevel 1 exit /b 3
+ echo [NANSHE] Grounded local Granite evidence: %NANSHE_RUN_ID%
+ call :ground_file_core "%~2" "%~3" "%~4" "%~5" "%~6" >"%NANSHE_EVIDENCE_DIR%\console_output.txt" 2>"%NANSHE_EVIDENCE_DIR%\model_backend_diagnostics.txt"
+ set "NANSHE_RUN_RC=%ERRORLEVEL%"
+ type "%NANSHE_EVIDENCE_DIR%\console_output.txt"
+ echo [NANSHE] Backend diagnostics retained privately in run ZIP.
+ set "NANSHE_OUTCOME=FAIL"
+ if "%NANSHE_RUN_RC%"=="0" set "NANSHE_OUTCOME=PASS"
+ call :publish_evidence
+ if errorlevel 1 exit /b 3
+ exit /b %NANSHE_RUN_RC%
+
+:ground_file_core
+ if "%~1"=="" exit /b 2
+ if "%~2"=="" exit /b 2
+ if "%~3"=="" exit /b 2
+ if "%~4"=="" exit /b 2
+ if "%~5"=="" exit /b 2
+ set "NANSHE_GROUND_MODEL=%~1"
+ if /I "%~1"=="active_model" set "NANSHE_GROUND_MODEL=%NANSHE_MODEL%"
+ if not defined NANSHE_GROUND_MODEL exit /b 2
+ if not exist "%NANSHE_GROUND_MODEL%" exit /b 2
+ if not exist "%NANSHE_MODEL_BUILD%\nanshe-model-conversation.exe" exit /b 2
+ "%NANSHE_MODEL_BUILD%\nanshe-model-conversation.exe" --answer-file "%NANSHE_GROUND_MODEL%" "%~2" "%~3" "%~4" "%~5"
+ exit /b %ERRORLEVEL%
+
 :replay_model
  rem Supervised, explicit private replay through the existing local CPU worker.
  rem Evidence remains outside source Git, including user prompts and answers.
