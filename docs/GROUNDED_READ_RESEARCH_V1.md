@@ -28,7 +28,7 @@ chained command should conceal independent feature failures.
 
 Local file: operator selects exact directory and relative path, with
 Windows HANDLE final-path containment and reparse-point checks. It reads
-at most 16,384 bytes of validated UTF-8, with source line references.
+at most 65,536 bytes of validated UTF-8, with source line references.
 Grounding selects at most two matching line excerpts and rejects missing,
 unsafe or over-budget evidence before loading the model.
 
@@ -36,7 +36,7 @@ GitHub: fixed HTTPS origin raw.githubusercontent.com, public repositories
 only, explicit owner, repository, 40-character hexadecimal commit SHA
 and conservative ASCII relative path. No credential forwarding,
 redirect, private GitHub support, implicit branch resolution, or
-repository writes. Fetch capped at 16,384 bytes with finite WinHTTP
+repository writes. Fetch capped at 65,536 bytes with finite WinHTTP
 timeouts. Output includes revision and canonical GitHub source URL;
 grounding selects at most two numbered matching lines.
 
@@ -125,3 +125,15 @@ unchanged but caps model-bound lines at 144 UTF-8-safe bytes, retaining
 line numbers and relative path. The existing Windows local-read CTest
 now runs actual HANDLE reads on two long matches plus a traversal
 rejection. Native acceptance and four-turn rerun are pending.
+
+## 16 December bounded scan-size headroom
+
+Owner READ observations showed the main README reached 16,259 UTF-8
+bytes, uncomfortably close to the earlier 16,384-byte whole-file
+scan limit. The current candidate permits a single explicitly selected
+local or public exact-commit GitHub text file up to **65,536 bytes**.
+Root containment, path validation, HTTPS restrictions, UTF-8 checks,
+the two-match grounded excerpt and the <=700-byte model evidence
+remain unchanged. Scans larger than 65,536 bytes still fail closed.
+The local native fixture now rejects a 65,537-byte file. Native
+acceptance at this source is pending.

@@ -12,7 +12,7 @@
 #include <utility>
 
 namespace {
-constexpr std::size_t MaxDownload = 16384;
+constexpr std::size_t MaxDownload = 65536; // Fixed public GitHub file; emitted evidence remains <=700 bytes.
 constexpr std::size_t MaxPrintLines = 20;
 constexpr std::size_t MaxLineBytes = 200;
 

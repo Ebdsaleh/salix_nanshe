@@ -12,7 +12,7 @@
 #include <platform/windows/NansheLocalReadCore.h>
 
 namespace {
-constexpr std::size_t MaxBytes = 16384;
+constexpr std::size_t MaxBytes = 65536; // Single operator-authorized file scan; emitted model evidence remains <=700 bytes.
 constexpr std::size_t MaxLines = 80;
 constexpr std::size_t MaxColumns = 240;
 constexpr std::size_t MaxMatches = 20;

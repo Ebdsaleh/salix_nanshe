@@ -26,7 +26,7 @@ or webpage cannot choose further paths or execute tools through this CLI.
   are intermediate junction/symlink escapes discovered by final path.
 - Reject dot segments, absolute paths, alternate data streams, empty
   components, trailing dots/spaces, and invalid Windows metacharacters.
-- Only existing ordinary text files, up to 16,384 read bytes; strict
+- Only existing ordinary text files, up to 65,536 read bytes; strict
   UTF-8 and no NUL, ESC, DEL or forbidden control bytes. CR must occur
   as CRLF. Output is bounded to 80 lines and 240 bytes per displayed
   line, with explicit truncation markers. No file data is executed.
@@ -57,7 +57,7 @@ expanding the root or allowing autonomous model tool execution:
 
 The search term is a **case-sensitive literal**, not a regex or glob,
 and must contain 1–96 printable ASCII characters. The tool still opens
-and verifies the same Windows file handles, caps files at 16,384 bytes,
+and verifies the same Windows file handles, caps files at 65,536 bytes,
 and prints line references for up to 20 matching lines. It can find text
 beyond the 80-line excerpt cap; an overflow is explicitly marked.
 Both read and find now truncate long line displays at valid UTF-8 code
