@@ -1,15 +1,18 @@
 @echo off
 rem Salix Nanshe ERIDU commands. No implicit Git pull, cleanup, reset or service install.
 setlocal EnableExtensions DisableDelayedExpansion
+rem Preserve the original source script directory across runner snapshots.
+if not defined NANSHE_SCRIPT_DIR set "NANSHE_SCRIPT_DIR=%~dp0"
 set "NANSHE_ACTION=%~1"
 if "%NANSHE_ACTION%"=="" goto :help
 if /I "%NANSHE_ACTION%"=="help" goto :help
-call "%~dp0prepare-nanshe.bat"
+call "%NANSHE_SCRIPT_DIR%prepare-nanshe.bat"
 if errorlevel 1 exit /b 2
 if /I "%NANSHE_ACTION%"=="status" goto :status
 if /I "%NANSHE_ACTION%"=="doctor" goto :doctor
 if /I "%NANSHE_ACTION%"=="pull" goto :pull
-if /I "%NANSHE_ACTION%"=="sync-model" goto :sync_model
+if /I "%NANSHE_ACTION%"=="sync-model" goto :sync_model_entry
+if /I "%NANSHE_ACTION%"=="sync-model-stable" goto :sync_model
 if /I "%NANSHE_ACTION%"=="archive-legacy" goto :archive_legacy
 if /I "%NANSHE_ACTION%"=="configure" goto :configure
 if /I "%NANSHE_ACTION%"=="build" goto :build
@@ -102,6 +105,38 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
 
 
 
+:sync_model_entry
+ rem Git may update the very batch file cmd.exe is currently interpreting.
+ rem Execute the complete sync-model pipeline from a unique immutable copy
+ rem OUTSIDE the Git checkout. The original stops on the same CMD line
+ rem that resumes after the child, so the rewritten file is not reread.
+ if not exist "%NANSHE_LOG_DIR%" mkdir "%NANSHE_LOG_DIR%"
+ if errorlevel 1 exit /b 3
+ set "NANSHE_SNAPSHOT_DIR=%NANSHE_LOG_DIR%\runner-snapshots"
+ if not exist "%NANSHE_SNAPSHOT_DIR%" mkdir "%NANSHE_SNAPSHOT_DIR%"
+ if errorlevel 1 exit /b 3
+ set "NANSHE_SNAPSHOT_ID="
+ for /f "delims=" %%R in ('cmake -P "%NANSHE_SCRIPT_DIR%new_run_id.cmake"') do set "NANSHE_SNAPSHOT_ID=%%R"
+ if not defined NANSHE_SNAPSHOT_ID (
+     echo [NANSHE] RED: Could not allocate a safe runner snapshot identity.
+     exit /b 3
+ )
+ set "NANSHE_SNAPSHOT_RUNNER=%NANSHE_SNAPSHOT_DIR%\nanshe-runner-%NANSHE_SNAPSHOT_ID%.bat"
+ if exist "%NANSHE_SNAPSHOT_RUNNER%" (
+     echo [NANSHE] RED: Runner snapshot filename collision.
+     exit /b 3
+ )
+ copy /b "%~f0" "%NANSHE_SNAPSHOT_RUNNER%" >nul
+ if errorlevel 1 (
+     echo [NANSHE] RED: Could not preserve stable batch runner snapshot.
+     exit /b 3
+ )
+ echo [NANSHE] Running from immutable external runner snapshot.
+ rem IMPORTANT: one physical CMD line, including the exit. A pull may
+ rem change this source batch while the child is executing. The parent
+ rem must not fetch a subsequent line from its rewritten source.
+ call "%NANSHE_SNAPSHOT_RUNNER%" sync-model-stable & exit /b
+
 :sync_model
  rem Every sync-model invocation gets its own immutable evidence run folder.
  call :begin_evidence
@@ -126,7 +161,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  if errorlevel 1 exit /b 1
  git -C "%NANSHE_ROOT%" log -1 --oneline
  if errorlevel 1 exit /b 1
- call "%~dp0prepare-nanshe.bat"
+ call "%NANSHE_SCRIPT_DIR%prepare-nanshe.bat"
  if errorlevel 1 exit /b 1
  call "%~f0" model-full
  if errorlevel 1 exit /b 1
@@ -143,7 +178,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
      exit /b 3
  )
  set "NANSHE_RUN_ID="
- for /f "delims=" %%R in ('cmake -P "%~dp0new_run_id.cmake"') do set "NANSHE_RUN_ID=%%R"
+ for /f "delims=" %%R in ('cmake -P "%NANSHE_SCRIPT_DIR%new_run_id.cmake"') do set "NANSHE_RUN_ID=%%R"
  if not defined NANSHE_RUN_ID (
      echo [NANSHE] RED: Could not create an evidence run ID.
      exit /b 3
@@ -162,7 +197,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  exit /b 0
 
 :publish_evidence
- cmake "-DNANSHE_EVIDENCE_ROOT:PATH=%NANSHE_EVIDENCE_ROOT%" "-DNANSHE_RUN_ID:STRING=%NANSHE_RUN_ID%" "-DNANSHE_ARCHIVE_DIR:PATH=%NANSHE_ARCHIVE_DIR%" "-DNANSHE_SOURCE_ROOT:PATH=%NANSHE_ROOT%" "-DNANSHE_OUTCOME:STRING=%NANSHE_OUTCOME%" "-DNANSHE_EXIT_CODE:STRING=%NANSHE_RUN_RC%" -P "%~dp0package_evidence.cmake"
+ cmake "-DNANSHE_EVIDENCE_ROOT:PATH=%NANSHE_EVIDENCE_ROOT%" "-DNANSHE_RUN_ID:STRING=%NANSHE_RUN_ID%" "-DNANSHE_ARCHIVE_DIR:PATH=%NANSHE_ARCHIVE_DIR%" "-DNANSHE_SOURCE_ROOT:PATH=%NANSHE_ROOT%" "-DNANSHE_OUTCOME:STRING=%NANSHE_OUTCOME%" "-DNANSHE_EXIT_CODE:STRING=%NANSHE_RUN_RC%" -P "%NANSHE_SCRIPT_DIR%package_evidence.cmake"
  if errorlevel 1 exit /b 1
  echo [NANSHE] Evidence ready: unique run-ID Desktop ZIP/log and latest aliases.
  exit /b 0
@@ -171,7 +206,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  rem This is EXPLICIT: do not silently move older root-level evidence.
  call :begin_evidence
  if errorlevel 1 exit /b 3
- cmake "-DNANSHE_LOG_DIR:PATH=%NANSHE_LOG_DIR%" "-DNANSHE_RUN_ID:STRING=%NANSHE_RUN_ID%" "-DNANSHE_LEGACY_STAGE:STRING=PREPARE" -P "%~dp0organize_legacy.cmake"
+ cmake "-DNANSHE_LOG_DIR:PATH=%NANSHE_LOG_DIR%" "-DNANSHE_RUN_ID:STRING=%NANSHE_RUN_ID%" "-DNANSHE_LEGACY_STAGE:STRING=PREPARE" -P "%NANSHE_SCRIPT_DIR%organize_legacy.cmake"
  if errorlevel 1 (
      echo [NANSHE] RED: Legacy evidence staging failed; originals untouched.
      exit /b 1
@@ -180,7 +215,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  set "NANSHE_RUN_RC=0"
  call :publish_evidence
  if errorlevel 1 exit /b 1
- cmake "-DNANSHE_LOG_DIR:PATH=%NANSHE_LOG_DIR%" "-DNANSHE_RUN_ID:STRING=%NANSHE_RUN_ID%" "-DNANSHE_LEGACY_STAGE:STRING=FINALIZE" -P "%~dp0organize_legacy.cmake"
+ cmake "-DNANSHE_LOG_DIR:PATH=%NANSHE_LOG_DIR%" "-DNANSHE_RUN_ID:STRING=%NANSHE_RUN_ID%" "-DNANSHE_LEGACY_STAGE:STRING=FINALIZE" -P "%NANSHE_SCRIPT_DIR%organize_legacy.cmake"
  if errorlevel 1 (
      echo [NANSHE] RED: ZIP exists but some old logs could not be relocated.
      exit /b 1
