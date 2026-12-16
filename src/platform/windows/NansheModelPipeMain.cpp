@@ -133,6 +133,18 @@ public:
             evidence=std::move(read.lines);
             if(!grounded_prompt(fields[1],evidence,request))
                 throw std::runtime_error("grounding rejected");
+        } else if(original.rfind("/where",0)==0) {
+            // Explicit deterministic location lookup uses no model tokens.
+            if(root_.empty() || !split_fields(original,"/where ",1,fields))
+                throw std::runtime_error("no allowed source root or bad /where");
+            std::wstring literal;
+            if(!to_wide(fields[0],literal))
+                throw std::runtime_error("invalid location query");
+            const auto read=nanshe::platform::windows::search_local_repository(
+                root_,literal);
+            if(read.status!=0)throw std::runtime_error("location unavailable");
+            return "[Deterministic source location, NO model inference]\n"
+                   +read.lines;
         } else if(original.rfind("/github",0)==0) {
             if(!split_fields(original,"/github ",6,fields))
                 throw std::runtime_error("GitHub command syntax");
@@ -189,6 +201,40 @@ public:
     std::size_t get_memory_footprint() const override {return 0;}
     void clear_compute_state() override {}
 };
+int rooted_contract_test(const std::wstring& root) {
+    auto fake=std::make_unique<TestEngine>();
+    nanshe::core::InferenceWorker worker(std::move(fake),1,1024);
+    WorkerPipeEngine proxy(worker,root);
+    const auto file=proxy.predict_next_sequence(
+        "/file README.md|Granite|Which model is documented?");
+    if(file.find("SYNTHETIC TEST ONLY:")==std::string::npos ||
+       file.find("NANSHE READ-ONLY SOURCE: README.md")==std::string::npos ||
+       file.find("LINE 1: Granite") ==std::string::npos)return 1;
+    const auto repo=proxy.predict_next_sequence(
+        "/repo InferenceWorker::InferenceWorker|Where is the constructor?");
+    if(repo.find("NANSHE READ-ONLY SOURCE: src\\core\\InferenceWorker.cpp")
+           ==std::string::npos ||
+       repo.find("LINE 1: InferenceWorker::InferenceWorker")
+           ==std::string::npos)return 2;
+    const auto where=proxy.predict_next_sequence(
+        "/where InferenceWorker::InferenceWorker");
+    if(where.find("NO model inference")==std::string::npos ||
+       where.find("src\\core\\InferenceWorker.cpp")==std::string::npos ||
+       where.find("SYNTHETIC TEST ONLY")==std::string::npos)
+        return 3;
+    bool refused=false;
+    try {
+        (void)proxy.predict_next_sequence(
+            "/file ../outside/private.txt|SECRET|show secret");
+    } catch(const std::exception&) {refused=true;}
+    if(!refused)return 4;
+    worker.stop_and_join(
+        nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+    std::cout<<"PASS: actual rooted READ/repo/where routing, no-model fake "
+                "and denied path escape\n";
+    return 0;
+}
+
 int contract_test() {
     auto fake=std::make_unique<TestEngine>();
     nanshe::core::InferenceWorker worker(std::move(fake),1,1024);
@@ -222,6 +268,8 @@ int contract_test() {
 int wmain(int argc,wchar_t** argv) {
     if(argc==2&&std::wstring_view(argv[1])==L"--self-test")
         return contract_test();
+    if(argc==3 && std::wstring_view(argv[1])==L"--self-test-router")
+        return rooted_contract_test(argv[2]);
     if(argc<2) {
         std::cerr<<"Usage: nanshe-model-pipe TRUSTED_MODEL.gguf "
                     "[--root EXPLICIT_LOCAL_ROOT] [--pipe LOCAL_NAME] [--once]\n";
