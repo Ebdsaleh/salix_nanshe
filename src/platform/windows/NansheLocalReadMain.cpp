@@ -12,6 +12,7 @@ namespace {
 constexpr std::size_t MaxBytes = 16384;
 constexpr std::size_t MaxLines = 80;
 constexpr std::size_t MaxColumns = 240;
+constexpr std::size_t MaxMatches = 20;
 struct Handle {
     HANDLE h = INVALID_HANDLE_VALUE;
     explicit Handle(HANDLE value) noexcept : h(value) {}
@@ -80,8 +81,38 @@ bool safe_text(const std::string& data) {
     return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data.data(),
         static_cast<int>(data.size()), nullptr, 0) > 0;
 }
-int read_excerpt(const std::wstring& allowed_root, const std::wstring& rel) {
-    if (allowed_root.empty() || allowed_root.size() > 4096 || !relative_ok(rel))
+
+bool literal_query_ok(std::wstring_view text) noexcept {
+    if (text.empty() || text.size() > 96) return false;
+    for (wchar_t point : text) {
+        if (point < 0x20 || point > 0x7e) return false;
+    }
+    return true;
+}
+std::size_t utf8_prefix_bytes(std::string_view text) noexcept {
+    // Caller validates full file UTF-8. Never cut a multibyte scalar.
+    std::size_t count = 0;
+    while (count < text.size() && count < MaxColumns) {
+        const auto byte = static_cast<unsigned char>(text[count]);
+        const std::size_t len = byte < 0x80 ? 1 :
+            byte < 0xe0 ? 2 : byte < 0xf0 ? 3 : 4;
+        if (len > MaxColumns - count) break;
+        count += len;
+    }
+    return count;
+}
+void write_excerpt_line(std::size_t number, std::string_view line) {
+    const std::size_t shown = utf8_prefix_bytes(line);
+    std::cout << "LINE " << number << ": ";
+    std::cout.write(line.data(), static_cast<std::streamsize>(shown));
+    if (shown < line.size()) std::cout << " [TRUNCATED]";
+    std::cout << '\n';
+}
+
+int read_excerpt(const std::wstring& allowed_root, const std::wstring& rel,
+                 const std::wstring* literal = nullptr) {
+    if (allowed_root.empty() || allowed_root.size() > 4096 || !relative_ok(rel) ||
+        (literal && !literal_query_ok(*literal)))
         return 2;
     Handle root(CreateFileW(allowed_root.c_str(), FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
@@ -125,39 +156,56 @@ int read_excerpt(const std::wstring& allowed_root, const std::wstring& rel) {
     if (!safe_text(data)) return 5;
     std::string shown;
     if (!utf8_path(rel, shown)) return 2;
+    std::string needle;
+    if (literal && !utf8_path(*literal, needle)) return 2;
     SetConsoleOutputCP(CP_UTF8);
     std::cout << "NANSHE READ-ONLY SOURCE: " << shown
               << " (bytes=" << data.size() << ")\n";
-    std::size_t line_no = 0, cursor = 0;
-    while (cursor < data.size() && line_no < MaxLines) {
+    if (literal) std::cout << "FIND literal=" << needle << '\n';
+    std::size_t line_no = 0, cursor = 0, matched = 0;
+    bool truncated_matches = false;
+    while (cursor < data.size()) {
         const auto end = data.find('\n', cursor);
-        const std::size_t count = (end == std::string::npos ? data.size() : end) - cursor;
+        const std::size_t count =
+            (end == std::string::npos ? data.size() : end) - cursor;
         std::string_view line(data.data() + cursor, count);
         if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
         ++line_no;
-        std::cout << "LINE " << line_no << ": ";
-        if (line.size() > MaxColumns) {
-            std::cout.write(line.data(), static_cast<std::streamsize>(MaxColumns));
-            std::cout << " [TRUNCATED]";
-        } else {
-            std::cout.write(line.data(), static_cast<std::streamsize>(line.size()));
+        if (!literal && line_no > MaxLines) break;
+        if (!literal || line.find(needle) != std::string_view::npos) {
+            if (literal && matched >= MaxMatches) {
+                truncated_matches = true;
+                break;
+            }
+            write_excerpt_line(line_no, line);
+            ++matched;
         }
-        std::cout << '\n';
         if (end == std::string::npos) { cursor = data.size(); break; }
         cursor = end + 1;
     }
-    if (cursor < data.size()) std::cout << "[TRUNCATED after 80 lines]\n";
+    if (literal) {
+        std::cout << "MATCHES shown=" << matched << '\n';
+        if (truncated_matches)
+            std::cout << "[TRUNCATED after 20 matching lines]\n";
+    } else if (cursor < data.size() && line_no > MaxLines) {
+        std::cout << "[TRUNCATED after 80 lines]\n";
+    }
     return 0;
 }
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 3) {
+    const bool find_mode = argc == 5 && std::wstring_view(argv[1]) == L"--find";
+    if (!find_mode && argc != 3) {
         std::cerr << "Usage: nanshe-local-read ALLOWED_ROOT RELATIVE_TEXT_FILE\n"
+                  << "   or: nanshe-local-read --find ALLOWED_ROOT RELATIVE_TEXT_FILE LITERAL\n"
                   << "Requires an explicitly selected root; strictly read-only.\n";
         return 2;
     }
-    const int status = read_excerpt(argv[1], argv[2]);
+    const std::wstring query = find_mode ? argv[4] : L"";
+    const int status = find_mode
+        ? read_excerpt(argv[2], argv[3], &query)
+        : read_excerpt(argv[1], argv[2]);
     if (status != 0) {
         std::cerr << "[Nanshe READ] Rejected: invalid path, unavailable file, "
                      "outside allowlist, or non-text/oversized content (code="

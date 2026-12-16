@@ -28,6 +28,7 @@ if /I "%NANSHE_ACTION%"=="model-chat" goto :model_chat
 if /I "%NANSHE_ACTION%"=="model-loopback" goto :model_loopback
 if /I "%NANSHE_ACTION%"=="model-conversation" goto :model_conversation
 if /I "%NANSHE_ACTION%"=="read-file" goto :read_file
+if /I "%NANSHE_ACTION%"=="find-file" goto :find_file
 if /I "%NANSHE_ACTION%"=="replay-model" goto :replay_model
 if /I "%NANSHE_ACTION%"=="set-model" goto :set_model
 if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
@@ -55,6 +56,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo   model-loopback  One local CPU pipe exchange: model-loopback active_model [prompt]
  echo   model-conversation  Granite chat: model-conversation active_model [--replay FILE]
  echo   read-file   Explicit read-only excerpt: read-file "ALLOWED_ROOT" "relative.txt"
+ echo   find-file   Literal file search: find-file "ALLOWED_ROOT" "relative.txt" "text"
  echo   replay-model  Private logged Granite replay: replay-model active_model ^<--smoke^|"prompts.txt"^>
  echo   set-model  Store GGUF path privately outside Git: set-model "MODEL.gguf"
  echo   coverage   Not wired yet: fails explicitly rather than claiming coverage
@@ -412,6 +414,21 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  exit /b %ERRORLEVEL%
 
 
+
+:find_file
+ rem Same allowlisted HANDLE reader: case-sensitive one-file literal search.
+ if "%~2"=="" exit /b 2
+ if "%~3"=="" exit /b 2
+ if "%~4"=="" exit /b 2
+ if not "%~5"=="" exit /b 2
+ set "NANSHE_FIND_EXE=%NANSHE_MODEL_BUILD%\nanshe-local-read.exe"
+ if not exist "%NANSHE_FIND_EXE%" set "NANSHE_FIND_EXE=%NANSHE_BUILD%\nanshe-local-read.exe"
+ if not exist "%NANSHE_FIND_EXE%" (
+     echo [NANSHE] ERROR: Read-only executable not built; run sync-model.
+     exit /b 2
+ )
+ "%NANSHE_FIND_EXE%" --find "%~2" "%~3" "%~4"
+ exit /b %ERRORLEVEL%
 
 :read_file
  rem Operator-selected directory allowlist; no model or auto tools.
