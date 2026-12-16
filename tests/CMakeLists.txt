@@ -206,3 +206,10 @@ foreach(scenario IN ITEMS
         COMMAND nanshe_worker_contract_test "${scenario}")
     set_tests_properties("nanshe.worker.${scenario}" PROPERTIES TIMEOUT 10)
 endforeach()
+
+# Pure CMake ZIP/manifest/legacy organization contracts, no GGUF or network.
+add_test(NAME nanshe.evidence.archive_contract
+    COMMAND "${CMAKE_COMMAND}"
+        "-DNANSHE_SOURCE_DIR:PATH=${CMAKE_SOURCE_DIR}"
+        -P "${CMAKE_SOURCE_DIR}/tests/EvidenceArchiveContract.cmake")
+set_tests_properties(nanshe.evidence.archive_contract PROPERTIES TIMEOUT 30)
