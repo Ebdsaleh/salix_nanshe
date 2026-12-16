@@ -60,16 +60,21 @@ endif()
 if(WIN32)
     # Explicit operator-allowlisted local text reader, no model or tool broker.
     add_library(nanshe_local_read_core STATIC
-        src/platform/windows/NansheLocalReadCore.cpp)
+        src/platform/windows/NansheLocalReadCore.cpp
+        src/platform/windows/NansheRepoSearch.cpp)
     target_include_directories(nanshe_local_read_core PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_features(nanshe_local_read_core PUBLIC cxx_std_17)
     add_executable(nanshe-local-read
         src/platform/windows/NansheLocalReadMain.cpp)
     target_link_libraries(nanshe-local-read PRIVATE nanshe_local_read_core)
+    add_executable(nanshe-repo-search
+        src/platform/windows/NansheRepoSearchMain.cpp)
+    target_link_libraries(nanshe-repo-search PRIVATE nanshe_local_read_core)
     if(MSVC)
         target_compile_options(nanshe_local_read_core PRIVATE /W4 /WX)
         target_compile_options(nanshe-local-read PRIVATE /W4 /WX)
+        target_compile_options(nanshe-repo-search PRIVATE /W4 /WX)
     endif()
 endif()
 
