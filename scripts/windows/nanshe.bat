@@ -27,124 +27,7 @@ if /I "%NANSHE_ACTION%"=="set-cuda-root" goto :set_cuda_root
 if /I "%NANSHE_ACTION%"=="cuda-doctor" goto :cuda_doctor
 if /I "%NANSHE_ACTION%"=="model-cuda-full" goto :model_cuda_full
 if /I "%NANSHE_ACTION%"=="model-cuda-accept" goto :model_cuda_accept
-if /I "%NANSHE_ACTION%"=="model-probe" goto :set_cuda_root
- if "%~2"=="" (
-     echo [NANSHE] RED: Missing explicit CUDA toolkit root.
-     exit /b 2
- )
- where py >nul 2>&1
- if errorlevel 1 (
-     echo [NANSHE] RED: Python 3 launcher required for safe per-user CUDA storage.
-     exit /b 2
- )
- py -3 "%NANSHE_SCRIPT_DIR%nanshe_cuda_root.py" set "%~2"
- exit /b %ERRORLEVEL%
-
-:cuda_doctor
- where py >nul 2>&1
- if errorlevel 1 exit /b 2
- py -3 "%NANSHE_SCRIPT_DIR%nanshe_cuda_root.py" doctor
- exit /b %ERRORLEVEL%
-
-:model_cuda_full
- rem Deliberate, opt-in NVIDIA SM75 model build. CPU tree/cache stays untouched.
- call "%~f0" doctor
- if errorlevel 1 exit /b 1
- where py >nul 2>&1
- if errorlevel 1 (
-     echo [NANSHE] RED: Python 3 launcher needed for private toolkit selection.
-     exit /b 2
- )
- set "NANSHE_SELECTED_CUDA_ROOT="
- for /f "usebackq delims=" %%C in (`py -3 "%NANSHE_SCRIPT_DIR%nanshe_cuda_root.py" resolve`) do set "NANSHE_SELECTED_CUDA_ROOT=%%C"
- if not defined NANSHE_SELECTED_CUDA_ROOT (
-     echo [NANSHE] RED: CUDA compiler/toolkit unavailable or unsafe.
-     exit /b 2
- )
- if /I "%NANSHE_CUDA_MODEL_BUILD%"=="%NANSHE_MODEL_BUILD%" (
-     echo [NANSHE] RED: CUDA build directory must differ from CPU baseline.
-     exit /b 2
- )
- echo [NANSHE] CUDA TOOLKIT: "%NANSHE_SELECTED_CUDA_ROOT%"
- echo [NANSHE] CUDA SM: 75, GGML_CUDA=ON, build root "%NANSHE_CUDA_MODEL_BUILD%"
- "%NANSHE_SELECTED_CUDA_ROOT%\bin\nvcc.exe" --version
- if errorlevel 1 exit /b 2
- cmake -S "%NANSHE_ROOT%" -B "%NANSHE_CUDA_MODEL_BUILD%" -G Ninja -DCMAKE_BUILD_TYPE=%NANSHE_CONFIG% -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=ON -DNANSHE_BUILD_RUNTIME=OFF -DNANSHE_ENABLE_LLAMA=ON -DNANSHE_CUDA_BUILD=ON -DGGML_CUDA=ON -DGGML_NATIVE=OFF -DGGML_CUDA_CUB_3DOT2=OFF -DCMAKE_CUDA_ARCHITECTURES=75 "-DCUDAToolkit_ROOT:PATH=%NANSHE_SELECTED_CUDA_ROOT%" "-DCMAKE_CUDA_COMPILER:FILEPATH=%NANSHE_SELECTED_CUDA_ROOT%\bin\nvcc.exe"
- if errorlevel 1 (
-     echo [NANSHE] RED: isolated SM75 CUDA configuration failed; CPU cache unchanged.
-     exit /b 1
- )
- cmake --build "%NANSHE_CUDA_MODEL_BUILD%" --parallel %NANSHE_JOBS%
- if errorlevel 1 (
-     echo [NANSHE] RED: isolated SM75 CUDA compile/link failed.
-     exit /b 1
- )
- set "NANSHE_BUILD=%NANSHE_CUDA_MODEL_BUILD%"
- call "%~f0" tests
- exit /b %ERRORLEVEL%
-
-:model_cuda_accept
- rem ONE explicit owner-native gate; no implicit pull/model download/driver edit.
- if "%~2"=="" exit /b 2
- if "%~3"=="" exit /b 2
- if "%~4"=="" exit /b 2
- if "%~5"=="" exit /b 2
- call :begin_evidence
- if errorlevel 1 exit /b 3
- echo [NANSHE] CUDA acceptance run: %NANSHE_RUN_ID%
- echo [NANSHE] Running CUDA build, CPU regressions, real model turns and citations.
- call :model_cuda_accept_core "%~2" "%~3" "%~4" "%~5" >"%NANSHE_EVIDENCE_DIR%\console_output.txt" 2>&1
- set "NANSHE_RUN_RC=%ERRORLEVEL%"
- type "%NANSHE_EVIDENCE_DIR%\console_output.txt"
- set "NANSHE_OUTCOME=FAIL"
- if "%NANSHE_RUN_RC%"=="0" set "NANSHE_OUTCOME=PASS"
- call :publish_evidence
- if errorlevel 1 (
-     echo [NANSHE] RED: CUDA acceptance evidence archive failed; originals remain.
-     exit /b 3
- )
- exit /b %NANSHE_RUN_RC%
-
-:model_cuda_accept_core
- if not exist "%~1" (
-     echo [NANSHE] RED: Granite GGUF unavailable.
-     exit /b 2
- )
- if not exist "%~2" (
-     echo [NANSHE] RED: Qwen GGUF unavailable.
-     exit /b 2
- )
- if not exist "%~3\src\core\InferenceWorker.cpp" (
-     echo [NANSHE] RED: allowed source root must contain Nanshe C++ fixture.
-     exit /b 2
- )
- echo [NANSHE] CUDA CANDIDATE SOURCE:
- git -C "%NANSHE_ROOT%" log -1 --format="%%H"
- git -C "%NANSHE_ROOT%" status --short --branch
- echo [NANSHE] Building CUDA and executing full CUDA-tree CTests.
- call "%~f0" model-cuda-full
- if errorlevel 1 exit /b 1
- echo [NANSHE] Rechecking separate CPU baseline at same HEAD.
- call "%~f0" model-full
- if errorlevel 1 exit /b 1
- if not exist "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-pipe.exe" exit /b 2
- if not exist "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-acceptance-client.exe" exit /b 2
- mkdir "%NANSHE_EVIDENCE_DIR%\cuda-granite"
- if errorlevel 1 exit /b 3
- py -3 "%NANSHE_SCRIPT_DIR%nanshe_cuda_smoke.py" "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-pipe.exe" "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-acceptance-client.exe" granite "%~1" "%~3" "%~4" "%NANSHE_EVIDENCE_DIR%\cuda-granite"
- if errorlevel 1 exit /b 1
- mkdir "%NANSHE_EVIDENCE_DIR%\cuda-qwen4"
- if errorlevel 1 exit /b 3
- py -3 "%NANSHE_SCRIPT_DIR%nanshe_cuda_smoke.py" "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-pipe.exe" "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-acceptance-client.exe" qwen4 "%~2" "%~3" "%~4" "%NANSHE_EVIDENCE_DIR%\cuda-qwen4"
- if errorlevel 1 exit /b 1
- mkdir "%NANSHE_EVIDENCE_DIR%\cuda-cpu-fallback"
- if errorlevel 1 exit /b 3
- py -3 "%NANSHE_SCRIPT_DIR%nanshe_cuda_smoke.py" "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-pipe.exe" "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-acceptance-client.exe" granite "%~1" "%~3" 0 "%NANSHE_EVIDENCE_DIR%\cuda-cpu-fallback"
- if errorlevel 1 exit /b 1
- echo [NANSHE] PASS: combined CUDA/CPU CTests and real Granite/Qwen/CPU grounded probes.
- exit /b 0
-
-:model_probe
+if /I "%NANSHE_ACTION%"=="model-probe" goto :model_probe
 if /I "%NANSHE_ACTION%"=="model-chat" goto :model_chat
 if /I "%NANSHE_ACTION%"=="model-loopback" goto :model_loopback
 if /I "%NANSHE_ACTION%"=="model-conversation" goto :model_conversation
@@ -485,6 +368,123 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  set "NANSHE_BUILD=%NANSHE_MODEL_BUILD%"
  call "%~f0" tests
  exit /b %ERRORLEVEL%
+
+:set_cuda_root
+ if "%~2"=="" (
+     echo [NANSHE] RED: Missing explicit CUDA toolkit root.
+     exit /b 2
+ )
+ where py >nul 2>&1
+ if errorlevel 1 (
+     echo [NANSHE] RED: Python 3 launcher required for safe per-user CUDA storage.
+     exit /b 2
+ )
+ py -3 "%NANSHE_SCRIPT_DIR%nanshe_cuda_root.py" set "%~2"
+ exit /b %ERRORLEVEL%
+
+:cuda_doctor
+ where py >nul 2>&1
+ if errorlevel 1 exit /b 2
+ py -3 "%NANSHE_SCRIPT_DIR%nanshe_cuda_root.py" doctor
+ exit /b %ERRORLEVEL%
+
+:model_cuda_full
+ rem Deliberate, opt-in NVIDIA SM75 model build. CPU tree/cache stays untouched.
+ call "%~f0" doctor
+ if errorlevel 1 exit /b 1
+ where py >nul 2>&1
+ if errorlevel 1 (
+     echo [NANSHE] RED: Python 3 launcher needed for private toolkit selection.
+     exit /b 2
+ )
+ set "NANSHE_SELECTED_CUDA_ROOT="
+ for /f "usebackq delims=" %%C in (`py -3 "%NANSHE_SCRIPT_DIR%nanshe_cuda_root.py" resolve`) do set "NANSHE_SELECTED_CUDA_ROOT=%%C"
+ if not defined NANSHE_SELECTED_CUDA_ROOT (
+     echo [NANSHE] RED: CUDA compiler/toolkit unavailable or unsafe.
+     exit /b 2
+ )
+ if /I "%NANSHE_CUDA_MODEL_BUILD%"=="%NANSHE_MODEL_BUILD%" (
+     echo [NANSHE] RED: CUDA build directory must differ from CPU baseline.
+     exit /b 2
+ )
+ echo [NANSHE] CUDA TOOLKIT: "%NANSHE_SELECTED_CUDA_ROOT%"
+ echo [NANSHE] CUDA SM: 75, GGML_CUDA=ON, build root "%NANSHE_CUDA_MODEL_BUILD%"
+ "%NANSHE_SELECTED_CUDA_ROOT%\bin\nvcc.exe" --version
+ if errorlevel 1 exit /b 2
+ cmake -S "%NANSHE_ROOT%" -B "%NANSHE_CUDA_MODEL_BUILD%" -G Ninja -DCMAKE_BUILD_TYPE=%NANSHE_CONFIG% -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=ON -DNANSHE_BUILD_RUNTIME=OFF -DNANSHE_ENABLE_LLAMA=ON -DNANSHE_CUDA_BUILD=ON -DGGML_CUDA=ON -DGGML_NATIVE=OFF -DGGML_CUDA_CUB_3DOT2=OFF -DCMAKE_CUDA_ARCHITECTURES=75 "-DCUDAToolkit_ROOT:PATH=%NANSHE_SELECTED_CUDA_ROOT%" "-DCMAKE_CUDA_COMPILER:FILEPATH=%NANSHE_SELECTED_CUDA_ROOT%\bin\nvcc.exe"
+ if errorlevel 1 (
+     echo [NANSHE] RED: isolated SM75 CUDA configuration failed; CPU cache unchanged.
+     exit /b 1
+ )
+ cmake --build "%NANSHE_CUDA_MODEL_BUILD%" --parallel %NANSHE_JOBS%
+ if errorlevel 1 (
+     echo [NANSHE] RED: isolated SM75 CUDA compile/link failed.
+     exit /b 1
+ )
+ set "NANSHE_BUILD=%NANSHE_CUDA_MODEL_BUILD%"
+ call "%~f0" tests
+ exit /b %ERRORLEVEL%
+
+:model_cuda_accept
+ rem ONE explicit owner-native gate; no implicit pull/model download/driver edit.
+ if "%~2"=="" exit /b 2
+ if "%~3"=="" exit /b 2
+ if "%~4"=="" exit /b 2
+ if "%~5"=="" exit /b 2
+ call :begin_evidence
+ if errorlevel 1 exit /b 3
+ echo [NANSHE] CUDA acceptance run: %NANSHE_RUN_ID%
+ echo [NANSHE] Running CUDA build, CPU regressions, real model turns and citations.
+ call :model_cuda_accept_core "%~2" "%~3" "%~4" "%~5" >"%NANSHE_EVIDENCE_DIR%\console_output.txt" 2>&1
+ set "NANSHE_RUN_RC=%ERRORLEVEL%"
+ type "%NANSHE_EVIDENCE_DIR%\console_output.txt"
+ set "NANSHE_OUTCOME=FAIL"
+ if "%NANSHE_RUN_RC%"=="0" set "NANSHE_OUTCOME=PASS"
+ call :publish_evidence
+ if errorlevel 1 (
+     echo [NANSHE] RED: CUDA acceptance evidence archive failed; originals remain.
+     exit /b 3
+ )
+ exit /b %NANSHE_RUN_RC%
+
+:model_cuda_accept_core
+ if not exist "%~1" (
+     echo [NANSHE] RED: Granite GGUF unavailable.
+     exit /b 2
+ )
+ if not exist "%~2" (
+     echo [NANSHE] RED: Qwen GGUF unavailable.
+     exit /b 2
+ )
+ if not exist "%~3\src\core\InferenceWorker.cpp" (
+     echo [NANSHE] RED: allowed source root must contain Nanshe C++ fixture.
+     exit /b 2
+ )
+ echo [NANSHE] CUDA CANDIDATE SOURCE:
+ git -C "%NANSHE_ROOT%" log -1 --format="%%H"
+ git -C "%NANSHE_ROOT%" status --short --branch
+ echo [NANSHE] Building CUDA and executing full CUDA-tree CTests.
+ call "%~f0" model-cuda-full
+ if errorlevel 1 exit /b 1
+ echo [NANSHE] Rechecking separate CPU baseline at same HEAD.
+ call "%~f0" model-full
+ if errorlevel 1 exit /b 1
+ if not exist "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-pipe.exe" exit /b 2
+ if not exist "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-acceptance-client.exe" exit /b 2
+ mkdir "%NANSHE_EVIDENCE_DIR%\cuda-granite"
+ if errorlevel 1 exit /b 3
+ py -3 "%NANSHE_SCRIPT_DIR%nanshe_cuda_smoke.py" "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-pipe.exe" "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-acceptance-client.exe" granite "%~1" "%~3" "%~4" "%NANSHE_EVIDENCE_DIR%\cuda-granite"
+ if errorlevel 1 exit /b 1
+ mkdir "%NANSHE_EVIDENCE_DIR%\cuda-qwen4"
+ if errorlevel 1 exit /b 3
+ py -3 "%NANSHE_SCRIPT_DIR%nanshe_cuda_smoke.py" "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-pipe.exe" "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-acceptance-client.exe" qwen4 "%~2" "%~3" "%~4" "%NANSHE_EVIDENCE_DIR%\cuda-qwen4"
+ if errorlevel 1 exit /b 1
+ mkdir "%NANSHE_EVIDENCE_DIR%\cuda-cpu-fallback"
+ if errorlevel 1 exit /b 3
+ py -3 "%NANSHE_SCRIPT_DIR%nanshe_cuda_smoke.py" "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-pipe.exe" "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-acceptance-client.exe" granite "%~1" "%~3" 0 "%NANSHE_EVIDENCE_DIR%\cuda-cpu-fallback"
+ if errorlevel 1 exit /b 1
+ echo [NANSHE] PASS: combined CUDA/CPU CTests and real Granite/Qwen/CPU grounded probes.
+ exit /b 0
 
 :model_probe
  if not exist "%NANSHE_MODEL_EXE%" (
