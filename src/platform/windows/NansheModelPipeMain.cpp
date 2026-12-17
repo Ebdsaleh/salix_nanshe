@@ -6,6 +6,7 @@
 #include <core/InferenceWorker.h>
 #include <engine/llama/Granite33TextChat.h>
 #include <engine/llama/GraniteConversationEngine.h>
+#include <engine/llama/GpuOffloadPolicy.h>
 #include <platform/windows/NansheGithubRead.h>
 #include <platform/windows/NansheLocalReadCore.h>
 #include <platform/windows/NansheRepoSearch.h>
@@ -26,6 +27,15 @@
 
 namespace {
 std::atomic<bool> stop_requested{false};
+bool parse_wide_gpu_layers(std::wstring_view value, int& output) {
+    if(value.empty() || value.size()>3) return false;
+    std::string ascii;
+    for(const wchar_t ch:value) {
+        if(ch<L'0'||ch>L'9') return false;
+        ascii.push_back(static_cast<char>(ch));
+    }
+    return nanshe::engine::llama::parse_gpu_layers(ascii,output);
+}
 bool choose_cpu_profile(std::wstring_view name,
                         nanshe::engine::llama::ConversationModelProfile& selected) {
     if (name==L"granite") {
@@ -332,11 +342,13 @@ int wmain(int argc,wchar_t** argv) {
     if(argc<2) {
         std::cerr<<"Usage: nanshe-model-pipe TRUSTED_MODEL.gguf "
                     "[--profile granite|qwen4] [--root EXPLICIT_LOCAL_ROOT] "
-                    "[--pipe LOCAL_NAME] [--once]\n";
+                    "[--pipe LOCAL_NAME] [--once] [--gpu-layers 0..128] "
+                    "[--allow-cpu-fallback]\n";
         return 2;
     }
     std::wstring root,pipe=nanshe::platform::windows::DefaultPipeName;
-    bool once=false, profile_specified=false;
+    bool once=false, profile_specified=false, explicit_layers=false;
+    nanshe::engine::llama::GpuOffloadPolicy offload{};
     auto profile=nanshe::engine::llama::ConversationModelProfile::Granite33;
     unsigned max_requests=0; // Zero means foreground until explicit Ctrl+C.
     for(int i=2;i<argc;++i) {
@@ -348,6 +360,15 @@ int wmain(int argc,wchar_t** argv) {
             if(profile_specified || !choose_cpu_profile(argv[++i],profile))
                 return 2;
             profile_specified=true;
+        }
+        else if(a==L"--gpu-layers" && i+1<argc) {
+            if(explicit_layers || !parse_wide_gpu_layers(argv[++i],offload.layers))
+                return 2;
+            explicit_layers=true;
+        }
+        else if(a==L"--allow-cpu-fallback") {
+            if(offload.allow_cpu_fallback) return 2;
+            offload.allow_cpu_fallback=true;
         }
         else if(a==L"--max-requests" && i+1<argc) {
             const std::wstring count(argv[++i]);
@@ -368,15 +389,34 @@ int wmain(int argc,wchar_t** argv) {
         std::cerr<<"[Nanshe] --once and --max-requests are exclusive.\n";
         return 2;
     }
+    // The GUI-owned child inherits the explicitly configured environment
+    // from the operator's VCCC process. CLI arguments win over that value.
+    // Empty, malformed and out-of-range selections fail CLOSED.
+    if(!explicit_layers) {
+        wchar_t value[16]{};
+        SetLastError(ERROR_SUCCESS);
+        const DWORD count=GetEnvironmentVariableW(L"NANSHE_GPU_LAYERS",value,16);
+        if(count>=16 || (count==0 && GetLastError()!=ERROR_ENVVAR_NOT_FOUND))
+            return 2;
+        if(count>0 && !parse_wide_gpu_layers(
+                std::wstring_view(value,count),offload.layers))return 2;
+    }
+    if(!nanshe::engine::llama::valid_gpu_policy(offload))return 2;
     std::string path;
     if(!to_utf8(argv[1],path))return 2;
-    auto engine=std::make_unique<nanshe::engine::llama::GraniteConversationEngine>(profile);
-    std::cout<<"[Nanshe] Explicit foreground local CPU model pipe. No service. "
+    auto engine=std::make_unique<nanshe::engine::llama::GraniteConversationEngine>(
+        profile,offload);
+    std::cout<<"[Nanshe] Explicit local model pipe. No service. "
                 "Profile="<<(profile==nanshe::engine::llama::ConversationModelProfile::Qwen4
-                      ? "qwen4" : "granite")<<"\n";
+                      ? "qwen4" : "granite")
+                <<" gpu_layers="<<offload.layers
+                <<" cpu_fallback="<<(offload.allow_cpu_fallback ? "allowed" : "strict")
+                <<"\n";
     if(!engine->load_model_asset(path)) {
-        std::cerr<<"[Nanshe] Trusted GGUF load failed.\n";return 3;
+        std::cerr<<"[Nanshe] Trusted GGUF load failed. "
+                 <<engine->backend_diagnostics()<<"\n";return 3;
     }
+    std::cout<<"[Nanshe] "<<engine->backend_diagnostics()<<"\n"<<std::flush;
     nanshe::core::InferenceWorker worker(std::move(engine),1,1024);
     WorkerPipeEngine proxy(worker,std::move(root));
     nanshe::platform::windows::NamedPipeServer server(proxy);
