@@ -403,9 +403,20 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
      echo [NANSHE] RED: CUDA compiler/toolkit unavailable or unsafe.
      exit /b 2
  )
- if /I "%NANSHE_CUDA_MODEL_BUILD%"=="%NANSHE_MODEL_BUILD%" (
-     echo [NANSHE] RED: CUDA build directory must differ from CPU baseline.
+ rem Canonicalise even non-existent output names; reject .. aliases to CPU.
+ for %%B in ("%NANSHE_MODEL_BUILD%") do set "NANSHE_CPU_MODEL_CANON=%%~fB"
+ for %%B in ("%NANSHE_CUDA_MODEL_BUILD%") do set "NANSHE_CUDA_MODEL_CANON=%%~fB"
+ if /I "%NANSHE_CUDA_MODEL_CANON%"=="%NANSHE_CPU_MODEL_CANON%" (
+     echo [NANSHE] RED: CUDA output aliases accepted CPU model build tree.
      exit /b 2
+ )
+ rem Never reconfigure an existing CPU/non-CUDA cache into a CUDA cache.
+ if exist "%NANSHE_CUDA_MODEL_BUILD%\CMakeCache.txt" (
+     findstr /C:"NANSHE_CUDA_BUILD:BOOL=ON" "%NANSHE_CUDA_MODEL_BUILD%\CMakeCache.txt" >nul
+     if errorlevel 1 (
+         echo [NANSHE] RED: selected CUDA output already contains a non-CUDA/unknown cache.
+         exit /b 2
+     )
  )
  echo [NANSHE] CUDA TOOLKIT: "%NANSHE_SELECTED_CUDA_ROOT%"
  echo [NANSHE] CUDA SM: 75, GGML_CUDA=ON, build root "%NANSHE_CUDA_MODEL_BUILD%"
