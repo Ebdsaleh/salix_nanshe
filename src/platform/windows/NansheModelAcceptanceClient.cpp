@@ -6,6 +6,7 @@
 #include <transport/FrameProtocol.h>
 #include <iostream>
 #include <string>
+#include <utility>
 
 namespace {
 bool encode_utf8(const std::wstring& wide, std::string& out) {
