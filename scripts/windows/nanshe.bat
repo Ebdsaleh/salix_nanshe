@@ -23,7 +23,66 @@ if /I "%NANSHE_ACTION%"=="demo" goto :demo
 if /I "%NANSHE_ACTION%"=="run" goto :run
 if /I "%NANSHE_ACTION%"=="client" goto :client
 if /I "%NANSHE_ACTION%"=="model-full" goto :model_full
-if /I "%NANSHE_ACTION%"=="model-probe" goto :model_probe
+if /I "%NANSHE_ACTION%"=="set-cuda-root" goto :set_cuda_root
+if /I "%NANSHE_ACTION%"=="cuda-doctor" goto :cuda_doctor
+if /I "%NANSHE_ACTION%"=="model-cuda-full" goto :model_cuda_full
+if /I "%NANSHE_ACTION%"=="model-probe" goto :set_cuda_root
+ if "%~2"=="" (
+     echo [NANSHE] RED: Missing explicit CUDA toolkit root.
+     exit /b 2
+ )
+ where py >nul 2>&1
+ if errorlevel 1 (
+     echo [NANSHE] RED: Python 3 launcher required for safe per-user CUDA storage.
+     exit /b 2
+ )
+ py -3 "%NANSHE_SCRIPT_DIR%nanshe_cuda_root.py" set "%~2"
+ exit /b %ERRORLEVEL%
+
+:cuda_doctor
+ where py >nul 2>&1
+ if errorlevel 1 exit /b 2
+ py -3 "%NANSHE_SCRIPT_DIR%nanshe_cuda_root.py" doctor
+ exit /b %ERRORLEVEL%
+
+:model_cuda_full
+ rem Deliberate, opt-in NVIDIA SM75 model build. CPU tree/cache stays untouched.
+ call "%~f0" doctor
+ if errorlevel 1 exit /b 1
+ where py >nul 2>&1
+ if errorlevel 1 (
+     echo [NANSHE] RED: Python 3 launcher needed for private toolkit selection.
+     exit /b 2
+ )
+ set "NANSHE_SELECTED_CUDA_ROOT="
+ for /f "usebackq delims=" %%C in (`py -3 "%NANSHE_SCRIPT_DIR%nanshe_cuda_root.py" resolve`) do set "NANSHE_SELECTED_CUDA_ROOT=%%C"
+ if not defined NANSHE_SELECTED_CUDA_ROOT (
+     echo [NANSHE] RED: CUDA compiler/toolkit unavailable or unsafe.
+     exit /b 2
+ )
+ if /I "%NANSHE_CUDA_MODEL_BUILD%"=="%NANSHE_MODEL_BUILD%" (
+     echo [NANSHE] RED: CUDA build directory must differ from CPU baseline.
+     exit /b 2
+ )
+ echo [NANSHE] CUDA TOOLKIT: "%NANSHE_SELECTED_CUDA_ROOT%"
+ echo [NANSHE] CUDA SM: 75, GGML_CUDA=ON, build root "%NANSHE_CUDA_MODEL_BUILD%"
+ "%NANSHE_SELECTED_CUDA_ROOT%\bin\nvcc.exe" --version
+ if errorlevel 1 exit /b 2
+ cmake -S "%NANSHE_ROOT%" -B "%NANSHE_CUDA_MODEL_BUILD%" -G Ninja -DCMAKE_BUILD_TYPE=%NANSHE_CONFIG% -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=ON -DNANSHE_BUILD_RUNTIME=OFF -DNANSHE_ENABLE_LLAMA=ON -DNANSHE_CUDA_BUILD=ON -DGGML_CUDA=ON -DGGML_NATIVE=OFF -DGGML_CUDA_CUB_3DOT2=OFF -DCMAKE_CUDA_ARCHITECTURES=75 "-DCUDAToolkit_ROOT:PATH=%NANSHE_SELECTED_CUDA_ROOT%" "-DCMAKE_CUDA_COMPILER:FILEPATH=%NANSHE_SELECTED_CUDA_ROOT%\bin\nvcc.exe"
+ if errorlevel 1 (
+     echo [NANSHE] RED: isolated SM75 CUDA configuration failed; CPU cache unchanged.
+     exit /b 1
+ )
+ cmake --build "%NANSHE_CUDA_MODEL_BUILD%" --parallel %NANSHE_JOBS%
+ if errorlevel 1 (
+     echo [NANSHE] RED: isolated SM75 CUDA compile/link failed.
+     exit /b 1
+ )
+ set "NANSHE_BUILD=%NANSHE_CUDA_MODEL_BUILD%"
+ call "%~f0" tests
+ exit /b %ERRORLEVEL%
+
+:model_probe
 if /I "%NANSHE_ACTION%"=="model-chat" goto :model_chat
 if /I "%NANSHE_ACTION%"=="model-loopback" goto :model_loopback
 if /I "%NANSHE_ACTION%"=="model-conversation" goto :model_conversation
@@ -66,6 +125,9 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo   client     Connect an interactive DEV client (separate CMD)
  echo   run        Not available: model-backed Windows daemon still pending
  echo   model-full  Explicit CPU llama.cpp build plus all CTests in separate build dir
+ echo   set-cuda-root PRIVATE per-user toolkit root: set-cuda-root "C:\Tools\Nvidia\CUDA\v12.9"
+ echo   cuda-doctor Verify explicitly selected/private/discovered nvcc version
+ echo   model-cuda-full Separate SM75 CUDA build and all dynamically discovered CTests
  echo   model-probe Run single-turn GGUF completion: nanshe model-probe "MODEL.gguf" "prompt"
  echo   model-chat  Granite 3.3 text-only instruction probe: nanshe model-chat "MODEL.gguf" "prompt"
  echo   model-pipe Operator-started real CPU Granite named pipe: model-pipe active_model "SOURCE_ROOT"
