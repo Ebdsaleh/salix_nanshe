@@ -26,6 +26,7 @@ if /I "%NANSHE_ACTION%"=="model-full" goto :model_full
 if /I "%NANSHE_ACTION%"=="set-cuda-root" goto :set_cuda_root
 if /I "%NANSHE_ACTION%"=="cuda-doctor" goto :cuda_doctor
 if /I "%NANSHE_ACTION%"=="model-cuda-full" goto :model_cuda_full
+if /I "%NANSHE_ACTION%"=="model-cuda-accept" goto :model_cuda_accept
 if /I "%NANSHE_ACTION%"=="model-probe" goto :set_cuda_root
  if "%~2"=="" (
      echo [NANSHE] RED: Missing explicit CUDA toolkit root.
@@ -82,6 +83,67 @@ if /I "%NANSHE_ACTION%"=="model-probe" goto :set_cuda_root
  call "%~f0" tests
  exit /b %ERRORLEVEL%
 
+:model_cuda_accept
+ rem ONE explicit owner-native gate; no implicit pull/model download/driver edit.
+ if "%~2"=="" exit /b 2
+ if "%~3"=="" exit /b 2
+ if "%~4"=="" exit /b 2
+ if "%~5"=="" exit /b 2
+ call :begin_evidence
+ if errorlevel 1 exit /b 3
+ echo [NANSHE] CUDA acceptance run: %NANSHE_RUN_ID%
+ echo [NANSHE] Running CUDA build, CPU regressions, real model turns and citations.
+ call :model_cuda_accept_core "%~2" "%~3" "%~4" "%~5" >"%NANSHE_EVIDENCE_DIR%\console_output.txt" 2>&1
+ set "NANSHE_RUN_RC=%ERRORLEVEL%"
+ type "%NANSHE_EVIDENCE_DIR%\console_output.txt"
+ set "NANSHE_OUTCOME=FAIL"
+ if "%NANSHE_RUN_RC%"=="0" set "NANSHE_OUTCOME=PASS"
+ call :publish_evidence
+ if errorlevel 1 (
+     echo [NANSHE] RED: CUDA acceptance evidence archive failed; originals remain.
+     exit /b 3
+ )
+ exit /b %NANSHE_RUN_RC%
+
+:model_cuda_accept_core
+ if not exist "%~1" (
+     echo [NANSHE] RED: Granite GGUF unavailable.
+     exit /b 2
+ )
+ if not exist "%~2" (
+     echo [NANSHE] RED: Qwen GGUF unavailable.
+     exit /b 2
+ )
+ if not exist "%~3\src\core\InferenceWorker.cpp" (
+     echo [NANSHE] RED: allowed source root must contain Nanshe C++ fixture.
+     exit /b 2
+ )
+ echo [NANSHE] CUDA CANDIDATE SOURCE:
+ git -C "%NANSHE_ROOT%" log -1 --format="%%H"
+ git -C "%NANSHE_ROOT%" status --short --branch
+ echo [NANSHE] Building CUDA and executing full CUDA-tree CTests.
+ call "%~f0" model-cuda-full
+ if errorlevel 1 exit /b 1
+ echo [NANSHE] Rechecking separate CPU baseline at same HEAD.
+ call "%~f0" model-full
+ if errorlevel 1 exit /b 1
+ if not exist "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-pipe.exe" exit /b 2
+ if not exist "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-acceptance-client.exe" exit /b 2
+ mkdir "%NANSHE_EVIDENCE_DIR%\cuda-granite"
+ if errorlevel 1 exit /b 3
+ py -3 "%NANSHE_SCRIPT_DIR%nanshe_cuda_smoke.py" "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-pipe.exe" "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-acceptance-client.exe" granite "%~1" "%~3" "%~4" "%NANSHE_EVIDENCE_DIR%\cuda-granite"
+ if errorlevel 1 exit /b 1
+ mkdir "%NANSHE_EVIDENCE_DIR%\cuda-qwen4"
+ if errorlevel 1 exit /b 3
+ py -3 "%NANSHE_SCRIPT_DIR%nanshe_cuda_smoke.py" "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-pipe.exe" "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-acceptance-client.exe" qwen4 "%~2" "%~3" "%~4" "%NANSHE_EVIDENCE_DIR%\cuda-qwen4"
+ if errorlevel 1 exit /b 1
+ mkdir "%NANSHE_EVIDENCE_DIR%\cuda-cpu-fallback"
+ if errorlevel 1 exit /b 3
+ py -3 "%NANSHE_SCRIPT_DIR%nanshe_cuda_smoke.py" "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-pipe.exe" "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-acceptance-client.exe" granite "%~1" "%~3" 0 "%NANSHE_EVIDENCE_DIR%\cuda-cpu-fallback"
+ if errorlevel 1 exit /b 1
+ echo [NANSHE] PASS: combined CUDA/CPU CTests and real Granite/Qwen/CPU grounded probes.
+ exit /b 0
+
 :model_probe
 if /I "%NANSHE_ACTION%"=="model-chat" goto :model_chat
 if /I "%NANSHE_ACTION%"=="model-loopback" goto :model_loopback
@@ -128,6 +190,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo   set-cuda-root PRIVATE per-user toolkit root: set-cuda-root "C:\Tools\Nvidia\CUDA\v12.9"
  echo   cuda-doctor Verify explicitly selected/private/discovered nvcc version
  echo   model-cuda-full Separate SM75 CUDA build and all dynamically discovered CTests
+ echo   model-cuda-accept "GRANITE.gguf" "QWEN.gguf" "SOURCE_ROOT" "GPU_LAYERS"
  echo   model-probe Run single-turn GGUF completion: nanshe model-probe "MODEL.gguf" "prompt"
  echo   model-chat  Granite 3.3 text-only instruction probe: nanshe model-chat "MODEL.gguf" "prompt"
  echo   model-pipe Operator-started real CPU Granite named pipe: model-pipe active_model "SOURCE_ROOT"
