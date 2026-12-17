@@ -87,6 +87,8 @@ set "NANSHE_DAEMON_EXE=%NANSHE_BUILD%\src\daemon\nanshe-d.exe"
 set "NANSHE_CLIENT_EXE=%NANSHE_BUILD%\nanshe-win-client.exe"
 set "NANSHE_DEMO_EXE=%NANSHE_BUILD%\nanshe-dev-server.exe"
 if not defined NANSHE_MODEL_BUILD set "NANSHE_MODEL_BUILD=%NANSHE_ROOT%\out\win-x64-%NANSHE_CONFIG%-llama"
+rem Isolated opt-in toolkit build never reuses the accepted CPU model cache.
+if not defined NANSHE_CUDA_MODEL_BUILD set "NANSHE_CUDA_MODEL_BUILD=%NANSHE_ROOT%\out\win-x64-%NANSHE_CONFIG%-llama-cuda"
 set "NANSHE_MODEL_EXE=%NANSHE_MODEL_BUILD%\nanshe-model-probe.exe"
 set "NANSHE_MODEL_LOOPBACK_EXE=%NANSHE_MODEL_BUILD%\nanshe-model-loopback.exe"
 echo [NANSHE] Root:   "%NANSHE_ROOT%"
