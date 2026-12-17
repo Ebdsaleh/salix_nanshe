@@ -151,9 +151,15 @@ if(WIN32)
     target_link_libraries(nanshe-dev-server PRIVATE nanshe_windows_pipe)
     add_executable(nanshe-win-client src/platform/windows/NansheWinClientMain.cpp)
     target_link_libraries(nanshe-win-client PRIVATE nanshe_windows_pipe)
+    # Real model proof uses the same production NSH1 client with a longer
+    # bounded inference wait; no GPU/model dependency in this executable.
+    add_executable(nanshe-model-acceptance-client
+        src/platform/windows/NansheModelAcceptanceClient.cpp)
+    target_link_libraries(nanshe-model-acceptance-client PRIVATE nanshe_windows_pipe)
     if(MSVC)
         target_compile_options(nanshe-dev-server PRIVATE /W4 /WX)
         target_compile_options(nanshe-win-client PRIVATE /W4 /WX)
+        target_compile_options(nanshe-model-acceptance-client PRIVATE /W4 /WX)
     endif()
 endif()
 
@@ -319,6 +325,10 @@ if(NANSHE_ENABLE_LLAMA)
         if(BUILD_TESTING)
             add_test(NAME nanshe.model_pipe.cpu_profile_contract
                 COMMAND nanshe-model-pipe --self-test-profile)
+            add_test(NAME nanshe.model_pipe.gpu_policy_contract
+                COMMAND nanshe-model-pipe --self-test-gpu-policy)
+            set_tests_properties(nanshe.model_pipe.gpu_policy_contract
+                PROPERTIES TIMEOUT 10)
             set_tests_properties(nanshe.model_pipe.cpu_profile_contract
                 PROPERTIES TIMEOUT 10)
             add_test(NAME nanshe.model_pipe.synthetic_worker_contract

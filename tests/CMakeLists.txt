@@ -297,5 +297,17 @@ if(WIN32)
                 --self-test-watchdog)
         set_tests_properties(nanshe.chat_tools.partial_stdout_watchdog
             PROPERTIES TIMEOUT 15)
+        # Real GPU inference belongs to the operator acceptance packet, not CTest.
+        # These deterministic fixtures test only private config and log parsing.
+        add_test(NAME nanshe.cuda.private_config_contract
+            COMMAND "${NANSHE_PYTHON_LAUNCHER}" -3
+                "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/windows/nanshe_cuda_root.py"
+                --self-test)
+        add_test(NAME nanshe.cuda.smoke_parser_contract
+            COMMAND "${NANSHE_PYTHON_LAUNCHER}" -3
+                "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/windows/nanshe_cuda_smoke.py"
+                --self-test)
+        set_tests_properties(nanshe.cuda.private_config_contract
+            nanshe.cuda.smoke_parser_contract PROPERTIES TIMEOUT 20)
     endif()
 endif()
