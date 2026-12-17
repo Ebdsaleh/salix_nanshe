@@ -2,6 +2,7 @@
 #include <engine/llama/Granite33TextChat.h>
 #include <core/InferenceFailure.h>
 #include <stdexcept>
+#include <iostream>
 #include <utility>
 
 namespace nanshe::engine::llama {
@@ -43,6 +44,11 @@ std::string GraniteConversationEngine::predict_next_sequence(
         // A typed inference-result adapter is still future work.
         using Error = nanshe::core::InferenceFailure;
         using Code = nanshe::core::InferenceFailureCode;
+        // Only token counts/latency: never persist prompts, model replies,
+        // local path contents or retrieved evidence in backend metrics.
+        if (answer.compare(0, 7, "Error: ") != 0)
+            std::cerr << "[Nanshe] generation " << model_.last_generation_metrics()
+                      << '\n';
         if (answer.compare(0, 7, "Error: ") == 0) {
             // The original llama bridge reports strings rather than typed
             // outcomes. Classify only known fixed errors; expose NO payload.

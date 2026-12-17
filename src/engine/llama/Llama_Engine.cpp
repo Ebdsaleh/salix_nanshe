@@ -5,6 +5,8 @@
 #include <ggml-backend.h>
 
 #include <algorithm>
+#include <chrono>
+#include <iomanip>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -76,6 +78,9 @@ struct Llama_Engine::Pimpl {
     std::string gpu_device_name = "none";
     std::size_t gpu_free_bytes = 0;
     std::size_t gpu_total_bytes = 0;
+    std::size_t gpu_free_after_load_bytes = 0;
+    int generated_tokens = 0;
+    double generation_seconds = 0.0;
     int configured_layers = 0;
     int model_layers = 0;
     std::string load_status = "not_loaded";
@@ -106,8 +111,23 @@ std::string Llama_Engine::backend_diagnostics() const {
         << " cpu_fallback_used=" << (pimpl->cpu_fallback_used ? "yes" : "no")
         << " device_free_bytes=" << pimpl->gpu_free_bytes
         << " device_total_bytes=" << pimpl->gpu_total_bytes
+        << " device_free_after_load_bytes=" << pimpl->gpu_free_after_load_bytes
         << " actual_gpu_layers=UNVERIFIED"
         << " status=" << pimpl->load_status;
+    return out.str();
+}
+
+std::string Llama_Engine::last_generation_metrics() const {
+    std::ostringstream out;
+    out << "generated_tokens=" << pimpl->generated_tokens
+        << " decode_seconds=" << std::fixed << std::setprecision(3)
+        << pimpl->generation_seconds;
+    if (pimpl->generation_seconds > 0.0)
+        out << " generated_tokens_per_second=" << std::setprecision(2)
+            << (static_cast<double>(pimpl->generated_tokens) /
+                pimpl->generation_seconds);
+    else
+        out << " generated_tokens_per_second=unavailable";
     return out.str();
 }
 
@@ -120,6 +140,9 @@ bool Llama_Engine::load_model_asset(const std::string& asset_path) {
     pimpl->gpu_runtime_available = false;
     pimpl->gpu_device_name = "none";
     pimpl->gpu_free_bytes = pimpl->gpu_total_bytes = 0;
+    pimpl->gpu_free_after_load_bytes = 0;
+    pimpl->generated_tokens = 0;
+    pimpl->generation_seconds = 0.0;
     if (asset_path.empty() || !valid_gpu_policy(pimpl->gpu_policy))
         return false;
 
@@ -170,12 +193,22 @@ bool Llama_Engine::load_model_asset(const std::string& asset_path) {
 
     const bool attempt_gpu = requested > 0 && pimpl->gpu_runtime_available;
     if (try_load(attempt_gpu ? requested : 0)) {
+        if (gpu) {
+            std::size_t total_after=0;
+            ggml_backend_dev_memory(gpu, &pimpl->gpu_free_after_load_bytes,
+                                    &total_after);
+        }
         pimpl->cpu_fallback_used = requested > 0 && !attempt_gpu;
         pimpl->load_status = pimpl->cpu_fallback_used
             ? "cpu_fallback_gpu_unavailable" : (attempt_gpu ? "gpu_requested_loaded" : "cpu_loaded");
         return true;
     }
     if (attempt_gpu && pimpl->gpu_policy.allow_cpu_fallback && try_load(0)) {
+        if (gpu) {
+            std::size_t total_after=0;
+            ggml_backend_dev_memory(gpu, &pimpl->gpu_free_after_load_bytes,
+                                    &total_after);
+        }
         pimpl->cpu_fallback_used = true;
         pimpl->load_status = "cpu_fallback_after_gpu_load_failure";
         return true;
@@ -205,6 +238,8 @@ std::string Llama_Engine::predict_next_sequence(const std::string& input) {
 }
 
 std::string Llama_Engine::predict_impl(const std::string& input, bool parse_special) {
+    pimpl->generated_tokens = 0;
+    pimpl->generation_seconds = 0.0;
     if (!pimpl->context || !pimpl->vocab) return "Error: Engine not ready.";
     if (!chat::permissible_inference_prompt_bytes(input.size(), parse_special)) {
         return "Error: Formatted prompt is too large.";
@@ -265,6 +300,9 @@ std::string Llama_Engine::predict_impl(const std::string& input, bool parse_spec
     if (!sampler) return "Error: Sampler unavailable.";
 
     std::string result;
+    // Measure generated output, not prompt prefill. This is per-request wall
+    // time including token sampling/decode; no GPU-only speed attribution.
+    const auto decode_start=std::chrono::steady_clock::now();
     for (int32_t generated = 0; generated < MaxGeneratedTokens; ++generated) {
         const llama_token token = llama_sampler_sample(
             sampler.get(), pimpl->context, -1);
@@ -276,6 +314,7 @@ std::string Llama_Engine::predict_impl(const std::string& input, bool parse_spec
             return "Error: Response exceeds maximum size.";
         }
         result += piece;
+        ++pimpl->generated_tokens;
 
         if (generated + 1 == MaxGeneratedTokens) break;
         batch.value.n_tokens = 1;
@@ -288,6 +327,8 @@ std::string Llama_Engine::predict_impl(const std::string& input, bool parse_spec
             return "Error: Cannot decode next token.";
         }
     }
+    pimpl->generation_seconds = std::chrono::duration<double>(
+        std::chrono::steady_clock::now()-decode_start).count();
     return result;
 }
 

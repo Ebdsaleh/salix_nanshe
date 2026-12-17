@@ -20,6 +20,7 @@ namespace nanshe::engine::llama {
         // silently fall back to CPU unless the operator explicitly requested it.
         bool set_gpu_offload_policy(const GpuOffloadPolicy& selected) noexcept;
         std::string backend_diagnostics() const;
+        std::string last_generation_metrics() const;
         // IEngine Contract
         bool load_model_asset(const std::string& asset_path) override;
         void unload_model_asset() override;
