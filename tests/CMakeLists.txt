@@ -286,6 +286,13 @@ if(WIN32)
     set_tests_properties(nanshe.checkpoint.windows_storage PROPERTIES TIMEOUT 25)
 endif()
 
+# Source-contract regression for batch labels and isolated CUDA/CPU outputs.
+add_test(NAME nanshe.cuda.runner_contract
+    COMMAND "${CMAKE_COMMAND}"
+        "-DNANSHE_SOURCE_DIR:PATH=${CMAKE_SOURCE_DIR}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/CudaRunnerContract.cmake")
+set_tests_properties(nanshe.cuda.runner_contract PROPERTIES TIMEOUT 10)
+
 # CMake fail-closed negative tests: do not compile CUDA or load a GGUF.
 add_test(NAME nanshe.cuda.configure_rejection_contract
     COMMAND "${CMAKE_COMMAND}"
