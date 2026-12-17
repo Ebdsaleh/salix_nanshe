@@ -1,5 +1,15 @@
 # Salix Nanshe
 
+**Latest development direction (17 December 2026):** the existing
+`test` branch now carries an **opt-in CUDA acceleration source candidate**.
+See [CUDA Acceleration V1](docs/CUDA_ACCELERATION_V1.md) for private per-user
+toolkit selection, SM75 build isolation, bounded GPU layers, VCCC managed
+pipe interoperability and the consolidated real-model validation gate.
+The latest owner-accepted CPU baseline is **141/141 CTests at
+`fe263bad28c2d5bf3509dfcb9257a42f746734f0`**. Subsequent CUDA
+commits require their own CPU and NVIDIA-native checks; no GPU success is
+claimed here. The older chronology below is retained as historical context.
+
 Experimental C++17 local inference service and planned local-first chatbot/agent network.
 
 **Windows status (2026-12-16):** ERIDU accepted **137/137 CPU-model CTests**
