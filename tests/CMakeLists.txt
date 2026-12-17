@@ -286,6 +286,14 @@ if(WIN32)
     set_tests_properties(nanshe.checkpoint.windows_storage PROPERTIES TIMEOUT 25)
 endif()
 
+# CMake fail-closed negative tests: do not compile CUDA or load a GGUF.
+add_test(NAME nanshe.cuda.configure_rejection_contract
+    COMMAND "${CMAKE_COMMAND}"
+        "-DNANSHE_SOURCE_DIR:PATH=${CMAKE_SOURCE_DIR}"
+        "-DNANSHE_TEST_ROOT:PATH=${CMAKE_CURRENT_BINARY_DIR}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/CudaConfigureContract.cmake")
+set_tests_properties(nanshe.cuda.configure_rejection_contract PROPERTIES TIMEOUT 60)
+
 # Model-free real process kill/partial-output fixture; no GGUF or network.
 # Only register if the system Python launcher exists (ERIDU provides py -3).
 if(WIN32)
