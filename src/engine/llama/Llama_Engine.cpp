@@ -3,6 +3,10 @@
 #include <engine/llama/Granite33TextChat.h>
 #include <llama.h>
 #include <ggml-backend.h>
+// OpenBSD's pre-existing nanshe-d directly compiles this translation unit.
+#ifndef NANSHE_WITH_CUDA
+#define NANSHE_WITH_CUDA 0
+#endif
 
 #include <algorithm>
 #include <chrono>

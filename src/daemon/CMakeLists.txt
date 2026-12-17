@@ -11,6 +11,7 @@ add_executable(nanshe-d
 
 target_link_libraries(nanshe-d PRIVATE
     nanshe_core
+    nanshe_gpu_policy
     llama
     util
 )
