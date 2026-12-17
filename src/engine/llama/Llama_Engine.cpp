@@ -115,8 +115,14 @@ std::string Llama_Engine::backend_diagnostics() const {
         << " cpu_fallback_used=" << (pimpl->cpu_fallback_used ? "yes" : "no")
         << " device_free_bytes=" << pimpl->gpu_free_bytes
         << " device_total_bytes=" << pimpl->gpu_total_bytes
-        << " device_free_after_load_bytes=" << pimpl->gpu_free_after_load_bytes
-        << " actual_gpu_layers=UNVERIFIED"
+        << " device_free_after_load_bytes=" << pimpl->gpu_free_after_load_bytes;
+    if (pimpl->gpu_runtime_available && pimpl->gpu_free_after_load_bytes > 0 &&
+        pimpl->gpu_free_after_load_bytes <= pimpl->gpu_free_bytes)
+        out << " observed_device_free_delta_bytes="
+            << (pimpl->gpu_free_bytes - pimpl->gpu_free_after_load_bytes);
+    else
+        out << " observed_device_free_delta_bytes=unavailable";
+    out << " actual_gpu_layers=UNVERIFIED"
         << " status=" << pimpl->load_status;
     return out.str();
 }
