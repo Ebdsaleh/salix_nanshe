@@ -3,6 +3,8 @@
 #define SALIX_NANSHE_LLAMA_ENGINE_H
 
 #include <core/IEngine.h>
+#include <engine/llama/GpuOffloadPolicy.h>
+#include <string>
 #include <memory>
 #include <vector>
 #include <core/ConversationHistory.h>
@@ -14,6 +16,10 @@ namespace nanshe::engine::llama {
         Llama_Engine();
         ~Llama_Engine() override;
 
+        // Configure before load. A failed or unsupported GPU request does not
+        // silently fall back to CPU unless the operator explicitly requested it.
+        bool set_gpu_offload_policy(const GpuOffloadPolicy& selected) noexcept;
+        std::string backend_diagnostics() const;
         // IEngine Contract
         bool load_model_asset(const std::string& asset_path) override;
         void unload_model_asset() override;

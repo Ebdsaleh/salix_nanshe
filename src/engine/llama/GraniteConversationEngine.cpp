@@ -7,9 +7,15 @@
 namespace nanshe::engine::llama {
 
 GraniteConversationEngine::GraniteConversationEngine(
-    ConversationModelProfile profile)
+    ConversationModelProfile profile, GpuOffloadPolicy offload)
     : profile_(profile),
-      history_(nanshe::core::ConversationHistory::Limits{4, 1024, 4096}) {}
+      history_(nanshe::core::ConversationHistory::Limits{4, 1024, 4096}) {
+    if (!model_.set_gpu_offload_policy(offload))
+        throw std::invalid_argument("Invalid GPU offload policy");
+}
+std::string GraniteConversationEngine::backend_diagnostics() const {
+    return model_.backend_diagnostics();
+}
 
 bool GraniteConversationEngine::load_model_asset(const std::string& path) {
     history_.clear();

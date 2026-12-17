@@ -2,12 +2,14 @@
 #include <engine/llama/Llama_Engine.h>
 #include <engine/llama/Granite33TextChat.h>
 #include <llama.h>
+#include <ggml-backend.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -67,6 +69,16 @@ struct Llama_Engine::Pimpl {
     llama_model* model = nullptr;
     llama_context* context = nullptr;
     const llama_vocab* vocab = nullptr;
+    GpuOffloadPolicy gpu_policy{};
+    bool cpu_fallback_used = false;
+    bool cuda_compiled = NANSHE_WITH_CUDA != 0;
+    bool gpu_runtime_available = false;
+    std::string gpu_device_name = "none";
+    std::size_t gpu_free_bytes = 0;
+    std::size_t gpu_total_bytes = 0;
+    int configured_layers = 0;
+    int model_layers = 0;
+    std::string load_status = "not_loaded";
 };
 
 Llama_Engine::Llama_Engine() : pimpl(std::make_unique<Pimpl>()) {
@@ -77,32 +89,100 @@ Llama_Engine::~Llama_Engine() {
     unload_model_asset();
 }
 
+bool Llama_Engine::set_gpu_offload_policy(const GpuOffloadPolicy& selected) noexcept {
+    if (!valid_gpu_policy(selected) || pimpl->model) return false;
+    pimpl->gpu_policy = selected;
+    return true;
+}
+
+std::string Llama_Engine::backend_diagnostics() const {
+    std::ostringstream out;
+    out << "cuda_compiled=" << (pimpl->cuda_compiled ? "yes" : "no")
+        << " gpu_runtime_available=" << (pimpl->gpu_runtime_available ? "yes" : "no")
+        << " gpu_device=" << pimpl->gpu_device_name
+        << " requested_gpu_layers=" << pimpl->gpu_policy.layers
+        << " configured_gpu_layers=" << pimpl->configured_layers
+        << " model_layers=" << pimpl->model_layers
+        << " cpu_fallback_used=" << (pimpl->cpu_fallback_used ? "yes" : "no")
+        << " device_free_bytes=" << pimpl->gpu_free_bytes
+        << " device_total_bytes=" << pimpl->gpu_total_bytes
+        << " actual_gpu_layers=UNVERIFIED"
+        << " status=" << pimpl->load_status;
+    return out.str();
+}
+
 bool Llama_Engine::load_model_asset(const std::string& asset_path) {
     unload_model_asset();
-    if (asset_path.empty()) return false;
+    pimpl->load_status = "invalid_model_path";
+    pimpl->cpu_fallback_used = false;
+    pimpl->configured_layers = 0;
+    pimpl->model_layers = 0;
+    pimpl->gpu_runtime_available = false;
+    pimpl->gpu_device_name = "none";
+    pimpl->gpu_free_bytes = pimpl->gpu_total_bytes = 0;
+    if (asset_path.empty() || !valid_gpu_policy(pimpl->gpu_policy))
+        return false;
 
-    llama_model_params model_params = llama_model_default_params();
-    model_params.n_gpu_layers = 0; // First native gate: CPU only, no CUDA fallback ambiguity.
-    pimpl->model = llama_model_load_from_file(asset_path.c_str(), model_params);
-    if (!pimpl->model) return false;
-
-    pimpl->vocab = llama_model_get_vocab(pimpl->model);
-    if (!pimpl->vocab) {
-        unload_model_asset();
+    const bool gpu_supported = pimpl->cuda_compiled && llama_supports_gpu_offload();
+    // An available GPU backend is necessary but NOT evidence of actual
+    // offloaded model layers; rely on llama.cpp's native per-layer logs.
+    ggml_backend_dev_t gpu = gpu_supported
+        ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)
+        : nullptr;
+    if (gpu) {
+        pimpl->gpu_runtime_available = true;
+        const char* device_name = ggml_backend_dev_name(gpu);
+        if (device_name) pimpl->gpu_device_name = device_name;
+        ggml_backend_dev_memory(gpu, &pimpl->gpu_free_bytes,
+                                &pimpl->gpu_total_bytes);
+    }
+    const int requested = pimpl->gpu_policy.layers;
+    if (requested > 0 && !pimpl->gpu_runtime_available &&
+        !pimpl->gpu_policy.allow_cpu_fallback) {
+        pimpl->load_status = "gpu_backend_unavailable_strict";
         return false;
     }
 
-    llama_context_params context_params = llama_context_default_params();
-    context_params.n_ctx = ContextTokens;
-    context_params.n_batch = BatchTokens;
-    context_params.n_ubatch = BatchTokens;
-    context_params.n_threads = 4;
-    pimpl->context = llama_init_from_model(pimpl->model, context_params);
-    if (!pimpl->context) {
-        unload_model_asset();
-        return false;
+    const auto try_load = [this, &asset_path](int layers) -> bool {
+        llama_model_params model_params = llama_model_default_params();
+        model_params.n_gpu_layers = layers;
+        pimpl->model = llama_model_load_from_file(asset_path.c_str(), model_params);
+        if (!pimpl->model) return false;
+        pimpl->vocab = llama_model_get_vocab(pimpl->model);
+        if (!pimpl->vocab) {
+            unload_model_asset();
+            return false;
+        }
+        llama_context_params context_params = llama_context_default_params();
+        context_params.n_ctx = ContextTokens;
+        context_params.n_batch = BatchTokens;
+        context_params.n_ubatch = BatchTokens;
+        context_params.n_threads = 4;
+        pimpl->context = llama_init_from_model(pimpl->model, context_params);
+        if (!pimpl->context) {
+            unload_model_asset();
+            return false;
+        }
+        pimpl->configured_layers = layers;
+        pimpl->model_layers = llama_model_n_layer(pimpl->model);
+        return true;
+    };
+
+    const bool attempt_gpu = requested > 0 && pimpl->gpu_runtime_available;
+    if (try_load(attempt_gpu ? requested : 0)) {
+        pimpl->cpu_fallback_used = requested > 0 && !attempt_gpu;
+        pimpl->load_status = pimpl->cpu_fallback_used
+            ? "cpu_fallback_gpu_unavailable" : (attempt_gpu ? "gpu_requested_loaded" : "cpu_loaded");
+        return true;
     }
-    return true;
+    if (attempt_gpu && pimpl->gpu_policy.allow_cpu_fallback && try_load(0)) {
+        pimpl->cpu_fallback_used = true;
+        pimpl->load_status = "cpu_fallback_after_gpu_load_failure";
+        return true;
+    }
+    pimpl->load_status = attempt_gpu ? "gpu_model_or_context_load_failed"
+                                    : "cpu_model_or_context_load_failed";
+    return false;
 }
 
 void Llama_Engine::unload_model_asset() {
