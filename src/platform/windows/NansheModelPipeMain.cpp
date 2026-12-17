@@ -327,6 +327,23 @@ int contract_test() {
 int wmain(int argc,wchar_t** argv) {
     if(argc==2&&std::wstring_view(argv[1])==L"--self-test")
         return contract_test();
+    if(argc==2&&std::wstring_view(argv[1])==L"--self-test-gpu-policy") {
+        int count=99;
+        if(!nanshe::engine::llama::parse_gpu_layers("0",count) || count!=0 ||
+           !nanshe::engine::llama::parse_gpu_layers("128",count) || count!=128 ||
+           nanshe::engine::llama::parse_gpu_layers("129",count) || count!=128 ||
+           nanshe::engine::llama::valid_gpu_policy({0,true}) ||
+           !nanshe::engine::llama::valid_gpu_policy({12,false}))return 5;
+        // Synthetic policy-only construction; never attempts GGUF or CUDA.
+        nanshe::engine::llama::GraniteConversationEngine engine(
+            nanshe::engine::llama::ConversationModelProfile::Qwen4,{12,true});
+        const auto diag=engine.backend_diagnostics();
+        if(diag.find("requested_gpu_layers=12")==std::string::npos ||
+           diag.find("actual_gpu_layers=UNVERIFIED")==std::string::npos)
+            return 6;
+        std::cout<<"PASS: bounded model-pipe GPU selection and truthful unavailable telemetry\n";
+        return 0;
+    }
     if(argc==2&&std::wstring_view(argv[1])==L"--self-test-profile") {
         nanshe::engine::llama::ConversationModelProfile selected{};
         if(!choose_cpu_profile(L"granite",selected) ||
