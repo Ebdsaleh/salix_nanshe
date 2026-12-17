@@ -28,7 +28,7 @@ foreach(pair IN ITEMS
     string(FIND "${runner}" "\n:${label}\n" actual)
     string(FIND "${runner}" "\n:${label}\n" last REVERSE)
     if(found LESS 0 OR actual LESS cpu_label OR
-       found GREATER help_label OR actual NOT EQUAL last)
+       found GREATER help_label OR (NOT actual EQUAL last))
         message(FATAL_ERROR "Unsafe CUDA CMD dispatch/label for ${command}")
     endif()
 endforeach()
