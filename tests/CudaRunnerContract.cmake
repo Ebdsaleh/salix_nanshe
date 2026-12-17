@@ -36,6 +36,9 @@ foreach(required IN ITEMS
     "nanshe_cuda_root.py"
     "nanshe_cuda_smoke.py"
     "model_cuda_accept_core"
+    "NANSHE_CUDA_MODEL_CANON"
+    "NANSHE_CPU_MODEL_CANON"
+    "NANSHE_CUDA_BUILD:BOOL=ON"
     "call \"%~f0\" model-full"
     "call \"%~f0\" model-cuda-full")
     string(FIND "${runner}" "${required}" found)
