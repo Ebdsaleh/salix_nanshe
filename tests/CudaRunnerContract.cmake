@@ -4,6 +4,10 @@ if(NOT DEFINED NANSHE_SOURCE_DIR)
 endif()
 file(READ "${NANSHE_SOURCE_DIR}/scripts/windows/nanshe.bat" runner)
 file(READ "${NANSHE_SOURCE_DIR}/scripts/windows/prepare-nanshe.bat" prepare)
+# Windows Git checkouts may use CRLF: normalise only the in-memory
+# test input, never rewrite the tracked batch files.
+string(REPLACE "\r\n" "\n" runner "${runner}")
+string(REPLACE "\r\n" "\n" prepare "${prepare}")
 
 string(FIND "${runner}" "\n:help\n" help_label)
 string(FIND "${runner}" "\n:model_full\n" cpu_label)
