@@ -171,9 +171,45 @@ if(CMAKE_SYSTEM_NAME STREQUAL "OpenBSD")
 endif()
 option(NANSHE_BUILD_RUNTIME "Build the existing OpenBSD daemon and CLI" ${_nanshe_runtime_default})
 
+# Portable offload policy is built/tested in BOTH CPU and CUDA configurations.
+# No GGUF, GPU, CUDA headers or Windows SDK are needed for these tests.
+add_library(nanshe_gpu_policy STATIC src/engine/llama/GpuOffloadPolicy.cpp)
+target_include_directories(nanshe_gpu_policy PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_features(nanshe_gpu_policy PUBLIC cxx_std_17)
+if(MSVC)
+    target_compile_options(nanshe_gpu_policy PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_gpu_policy PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+if(BUILD_TESTING)
+    add_executable(nanshe_gpu_policy_test tests/GpuOffloadPolicy.test.cpp)
+    target_link_libraries(nanshe_gpu_policy_test PRIVATE nanshe_gpu_policy)
+    foreach(scenario IN ITEMS
+        cpu_zero one_layer max_layers leading_zero over_max four_digits
+        negative plus empty spaces junk cpu_policy cpu_fallback_reject
+        gpu_strict gpu_fallback invalid_negative_policy invalid_oversize_policy)
+        add_test(NAME "nanshe.gpu_policy.${scenario}"
+            COMMAND nanshe_gpu_policy_test "${scenario}")
+    endforeach()
+endif()
+
 # Explicitly opt in to the substantial llama.cpp build on Windows.
-# This option is OFF for ordinary transport/core builds and requires no model.
-option(NANSHE_ENABLE_LLAMA "Build optional local CPU GGUF probe" OFF)
+# CPU (existing) and CUDA (new) are separate build directories and cache policies.
+option(NANSHE_ENABLE_LLAMA "Build optional local GGUF probe" OFF)
+option(NANSHE_CUDA_BUILD "Explicit CUDA toolkit + SM75 model build" OFF)
+if(NANSHE_CUDA_BUILD)
+    if(NOT WIN32 OR NOT NANSHE_ENABLE_LLAMA OR NOT GGML_CUDA)
+        message(FATAL_ERROR "NANSHE_CUDA_BUILD requires Windows, NANSHE_ENABLE_LLAMA=ON and GGML_CUDA=ON")
+    endif()
+    if(NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "75")
+        message(FATAL_ERROR "Nanshe CUDA ERIDU build requires CMAKE_CUDA_ARCHITECTURES=75")
+    endif()
+    if(NOT DEFINED CUDAToolkit_ROOT OR NOT EXISTS "${CUDAToolkit_ROOT}/bin/nvcc.exe")
+        message(FATAL_ERROR "Explicit valid CUDAToolkit_ROOT/bin/nvcc.exe required")
+    endif()
+    # The pinned ggml optional CCCL download must stay disabled (offline builds).
+    set(GGML_CUDA_CUB_3DOT2 OFF CACHE BOOL "Disable optional external CCCL fetch" FORCE)
+endif()
 
 if(NANSHE_BUILD_RUNTIME AND NOT CMAKE_SYSTEM_NAME STREQUAL "OpenBSD")
     message(FATAL_ERROR
@@ -207,7 +243,12 @@ if(NANSHE_ENABLE_LLAMA)
         "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_features(nanshe_llama_engine PUBLIC cxx_std_17)
     target_link_libraries(nanshe_llama_engine PUBLIC nanshe_core
-        PRIVATE llama nanshe_granite_text_chat)
+        PRIVATE llama nanshe_granite_text_chat nanshe_gpu_policy)
+    if(NANSHE_CUDA_BUILD)
+        target_compile_definitions(nanshe_llama_engine PUBLIC NANSHE_WITH_CUDA=1)
+    else()
+        target_compile_definitions(nanshe_llama_engine PUBLIC NANSHE_WITH_CUDA=0)
+    endif()
     if(MSVC)
         target_compile_options(nanshe_llama_engine PRIVATE /W4 /WX)
     endif()
@@ -324,3 +365,4 @@ endif()
 message(STATUS "Nanshe runtime enabled: ${NANSHE_BUILD_RUNTIME}")
 message(STATUS "Nanshe CTest enabled: ${BUILD_TESTING}")
 message(STATUS "Nanshe optional llama.cpp probe: ${NANSHE_ENABLE_LLAMA}")
+message(STATUS "Nanshe explicit CUDA model build: ${NANSHE_CUDA_BUILD}")
