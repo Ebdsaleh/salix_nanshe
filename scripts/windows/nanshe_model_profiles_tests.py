@@ -268,5 +268,55 @@ class ModelProfileTests(unittest.TestCase):
                 profiles.preflight(None, None, str(root), "12", self.env)
 
 
+    def test_cmd_child_invocation_is_argument_quoted_not_s_stripped(self):
+        from types import SimpleNamespace
+        root = self.base / "Nanshe Checkout With Spaces" / "研究"
+        runner = root / "scripts" / "windows" / "nanshe.bat"
+        runner.parent.mkdir(parents=True)
+        runner.write_text("@echo off", encoding="utf-8")
+        with patch.object(profiles.subprocess, "run",
+                          return_value=SimpleNamespace(returncode=0)) as launch:
+            profiles._run_batch(runner, "model-cuda-full", root)
+        argv = launch.call_args.args[0]
+        self.assertEqual(argv, ["cmd.exe", "/d", "/c", "call",
+                                str(runner), "model-cuda-full"])
+        self.assertNotIn("/s", argv)
+        cmdline = profiles.subprocess.list2cmdline(argv)
+        self.assertIn('"' + str(runner) + '"', cmdline)
+        self.assertEqual(launch.call_args.kwargs["cwd"], str(root))
+
+    def test_cmd_launcher_rejects_unsafe_checkout_and_action(self):
+        root = self.base / "unsafe&checkout"
+        runner = root / "scripts" / "windows" / "nanshe.bat"
+        with patch.object(profiles.subprocess, "run") as spawn:
+            with self.assertRaises(profiles.ConfigurationError):
+                profiles._run_batch(runner, "model-cuda-full", root)
+            with self.assertRaises(profiles.ConfigurationError):
+                profiles._run_batch(self.base / "normal" / "nanshe.bat",
+                                    "&whoami", self.base)
+        spawn.assert_not_called()
+
+    def test_native_failure_return_code_is_preserved(self):
+        from types import SimpleNamespace
+        root = self.base / "Valid Nanshe"
+        with patch.object(profiles.subprocess, "run",
+                          return_value=SimpleNamespace(returncode=17)):
+            with self.assertRaisesRegex(profiles.NativeGateFailure, "exit_code=17"):
+                profiles._run_batch(root / "nanshe.bat", "model-cuda-full", root)
+        with patch.object(profiles, "preflight", return_value=(self.granite,self.qwen,root,12)), \
+             patch.object(profiles, "run_accept", side_effect=profiles.NativeGateFailure("native RED")):
+            self.assertEqual(profiles.main(["accept"], self.env), 1)
+
+    @unittest.skipUnless(os.name == "nt", "actual cmd.exe child requires Windows")
+    def test_windows_native_batch_spaced_unicode_path_and_exit(self):
+        root = self.base / "Nanshe With Spaces 研究"
+        runner = root / "scripts" / "windows" / "nanshe.bat"
+        runner.parent.mkdir(parents=True)
+        runner.write_bytes(b'@echo off\r\nif /I "%~1"=="model-cuda-full" exit /b 17\r\nexit /b 0\r\n')
+        with self.assertRaisesRegex(profiles.NativeGateFailure, "exit_code=17"):
+            profiles._run_batch(runner, "model-cuda-full", root)
+        profiles._run_batch(runner, "model-full", root)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
