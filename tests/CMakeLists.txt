@@ -336,6 +336,14 @@ if(WIN32)
     set_tests_properties(nanshe.checkpoint.windows_storage PROPERTIES TIMEOUT 25)
 endif()
 
+# New private model-profile batch dispatch and immutable evidence contract.
+# No GGUF, CUDA toolkit or network connection required.
+add_test(NAME nanshe.model_profiles.cmd_contract
+    COMMAND "${CMAKE_COMMAND}"
+        "-DNANSHE_SOURCE_DIR:PATH=${CMAKE_SOURCE_DIR}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/ModelProfileRunnerContract.cmake")
+set_tests_properties(nanshe.model_profiles.cmd_contract PROPERTIES TIMEOUT 10)
+
 # Source-contract regression for batch labels and isolated CUDA/CPU outputs.
 add_test(NAME nanshe.cuda.runner_contract
     COMMAND "${CMAKE_COMMAND}"
@@ -362,6 +370,13 @@ if(WIN32)
                 --self-test-watchdog)
         set_tests_properties(nanshe.chat_tools.partial_stdout_watchdog
             PROPERTIES TIMEOUT 15)
+        # Private settings tests create only disposable synthetic GGUF
+        # metadata and never read an actual owner's model or VCCC settings.
+        add_test(NAME nanshe.model_profiles.private_config_contract
+            COMMAND "${NANSHE_PYTHON_LAUNCHER}" -3
+                "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/windows/nanshe_model_profiles_tests.py")
+        set_tests_properties(nanshe.model_profiles.private_config_contract
+            PROPERTIES TIMEOUT 30)
         # Real GPU inference belongs to the operator acceptance packet, not CTest.
         # These deterministic fixtures test only private config and log parsing.
         add_test(NAME nanshe.private_model_profiles.contract
