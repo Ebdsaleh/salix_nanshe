@@ -146,6 +146,24 @@ class ModelProfileTests(unittest.TestCase):
         self.assertFalse(profiles.setting("granite", self.env).exists())
         self.assertFalse(profiles.setting("qwen4", self.env).exists())
 
+    def test_import_vccc_reject_disabled_backend_without_writes(self):
+        source = self.base / "VirtualCompanyCommandCentre" / "settings.vccc"
+        vccc_fixture(source, self.granite, self.qwen)
+        original = source.read_bytes()
+        source.write_bytes(original.replace(b'"cpu"', b'"opencl"', 1))
+        with self.assertRaises(profiles.ConfigurationError):
+            profiles.import_vccc(self.env)
+        self.assertFalse(profiles.setting("granite", self.env).exists())
+        self.assertFalse(profiles.setting("qwen4", self.env).exists())
+
+    def test_accept_preflight_fails_before_any_native_build(self):
+        # Preflight is invoked before run_accept; an unset profile must stop
+        # without launching CUDA/CPU compilation or consuming a run slot.
+        with patch.object(profiles, "run_accept") as launched:
+            result = profiles.main(["accept"], self.env)
+        self.assertEqual(result, 2)
+        launched.assert_not_called()
+
     def test_import_vccc_invalid_schema(self):
         source = self.base / "VirtualCompanyCommandCentre" / "settings.vccc"
         source.parent.mkdir(parents=True)
