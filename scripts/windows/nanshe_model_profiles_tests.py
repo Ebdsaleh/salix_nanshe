@@ -201,6 +201,47 @@ class ModelProfileTests(unittest.TestCase):
         with self.assertRaises(profiles.ConfigurationError):
             profiles.import_legacy("qwen4", self.env)
 
+    def test_acceptance_fixed_native_order_no_model_paths_in_cmd(self):
+        from types import SimpleNamespace
+        root = self.base / "Repository"
+        (root / "scripts" / "windows").mkdir(parents=True)
+        (root / "scripts" / "windows" / "nanshe.bat").write_bytes(b"fixture")
+        (root / "scripts" / "windows" / "nanshe_cuda_smoke.py").write_bytes(b"fixture")
+        build = root / "out" / "win-x64-Debug-llama-cuda"
+        build.mkdir(parents=True)
+        (build / "nanshe-model-pipe.exe").write_bytes(b"fixture")
+        (build / "nanshe-model-acceptance-client.exe").write_bytes(b"fixture")
+        evidence = self.base / "Evidence"
+        evidence.mkdir()
+        env = {**self.env, "NANSHE_EVIDENCE_DIR": str(evidence), "NANSHE_CONFIG": "Debug"}
+        launched = []
+        def fake_launch(command, **kwargs):
+            launched.append(command)
+            return SimpleNamespace(returncode=0)
+        with patch.object(profiles.subprocess, "run", side_effect=fake_launch):
+            profiles.run_accept(self.granite, self.qwen, root, 12, env)
+        self.assertEqual(len(launched), 5)
+        self.assertIn("model-cuda-full", launched[0][-1])
+        self.assertIn("model-full", launched[1][-1])
+        for cmd in launched[:2]:
+            self.assertNotIn(str(self.granite), " ".join(cmd))
+            self.assertNotIn(str(self.qwen), " ".join(cmd))
+        self.assertEqual([x[4] for x in launched[2:]], ["granite", "qwen4", "granite"])
+        self.assertEqual([x[7] for x in launched[2:]], ["12", "12", "0"])
+
+    def test_native_build_failure_is_red_not_configuration_failure(self):
+        from types import SimpleNamespace
+        root = self.base / "Repository"
+        (root / "scripts" / "windows").mkdir(parents=True)
+        (root / "scripts" / "windows" / "nanshe.bat").write_bytes(b"fixture")
+        evidence = self.base / "Evidence"
+        evidence.mkdir()
+        env = {**self.env, "NANSHE_EVIDENCE_DIR": str(evidence)}
+        with patch.object(profiles.subprocess, "run", return_value=SimpleNamespace(returncode=17)) as call:
+            with self.assertRaises(profiles.NativeGateFailure):
+                profiles.run_accept(self.granite, self.qwen, root, 12, env)
+        self.assertEqual(call.call_count, 1)
+
     def test_preflight_source_layers_cuda_and_two_models(self):
         root = self.base / "Nanshe Checkout"
         (root / "src" / "core").mkdir(parents=True)
