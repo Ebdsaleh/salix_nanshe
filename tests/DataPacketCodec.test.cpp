@@ -107,6 +107,9 @@ bool run(std::string scenario) {
             return !r.transition(1,ItemState::Admitted,Decision::Approved,4,1,evidence);
         evidence.scan=ScanResult::Clean;evidence.exact_hash_approved=true;
         evidence.digest=p.content_sha256;evidence.content_bytes=5;
+        evidence.detected_mime="text/plain";
+        evidence.scanner_provider="fixture";
+        evidence.scanner_version="v1";
         if(scenario=="state_reject")
             return r.transition(1,ItemState::Rejected,Decision::Malware,4,1,evidence)&&
                    !r.transition(1,ItemState::Admitted,Decision::Approved,5,1,evidence);

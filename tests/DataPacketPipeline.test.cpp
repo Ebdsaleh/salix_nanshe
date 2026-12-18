@@ -53,7 +53,7 @@ struct Approver final : IAdmission {
     bool exact_hash_approved(std::uint64_t id,
                 const Digest&,const std::string& mime) override {
         ++calls;
-        return yes&&id==7&&mime=="text/plain";
+        return yes&&id==7&&(mime=="text/plain"||mime=="application/json");
     }
 };
 bool has_last(const PipelineOutcome& result,ItemState state) {
@@ -85,22 +85,34 @@ bool run(const std::string& scenario) {
     else if(scenario=="header_lie")fetch.evidence.bytes={137,80,78,71,13,10,26,10,0};
     else if(scenario=="oversized")fetch.evidence.bytes.resize(1025,'x');
     else if(scenario=="unsupported_content")fetch.evidence.bytes={'%','P','D','F','-','1'};
+    else if(scenario=="invalid_json") {
+        fetch.evidence.response_mime="application/json";
+        fetch.evidence.bytes={'{','b','a','d','}'};
+    }
+    else if(scenario=="valid_json") {
+        fetch.evidence.response_mime="application/json";
+        fetch.evidence.bytes={'{','"','o','k','"',':','t','r','u','e','}'};
+    }
     else if(scenario=="cancelled")cancel=true;
     else if(scenario!="admitted"&&scenario!="roundtrip"&&
             scenario!="no_execute"&&scenario!="unscanned_cannot_deliver")
         return false;
     if(scenario=="dns_rebind")fetch.evidence.hops[0].connected_ip="8.8.4.4";
     RetrievalPipeline pipeline(fetch,store,scanner,approval);
-    auto outcome=pipeline.submit(manifest(),cancel).get();
+    auto request=manifest();
+    if(scenario=="valid_json"||scenario=="invalid_json")
+        request.items[0].expected_mime="application/json";
+    auto outcome=pipeline.submit(request,cancel).get();
     const bool admitted=scenario=="admitted"||scenario=="roundtrip"||
-                        scenario=="no_execute";
+                        scenario=="no_execute"||scenario=="valid_json";
     if(admitted) {
         if(!outcome.valid||!outcome.report.finished()||
            outcome.admitted.size()!=1||!has_last(outcome,ItemState::Admitted))
             return false;
         const auto& item=outcome.admitted[0];
         if(item.item_id!=7||item.packet.kind!=PacketKind::PassiveText||
-           item.packet.mime!="text/plain"||item.packet.correlation_id!=303)
+           item.packet.mime!=(scenario=="valid_json"?"application/json":"text/plain")||
+           item.packet.correlation_id!=303)
             return false;
         if(scenario=="roundtrip"){
             std::vector<std::uint8_t> serialized;

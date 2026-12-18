@@ -53,6 +53,8 @@ bool ConsignmentReport::transition(std::uint64_t id,ItemState to,Decision reason
     if(to==ItemState::Admitted) {
         if(last->state!=ItemState::Scanning||snapshot.scan!=ScanResult::Clean||
            !snapshot.exact_hash_approved||snapshot.content_bytes==0||
+           snapshot.detected_mime!=snapshot.declared_mime||
+           snapshot.scanner_provider.empty()||snapshot.scanner_version.empty()||
            reason!=Decision::Approved||
            std::all_of(snapshot.digest.begin(),snapshot.digest.end(),
                        [](std::uint8_t b){return b==0;}))return false;

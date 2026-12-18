@@ -56,7 +56,8 @@ foreach(scenario IN ITEMS
     tampered_quarantine lost_quarantine fetch_failure private_ip loopback_ip
     metadata_ip dns_rebind tls_missing unpinned redirect_to_private
     redirect_to_http status_302 mime_mismatch header_lie oversized
-    unsupported_content cancelled unscanned_cannot_deliver)
+    unsupported_content invalid_json valid_json cancelled
+    unscanned_cannot_deliver)
     add_test(NAME "nanshe.datapacket.pipeline.${scenario}"
         COMMAND nanshe_datapacket_pipeline_test "${scenario}")
 endforeach()
