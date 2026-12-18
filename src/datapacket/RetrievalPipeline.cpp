@@ -1,0 +1,176 @@
+#include <datapacket/RetrievalPipeline.h>
+#include <datapacket/NetworkPolicy.h>
+#include <algorithm>
+#include <chrono>
+#include <utility>
+namespace salix::datapacket {
+namespace {
+std::uint64_t ticks() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<
+        std::chrono::milliseconds>(std::chrono::steady_clock::now()
+        .time_since_epoch()).count());
+}
+bool utf8(const std::vector<std::uint8_t>& v) noexcept {
+    for(std::size_t i=0;i<v.size();){
+        const auto b=v[i++];
+        if(b==0)return false;
+        if(b<0x20&&b!='\n'&&b!='\r'&&b!='\t')return false;
+        if(b<0x80)continue;
+        unsigned rest=b>=0xC2&&b<=0xDF?1:b>=0xE0&&b<=0xEF?2:
+                      b>=0xF0&&b<=0xF4?3:0;
+        if(rest==0||rest>v.size()-i)return false;
+        const auto first=v[i];
+        if((b==0xE0&&first<0xA0)||(b==0xED&&first>0x9F)||
+           (b==0xF0&&first<0x90)||(b==0xF4&&first>0x8F))return false;
+        while(rest--)if((v[i++]&0xC0)!=0x80)return false;
+    }
+    return true;
+}
+bool network_proven(const ManifestItem& item,const FetchEvidence& e,
+                    Provenance& p) {
+    if(e.hops.empty()||e.hops.size()>5||e.http_status!=200)return false;
+    if(e.hops.front().url!=item.requested_url)return false;
+    for(std::size_t i=0;i<e.hops.size();++i) {
+        const auto& hop=e.hops[i];
+        std::string domain;
+        if(!parse_https_url(hop.url,domain)||!hop.tls_verified||
+           !hop.peer_pinned||
+           !approved_endpoint(hop.resolved_ips,hop.connected_ip))return false;
+        if(i>0)p.redirect_chain.push_back(hop.url);
+        p.resolved_ips.insert(p.resolved_ips.end(),
+                              hop.resolved_ips.begin(),hop.resolved_ips.end());
+        // Record final connected IP (all intermediate hops in audit redirects).
+        p.connected_ip=hop.connected_ip;
+    }
+    if(p.resolved_ips.size()>8)return false;
+    p.final_url=e.hops.back().url;
+    return true;
+}
+}
+bool detect_passive_mime(const std::vector<std::uint8_t>& bytes,
+                         std::string& mime) noexcept {
+    if(bytes.empty()||bytes.size()>MaxItemBytes)return false;
+    if(bytes.size()>=8 && bytes[0]==137&&bytes[1]==80&&bytes[2]==78&&
+       bytes[3]==71&&bytes[4]==13&&bytes[5]==10&&bytes[6]==26&&bytes[7]==10) {
+        mime="image/png";return true;
+    }
+    if(bytes.size()>=3&&bytes[0]==255&&bytes[1]==216&&bytes[2]==255) {
+        mime="image/jpeg";return true;
+    }
+    if(bytes.size()>=5&&bytes[0]=='%'&&bytes[1]=='P'&&bytes[2]=='D'&&
+       bytes[3]=='F'&&bytes[4]=='-') {
+        // PDF can contain active content; v1 deliberately holds it.
+        return false;
+    }
+    if(!utf8(bytes))return false;
+    std::size_t at=0,finish=bytes.size();
+    while(at<finish&&(bytes[at]==' '||bytes[at]=='\n'||bytes[at]=='\t'||bytes[at]=='\r'))++at;
+    while(finish>at&&(bytes[finish-1]==' '||bytes[finish-1]=='\n'||
+          bytes[finish-1]=='\t'||bytes[finish-1]=='\r'))--finish;
+    if(finish>at && (bytes[at]=='{'||bytes[at]=='[') &&
+       (bytes[finish-1]=='}'||bytes[finish-1]==']')) {
+        // Shape recognition only: downstream MUST use a bounded JSON parser.
+        mime="application/json";return true;
+    }
+    mime="text/plain";return true;
+}
+std::future<PipelineOutcome> RetrievalPipeline::submit(
+    DataPacketManifest manifest,std::atomic<bool>& cancelled) {
+    if(busy_.exchange(true)) {
+        std::promise<PipelineOutcome> rejected;
+        rejected.set_value(PipelineOutcome(manifest)); // valid=false
+        return rejected.get_future();
+    }
+    try {
+        return std::async(std::launch::async,
+             [this,manifest=std::move(manifest),&cancelled]() {
+                struct Guard {
+                    std::atomic<bool>& busy;
+                    ~Guard(){busy.store(false);}
+                } guard{busy_};
+                return execute(manifest,cancelled);
+             });
+    } catch(...) {
+        busy_.store(false);
+        throw;
+    }
+}
+PipelineOutcome RetrievalPipeline::execute(
+    const DataPacketManifest& m,std::atomic<bool>& cancelled) {
+    PipelineOutcome result(m);
+    if(!result.report.valid())return result;
+    result.valid=true;
+    for(const auto& item:m.items) {
+        const auto start=ticks();
+        Provenance p;
+        p.requested_url=item.requested_url;
+        p.declared_mime=item.expected_mime;
+        auto step=[&](ItemState state,Decision reason) {
+            return result.report.transition(item.id,state,reason,ticks(),
+                                              ticks()-start,p);
+        };
+        if(cancelled.load()){step(ItemState::Held,Decision::Cancelled);continue;}
+        if(!step(ItemState::Downloading,Decision::Pending)){result.valid=false;break;}
+        FetchEvidence e;
+        if(!fetcher_.acquire(item,cancelled,e)){
+            step(ItemState::Rejected,Decision::FetchError);continue;
+        }
+        if(cancelled.load()){step(ItemState::Held,Decision::Cancelled);continue;}
+        if(e.bytes.empty()||e.bytes.size()>item.max_bytes||
+           e.bytes.size()>MaxItemBytes||!network_proven(item,e,p)) {
+            step(ItemState::Rejected,Decision::Policy);continue;
+        }
+        p.content_bytes=static_cast<std::uint32_t>(e.bytes.size());
+        p.digest=sha256(e.bytes);
+        if(!canonical_mime(e.response_mime)||e.response_mime!=item.expected_mime ||
+           !detect_passive_mime(e.bytes,p.detected_mime)||
+           p.detected_mime!=item.expected_mime) {
+            step(ItemState::Rejected,Decision::MimeMismatch);continue;
+        }
+        std::string token;
+        if(!quarantine_.stage(e.bytes,token)||token.empty()) {
+            step(ItemState::Held,Decision::Policy);continue;
+        }
+        if(!step(ItemState::Quarantined,Decision::Pending)){result.valid=false;break;}
+        std::vector<std::uint8_t> bytes;
+        if(!quarantine_.read_immutable(token,bytes)||bytes.size()!=e.bytes.size()||
+           !equal_digest(sha256(bytes),p.digest)){
+            step(ItemState::Held,Decision::Policy);continue;
+        }
+        if(!step(ItemState::Scanning,Decision::Pending)){result.valid=false;break;}
+        if(cancelled.load()){step(ItemState::Held,Decision::Cancelled);continue;}
+        const auto scanned=scanner_.scan(bytes);
+        p.scan=scanned.result;
+        p.scanner_provider=scanned.provider;
+        p.scanner_version=scanned.version;
+        if(p.scan==ScanResult::Malicious){
+            step(ItemState::Rejected,Decision::Malware);continue;
+        }
+        if(p.scan!=ScanResult::Clean||p.scanner_provider.empty()||
+           p.scanner_version.empty()){
+            step(ItemState::Held,Decision::ScannerFailure);continue;
+        }
+        if(cancelled.load()){step(ItemState::Held,Decision::Cancelled);continue;}
+        p.exact_hash_approved=admission_.exact_hash_approved(
+            item.id,p.digest,p.detected_mime);
+        if(!p.exact_hash_approved){
+            step(ItemState::Held,Decision::OperatorRefused);continue;
+        }
+        Packet packet;
+        packet.kind=p.detected_mime=="text/plain"||p.detected_mime=="application/json"
+            ? PacketKind::PassiveText : PacketKind::PassiveBinary;
+        packet.correlation_id=m.correlation_id;
+        packet.mime=p.detected_mime;
+        packet.payload=std::move(bytes);
+        packet.content_sha256=p.digest;
+        std::vector<std::uint8_t> encoded;
+        if(!encode_packet(packet,encoded)){
+            step(ItemState::Held,Decision::Policy);continue;
+        }
+        if(!step(ItemState::Admitted,Decision::Approved)){result.valid=false;break;}
+        result.admitted.push_back({item.id,std::move(packet)});
+    }
+    if(!result.report.finished())result.valid=false;
+    return result;
+}
+}
