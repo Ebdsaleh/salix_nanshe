@@ -146,6 +146,24 @@ class ModelProfileTests(unittest.TestCase):
         self.assertFalse(profiles.setting("granite", self.env).exists())
         self.assertFalse(profiles.setting("qwen4", self.env).exists())
 
+    def test_vccc_backslashes_and_unicode_tokens(self):
+        source = self.base / "VirtualCompanyCommandCentre" / "settings.vccc"
+        windows_granite = "C:\\Users\\Developer\\My Models\\Granite café.gguf"
+        windows_qwen = "D:\\AI\\Qwen\\Qwen 연구.gguf"
+        vccc_fixture(source, Path(windows_granite), Path(windows_qwen))
+        parsed_g, parsed_q = profiles._parse_vccc_profiles(source)
+        self.assertEqual(parsed_g, windows_granite)
+        self.assertEqual(parsed_q, windows_qwen)
+
+    def test_environment_precedence_separately_per_profile(self):
+        profiles.save_one("granite", str(self.granite), self.env)
+        profiles.save_one("qwen4", str(self.qwen), self.env)
+        alternate_granite = fake_gguf(self.base / "Different Model" / "Granite alt.gguf", "granite")
+        env = {**self.env, "NANSHE_GRANITE_MODEL": str(alternate_granite)}
+        self.assertEqual(profiles.resolve("granite", None, env)[0], alternate_granite.resolve())
+        self.assertEqual(profiles.resolve("qwen4", None, env)[0], self.qwen.resolve())
+        self.assertEqual(profiles.resolve("granite", str(self.granite), env)[0], self.granite.resolve())
+
     def test_import_vccc_reject_disabled_backend_without_writes(self):
         source = self.base / "VirtualCompanyCommandCentre" / "settings.vccc"
         vccc_fixture(source, self.granite, self.qwen)
