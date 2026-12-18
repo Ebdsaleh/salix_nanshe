@@ -94,6 +94,8 @@ bool run(std::string scenario) {
     if(scenario=="url_private")return !public_ip("10.0.0.1")&&!public_ip("169.254.169.254")&&!public_ip("172.16.0.1");
     if(scenario=="url_ipv6")return !public_ip("2001:4860:4860::8888")&&!parse_https_url("https://[::1]/",host);
     if(scenario=="url_bad_dns")return !public_ip("192.0.2.1")&&!public_ip("100.64.0.1")&&public_ip("8.8.8.8");
+    if(scenario=="url_special_use")return !public_ip("192.0.0.1")&&
+        !public_ip("192.0.0.9")&&public_ip("8.8.4.4");
     if(scenario=="url_redirect")return !approved_endpoint({"8.8.8.8"},"8.8.4.4")&&approved_endpoint({"8.8.8.8"},"8.8.8.8");
     if(scenario.rfind("state_",0)==0 || scenario.rfind("report_",0)==0) {
         ConsignmentReport r(m);

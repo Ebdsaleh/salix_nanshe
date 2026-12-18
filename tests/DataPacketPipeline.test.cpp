@@ -63,6 +63,21 @@ bool has_last(const PipelineOutcome& result,ItemState state) {
 bool run(const std::string& scenario) {
     Fetcher fetch;Store store;Scanner scanner;Approver approval;
     std::atomic<bool> cancel{false};
+    if(scenario=="offline_default") {
+        IRestrictedFetcher offline;
+        FetchEvidence old;
+        old.bytes={'s','t','a','l','e'};
+        old.hops={{url,{"8.8.8.8"},"8.8.8.8",true,true}};
+        if(offline.acquire(manifest().items.front(),cancel,old) ||
+           !old.bytes.empty() || !old.hops.empty() || old.http_status!=0)
+            return false;
+        RetrievalPipeline pipeline(offline,store,scanner,approval);
+        const auto result=pipeline.submit(manifest(),cancel).get();
+        return result.valid && result.report.finished() &&
+               result.admitted.empty() && has_last(result,ItemState::Rejected) &&
+               fetch.calls==0 && scanner.calls==0 && approval.calls==0 &&
+               !store.staged;
+    }
     if(scenario=="no_scan"||scenario=="unscanned_cannot_deliver")scanner.status=ScanResult::Unavailable;
     else if(scenario=="scan_error")scanner.status=ScanResult::Error;
     else if(scenario=="malware")scanner.status=ScanResult::Malicious;
@@ -74,12 +89,29 @@ bool run(const std::string& scenario) {
     else if(scenario=="loopback_ip")fetch.evidence.hops[0].connected_ip="127.0.0.1";
     else if(scenario=="metadata_ip")fetch.evidence.hops[0].connected_ip="169.254.169.254";
     else if(scenario=="dns_rebind")fetch.evidence.hops[0].resolved_ips={"8.8.8.8"};
+    else if(scenario=="dns_public_private_mix")
+        fetch.evidence.hops[0].resolved_ips={"8.8.8.8","10.1.2.3"};
+    else if(scenario=="dns_special_use") {
+        fetch.evidence.hops[0].resolved_ips={"192.0.0.1"};
+        fetch.evidence.hops[0].connected_ip="192.0.0.1";
+    }
+    else if(scenario=="excess_dns_addresses") {
+        fetch.evidence.hops[0].resolved_ips=std::vector<std::string>(9,"8.8.8.8");
+    }
     else if(scenario=="tls_missing")fetch.evidence.hops[0].tls_verified=false;
     else if(scenario=="unpinned")fetch.evidence.hops[0].peer_pinned=false;
     else if(scenario=="redirect_to_private")fetch.evidence.hops.push_back({
         "https://private.example.org/data",{"192.168.0.4"},"192.168.0.4",true,true});
     else if(scenario=="redirect_to_http")fetch.evidence.hops.push_back({
         "http://docs.example.org/insecure",{"8.8.8.8"},"8.8.8.8",true,true});
+    else if(scenario=="redirect_tls_missing")fetch.evidence.hops.push_back({
+        "https://public.example.org/redirect",{"8.8.4.4"},"8.8.4.4",false,true});
+    else if(scenario=="redirect_peer_mismatch")fetch.evidence.hops.push_back({
+        "https://public.example.org/redirect",{"8.8.8.8"},"8.8.4.4",true,true});
+    else if(scenario=="redirect_over_limit")
+        for(int n=0;n<5;++n)fetch.evidence.hops.push_back({
+            "https://public.example.org/page"+std::to_string(n),
+            {"8.8.4.4"},"8.8.4.4",true,true});
     else if(scenario=="status_302")fetch.evidence.http_status=302;
     else if(scenario=="mime_mismatch")fetch.evidence.response_mime="image/png";
     else if(scenario=="header_lie")fetch.evidence.bytes={137,80,78,71,13,10,26,10,0};

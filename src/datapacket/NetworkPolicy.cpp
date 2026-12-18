@@ -72,7 +72,9 @@ bool public_ip(const std::string& ip) noexcept {
     if(x==0||x==10||x==127||x>=224||
        (x==169&&y==254)||(x==100&&y>=64&&y<=127)||
        (x==172&&y>=16&&y<=31)||
-       (x==192&&(y==168||(y==0&&(z==0||z==2))||(y==88&&z==99)))||
+       // Intentionally fail closed on the entire 192.0.0.0/24 special-use block,
+       // including globally reachable exceptions, pending explicit review.
+       (x==192&&(y==168||y==0||(y==88&&z==99)))||
        (x==198&&(y==18||y==19||(y==51&&z==100)))||
        (x==203&&y==0&&z==113))return false;
     return true;

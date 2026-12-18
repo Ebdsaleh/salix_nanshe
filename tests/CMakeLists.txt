@@ -45,7 +45,7 @@ foreach(scenario IN ITEMS
     manifest_roundtrip manifest_corrupt manifest_trailing manifest_bad_reserved
     manifest_truncated manifest_atomic manifest_duplicate_id manifest_duplicate_url
     manifest_budget manifest_zero manifest_http manifest_overlong
-    url_https url_userinfo url_loopback url_private url_ipv6 url_bad_dns url_redirect
+    url_https url_userinfo url_loopback url_private url_ipv6 url_bad_dns url_special_use url_redirect
     state_invalid state_scan_gate state_reject state_path
     report_immutable report_deterministic reputation_reversible)
     add_test(NAME "nanshe.datapacket.codec.${scenario}"
@@ -53,9 +53,11 @@ foreach(scenario IN ITEMS
 endforeach()
 foreach(scenario IN ITEMS
     admitted roundtrip no_execute no_scan scan_error malware no_operator
-    tampered_quarantine lost_quarantine fetch_failure private_ip loopback_ip
-    metadata_ip dns_rebind tls_missing unpinned redirect_to_private
-    redirect_to_http status_302 mime_mismatch header_lie oversized
+    tampered_quarantine lost_quarantine fetch_failure offline_default
+    private_ip loopback_ip metadata_ip dns_rebind dns_public_private_mix
+    dns_special_use excess_dns_addresses tls_missing unpinned redirect_to_private
+    redirect_to_http redirect_tls_missing redirect_peer_mismatch
+    redirect_over_limit status_302 mime_mismatch header_lie oversized
     unsupported_content invalid_json valid_json cancelled
     unscanned_cannot_deliver)
     add_test(NAME "nanshe.datapacket.pipeline.${scenario}"

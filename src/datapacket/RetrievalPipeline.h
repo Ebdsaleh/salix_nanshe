@@ -25,8 +25,13 @@ struct FetchEvidence {
 class IRestrictedFetcher {
 public:
     virtual ~IRestrictedFetcher()=default;
+    // Safe default: explicit transport injection is required for any I/O.
+    // Clear stale candidate evidence on failure; never imply a successful fetch.
     virtual bool acquire(const ManifestItem&,const std::atomic<bool>&,
-                         FetchEvidence&)=0;
+                         FetchEvidence& result) {
+        result=FetchEvidence{};
+        return false;
+    }
 };
 class IQuarantineStore {
 public:
