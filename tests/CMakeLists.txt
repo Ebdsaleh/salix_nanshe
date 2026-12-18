@@ -393,3 +393,22 @@ if(WIN32)
             nanshe.cuda.smoke_parser_contract PROPERTIES TIMEOUT 20)
     endif()
 endif()
+
+# Portable monotonic transfer-budget gate: all synthetic, zero sockets/model/IO.
+add_executable(nanshe_restricted_fetch_budget_test RestrictedFetchBudget.test.cpp)
+target_link_libraries(nanshe_restricted_fetch_budget_test PRIVATE salix_datapacket)
+if(MSVC)
+    target_compile_options(nanshe_restricted_fetch_budget_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_restricted_fetch_budget_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    happy invalid_zero invalid_large invalid_limits invalid_timeout invalid_redirect_limit
+    before_connect connect_timeout total_timeout clock_backwards chunk_over_declared chunk_overflow
+    zero_chunk empty_finish cancelled redirect_limit redirect_unconnected redirect_with_body
+    redirect_connect_timeout sticky_failure duplicate_begin post_finish configured_cap zero_redirects)
+    add_test(NAME "nanshe.datapacket.fetch_budget.${scenario}"
+        COMMAND nanshe_restricted_fetch_budget_test "${scenario}")
+    set_tests_properties("nanshe.datapacket.fetch_budget.${scenario}"
+        PROPERTIES TIMEOUT 10)
+endforeach()

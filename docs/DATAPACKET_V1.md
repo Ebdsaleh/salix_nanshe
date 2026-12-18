@@ -118,3 +118,43 @@ quarantine), retained RED/GREEN logs, and no implicit PR merge.
 The prior GPU acceptance applies only to source
 `abb3f00a52c98912139c2bbc17aba5274f028779` and is not inherited
 by later source commits.
+
+## Restricted fetcher checkpoint: default OFFLINE, pre-I/O budget only
+
+The portable `IRestrictedFetcher` now fails closed by default: `acquire()`
+returns false and clears any stale `FetchEvidence`. A real network fetch is
+**not** activated by creating a pipeline or by decoding a manifest. Any future
+fetcher must be intentionally injected into `RetrievalPipeline`; no live
+implementation is provided in this checkpoint.
+
+`RestrictedFetchBudget` is an inert portable contract for a future transport,
+not a completed HTTP client. It requires a bounded declaration (1..1 MiB) and
+an optional lower configured byte cap, up to four redirects, positive per-hop
+connect deadlines (at most 30 s), and total deadlines (at most 120 s; defaults
+10 s connect / 30 s total). Calls follow
+`begin -> connected -> [redirect -> connected] -> chunk(s) -> finish`.
+Every transition checks cancellation, monotonic timestamps and sequence,
+rejects zero-length chunks, enforces per-chunk **pre-acceptance** length against
+remaining budget without integer overflow, and latches failure. A redirect
+after response body consumption is not permitted; a caller cannot recover
+from a failed budget by calling begin again. The budget does not itself issue
+DNS, network, TLS, filesystem or model operations.
+
+**Critical implementation boundary:** Caller-supplied timestamps, DNS results,
+`tls_verified` and `peer_pinned` flags are *not* socket or certificate
+attestation. A later live adapter must derive every hop directly from the
+same actual TCP/TLS connection, perform full hostname/certificate validation
+and pin the connected public IPv4 address to the approved resolution **before
+sending request bytes**, revalidate after every redirect, and drive the budget
+from an actual monotonic clock **before buffering any response chunk**.
+The final report's post-hoc evidence checks alone do not meet this contract.
+Only quarantine may stage received bytes; no packet is admitted without a
+separate clean scanner result and explicit exact-hash operator decision.
+
+Negative coverage now includes the offline default, stale evidence erasure,
+private/special-use or mixed DNS results, peer mismatch, redirect downgrade,
+redirect TLS failure, excessive redirect and DNS counts, and 24 portable
+connection/stream budgeting scenarios. The stricter v1 IP policy deliberately
+rejects the entire `192.0.0.0/24` special-use block, including global
+exceptions, pending explicit owner-reviewed transport policy.
+No live network, downloads, VCCC consumer or release/merge is enabled.

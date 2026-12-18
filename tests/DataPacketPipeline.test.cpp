@@ -1,10 +1,13 @@
 #include <datapacket/RetrievalPipeline.h>
 #include <datapacket/NetworkPolicy.h>
+#include <datapacket/RestrictedFetchBudget.h>
 #include <iostream>
 #include <string>
 #include <vector>
 using namespace salix::datapacket;
 namespace {
+static_assert(MaxItemBytes == RestrictedMaxItemBytes,
+              "Streaming guard and manifest item caps must remain aligned");
 const std::string url="https://docs.example.org/research";
 DataPacketManifest manifest() {
     DataPacketManifest m;m.id=101;m.correlation_id=303;
