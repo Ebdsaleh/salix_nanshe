@@ -43,8 +43,10 @@ foreach(required IN ITEMS
     "NANSHE_CUDA_MODEL_CANON"
     "NANSHE_CPU_MODEL_CANON"
     "NANSHE_CUDA_BUILD:BOOL=ON"
-    "call \"%~f0\" model-full"
-    "call \"%~f0\" model-cuda-full")
+    "nanshe_model_profiles.py"
+    "model_accept_bad_args"
+    "accept --granite"
+    "call :model_cuda_accept_core")
     string(FIND "${runner}" "${required}" found)
     if(found LESS 0)
         message(FATAL_ERROR "CUDA CMD contract missing ${required}")

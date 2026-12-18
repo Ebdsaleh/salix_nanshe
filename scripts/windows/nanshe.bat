@@ -81,7 +81,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo   cuda-doctor Verify explicitly selected/private/discovered nvcc version
  echo   model-cuda-full Separate SM75 CUDA build and all dynamically discovered CTests
  echo   model-cuda-accept  Use saved Granite/Qwen GGUFs, source checkout and default 12 GPU layers
- echo   model-cuda-accept "GRANITE" "QWEN" "ROOT" "GPU_LAYERS"  Legacy 4-argument override
+ echo   model-cuda-accept  Legacy explicit four-operand override remains supported
  echo   model-probe Run single-turn GGUF completion: nanshe model-probe "MODEL.gguf" "prompt"
  echo   model-chat  Granite 3.3 text-only instruction probe: nanshe model-chat "MODEL.gguf" "prompt"
  echo   model-pipe Operator-started real CPU Granite named pipe: model-pipe active_model "SOURCE_ROOT"
