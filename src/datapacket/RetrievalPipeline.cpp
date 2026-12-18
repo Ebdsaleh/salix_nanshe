@@ -11,6 +11,11 @@ std::uint64_t ticks() {
         std::chrono::milliseconds>(std::chrono::steady_clock::now()
         .time_since_epoch()).count());
 }
+std::uint64_t utc_ms() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<
+        std::chrono::milliseconds>(std::chrono::system_clock::now()
+        .time_since_epoch()).count());
+}
 bool utf8(const std::vector<std::uint8_t>& v) noexcept {
     for(std::size_t i=0;i<v.size();){
         const auto b=v[i++];
@@ -37,10 +42,12 @@ bool network_proven(const ManifestItem& item,const FetchEvidence& e,
         if(!parse_https_url(hop.url,domain)||!hop.tls_verified||
            !hop.peer_pinned||
            !approved_endpoint(hop.resolved_ips,hop.connected_ip))return false;
-        if(i>0)p.redirect_chain.push_back(hop.url);
+        if(i==0)p.requested_domain=domain;
+        else p.redirect_chain.push_back(hop.url);
+        p.final_domain=domain;
         p.resolved_ips.insert(p.resolved_ips.end(),
                               hop.resolved_ips.begin(),hop.resolved_ips.end());
-        // Record final connected IP (all intermediate hops in audit redirects).
+        p.connected_ips.push_back(hop.connected_ip);
         p.connected_ip=hop.connected_ip;
     }
     if(p.resolved_ips.size()>8)return false;
@@ -106,8 +113,9 @@ PipelineOutcome RetrievalPipeline::execute(
         p.requested_url=item.requested_url;
         p.declared_mime=item.expected_mime;
         auto step=[&](ItemState state,Decision reason) {
-            return result.report.transition(item.id,state,reason,ticks(),
-                                              ticks()-start,p);
+            const auto duration=ticks()-start;
+            return result.report.transition(item.id,state,reason,utc_ms(),
+                                              duration,p);
         };
         if(cancelled.load()){step(ItemState::Held,Decision::Cancelled);continue;}
         if(!step(ItemState::Downloading,Decision::Pending)){result.valid=false;break;}

@@ -67,9 +67,12 @@ bool ConsignmentReport::transition(std::uint64_t id,ItemState to,Decision reason
        snapshot.declared_mime.size()>96||snapshot.detected_mime.size()>96||
        snapshot.scanner_provider.size()>96||snapshot.scanner_version.size()>96||
        snapshot.connected_ip.size()>64||snapshot.redirect_chain.size()>4||
-       snapshot.resolved_ips.size()>8||snapshot.content_bytes>MaxItemBytes)return false;
+       snapshot.resolved_ips.size()>8||snapshot.connected_ips.size()>5||
+       snapshot.requested_domain.size()>253||snapshot.final_domain.size()>253||
+       snapshot.content_bytes>MaxItemBytes)return false;
     for(const auto& u:snapshot.redirect_chain)if(u.size()>1024)return false;
     for(const auto& ip:snapshot.resolved_ips)if(ip.size()>64)return false;
+    for(const auto& ip:snapshot.connected_ips)if(ip.size()>64)return false;
     events_.push_back({id,to,reason,time,duration,snapshot});return true;
 }
 bool ConsignmentReport::finished() const noexcept {
@@ -108,12 +111,16 @@ bool ConsignmentReport::serialize(std::vector<std::uint8_t>& output) const {
            !put_text(encoded,p.detected_mime,96)||
            !put_text(encoded,p.connected_ip,64)||
            !put_text(encoded,p.scanner_provider,96)||
-           !put_text(encoded,p.scanner_version,96))return false;
+           !put_text(encoded,p.scanner_version,96)||
+           !put_text(encoded,p.requested_domain,253)||
+           !put_text(encoded,p.final_domain,253))return false;
         put(encoded,p.redirect_chain.size(),1);
         for(const auto& s:p.redirect_chain)
             if(!put_text(encoded,s,1024))return false;
         put(encoded,p.resolved_ips.size(),1);
         for(const auto& s:p.resolved_ips)if(!put_text(encoded,s,64))return false;
+        put(encoded,p.connected_ips.size(),1);
+        for(const auto& s:p.connected_ips)if(!put_text(encoded,s,64))return false;
         if(encoded.size()>1024u*1024u)return false;
     }
     output=std::move(encoded);return true;

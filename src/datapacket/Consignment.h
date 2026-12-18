@@ -16,8 +16,9 @@ enum class Decision : std::uint8_t {
 };
 struct Provenance {
     std::string requested_url,final_url,declared_mime,detected_mime;
-    std::vector<std::string> redirect_chain,resolved_ips;
-    std::string connected_ip,scanner_provider,scanner_version;
+    std::vector<std::string> redirect_chain,resolved_ips,connected_ips;
+    std::string requested_domain,final_domain,connected_ip;
+    std::string scanner_provider,scanner_version;
     Digest digest{};
     std::uint32_t content_bytes=0;
     ScanResult scan=ScanResult::NotRun;
