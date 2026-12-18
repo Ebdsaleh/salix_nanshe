@@ -1,0 +1,195 @@
+"""Deterministic model-free private profile tests: no GGUF tensors, CUDA or network."""
+from __future__ import annotations
+import os
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import nanshe_model_profiles as profiles
+
+
+def fake_gguf(path: Path, family: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    key = b"general.architecture"
+    value = family.encode("utf-8")
+    with path.open("wb") as f:
+        f.write(b"GGUF" + struct.pack("<IQQ", 3, 1, 1))
+        f.write(struct.pack("<Q", len(key)) + key)
+        f.write(struct.pack("<IQ", 8, len(value)) + value)
+        f.write(bytes(64))  # model/tensor contents not used by header validation
+    return path
+
+
+def quote(value: str) -> str:
+    return '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+def vccc_fixture(path: Path, g: Path, q: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Matches VCCC9 FileStore save fields through the two model profile rows.
+    rows = [
+        "VCCC9", "1 0 1", "0", f'{quote("default")} {quote("")}',
+        f'{quote("en")} {quote("dark")}', "1",
+        f'0 0 1 {quote("Hi\nfrom VCCC saved message")}',
+        f'{quote("session-1")} {quote("Session 1")} 1 1',
+        f'{quote("session-2")} {quote("Session 2")} 1',
+        f'0 0 2 {quote("Another message")}',
+        "0",
+        f'{quote("cpu")} {quote("")} {quote(str(g))} 1 {quote("")}',
+        f'{quote("cpu")} {quote("")} {quote(str(q))} 1 {quote("")}',
+        "tail records irrelevant to read-only profile import",
+    ]
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+
+class ModelProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="nanshe_profiles_")
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.env = {"LOCALAPPDATA": str(self.base)}
+        self.granite = fake_gguf(self.base / "My GGUFs" / "Granite café.gguf", "granite")
+        self.qwen = fake_gguf(self.base / "My GGUFs" / "Qwen 연구.gguf", "qwen3")
+
+    def test_separate_saved_profiles_and_fresh_env(self):
+        profiles.save_one("granite", str(self.granite), self.env)
+        profiles.save_one("qwen4", str(self.qwen), self.env)
+        self.assertEqual(profiles.resolve("granite", None, dict(self.env))[0], self.granite.resolve())
+        self.assertEqual(profiles.resolve("qwen4", None, dict(self.env))[0], self.qwen.resolve())
+        self.assertNotEqual(profiles.setting("granite", self.env), profiles.setting("qwen4", self.env))
+        self.assertEqual(profiles.status(dict(self.env)), 0)
+        self.assertTrue(profiles.setting("qwen4", self.env).read_bytes().endswith(b"\n"))
+
+    def test_missing_stale_override_not_fallback(self):
+        profiles.save_one("granite", str(self.granite), self.env)
+        with self.assertRaises(profiles.ConfigurationError):
+            profiles.resolve("qwen4", None, self.env)
+        self.granite.unlink()
+        with self.assertRaises(profiles.ConfigurationError):
+            profiles.resolve("granite", None, self.env)
+        self.granite = fake_gguf(self.granite, "granite")
+        override = {**self.env, "NANSHE_GRANITE_MODEL": str(self.base / "missing.gguf")}
+        with self.assertRaises(profiles.ConfigurationError):
+            profiles.resolve("granite", None, override)
+        self.assertEqual(profiles.resolve("granite", str(self.granite), override)[1], "command line")
+
+    def test_mismatched_and_fake_gguf(self):
+        with self.assertRaises(profiles.ConfigurationError):
+            profiles.save_one("qwen4", str(self.granite), self.env)
+        with self.assertRaises(profiles.ConfigurationError):
+            profiles.save_one("granite", str(self.qwen), self.env)
+        bad = self.base / "My GGUFs" / "fake.gguf"
+        bad.write_bytes(b"GGUF" + bytes(50))
+        with self.assertRaises(profiles.ConfigurationError):
+            profiles.verify_model("granite", str(bad))
+        with self.assertRaises(profiles.ConfigurationError):
+            profiles.verify_model("granite", "FULL_GRANITE_GGUF_PATH")
+        with self.assertRaises(profiles.ConfigurationError):
+            profiles.verify_model("granite", str(self.base))
+
+    def test_saved_truncated_wrong_encoding_and_multiline(self):
+        profiles.save_one("qwen4", str(self.qwen), self.env)
+        target = profiles.setting("qwen4", self.env)
+        for malformed in (b"\xff", b"no-such-path\n", b"a\nb\n", b"\0"):
+            target.write_bytes(malformed)
+            with self.assertRaises(profiles.ConfigurationError):
+                profiles.resolve("qwen4", None, self.env)
+
+    def test_gguf_header_version_and_boundaries(self):
+        candidate = self.base / "bad.gguf"
+        for payload in (b"GGU", b"FAKE" + bytes(100), b"GGUF" + struct.pack("<IQQ", 99, 1, 1),
+                        b"GGUF" + struct.pack("<IQQ", 3, 0, 1),
+                        b"GGUF" + struct.pack("<IQQ", 3, 1, 999999)):
+            candidate.write_bytes(payload)
+            with self.assertRaises(profiles.ConfigurationError):
+                profiles.verify_model("granite", str(candidate))
+
+    def test_import_vccc_read_only_and_both_profiles(self):
+        source = self.base / "VirtualCompanyCommandCentre" / "settings.vccc"
+        vccc_fixture(source, self.granite, self.qwen)
+        original = source.read_bytes()
+        profiles.import_vccc(self.env)
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(profiles.resolve("granite", None, self.env)[0], self.granite.resolve())
+        self.assertEqual(profiles.resolve("qwen4", None, self.env)[0], self.qwen.resolve())
+
+    def test_import_vccc_mismatch_no_partial_write(self):
+        source = self.base / "VirtualCompanyCommandCentre" / "settings.vccc"
+        vccc_fixture(source, self.granite, self.granite)
+        with self.assertRaises(profiles.ConfigurationError):
+            profiles.import_vccc(self.env)
+        self.assertFalse(profiles.setting("granite", self.env).exists())
+        self.assertFalse(profiles.setting("qwen4", self.env).exists())
+        vccc_fixture(source, self.granite, self.qwen)
+        profiles.save_one("qwen4", str(self.qwen), self.env)
+        alt = fake_gguf(self.base / "elsewhere" / "Different qwen.gguf", "qwen4")
+        vccc_fixture(source, self.granite, alt)
+        with self.assertRaises(profiles.ConfigurationError):
+            profiles.import_vccc(self.env)
+        self.assertFalse(profiles.setting("granite", self.env).exists())
+
+    def test_import_vccc_second_write_failure_rollback(self):
+        source = self.base / "VirtualCompanyCommandCentre" / "settings.vccc"
+        vccc_fixture(source, self.granite, self.qwen)
+        real_write = profiles._atomic_write
+        calls = []
+        def fail_on_second(path, value):
+            calls.append(path)
+            if len(calls) == 2:
+                raise profiles.ConfigurationError("simulated disk failure")
+            return real_write(path, value)
+        with patch.object(profiles, "_atomic_write", side_effect=fail_on_second):
+            with self.assertRaises(profiles.ConfigurationError):
+                profiles.import_vccc(self.env)
+        self.assertFalse(profiles.setting("granite", self.env).exists())
+        self.assertFalse(profiles.setting("qwen4", self.env).exists())
+
+    def test_import_vccc_invalid_schema(self):
+        source = self.base / "VirtualCompanyCommandCentre" / "settings.vccc"
+        source.parent.mkdir(parents=True)
+        for data in ("VCCC4\n", "VCCC9\n1\n", "VCCC9\n" + "0 " * 300):
+            source.write_text(data, encoding="utf-8")
+            with self.assertRaises(profiles.ConfigurationError):
+                profiles.import_vccc(self.env)
+
+    def test_import_legacy_compatible_active_model_unmodified(self):
+        legacy = self.base / "SalixNanshe" / "active_model.txt"
+        legacy.parent.mkdir()
+        legacy.write_bytes(str(self.granite).encode("utf-8"))
+        original = legacy.read_bytes()
+        profiles.import_legacy("granite", self.env)
+        self.assertEqual(original, legacy.read_bytes())
+        self.assertEqual(profiles.resolve("granite", None, self.env)[0], self.granite.resolve())
+        with self.assertRaises(profiles.ConfigurationError):
+            profiles.import_legacy("qwen4", self.env)
+
+    def test_preflight_source_layers_cuda_and_two_models(self):
+        root = self.base / "Nanshe Checkout"
+        (root / "src" / "core").mkdir(parents=True)
+        (root / "scripts" / "windows").mkdir(parents=True)
+        for name in (root / "CMakeLists.txt", root / "src" / "core" / "InferenceWorker.cpp",
+                     root / "scripts" / "windows" / "nanshe.bat"):
+            name.write_text("synthetic test", encoding="utf-8")
+        self.assertEqual(profiles.source_root(str(root)), root.resolve())
+        for invalid in ("0", "129", "-1", "12abc", "FULL_GRANITE_GGUF_PATH"):
+            with self.assertRaises(profiles.ConfigurationError):
+                profiles.layer_count(invalid)
+        self.assertEqual(profiles.layer_count("12"), 12)
+        profiles.save_one("granite", str(self.granite), self.env)
+        profiles.save_one("qwen4", str(self.qwen), self.env)
+        cuda = self.base / "CUDA Toolkit"
+        (cuda / "bin").mkdir(parents=True)
+        with patch.object(profiles, "selected_root", return_value=("private setting", cuda)), \
+                patch.object(profiles, "compiler_version", return_value=(12, 9)):
+            result = profiles.preflight(None, None, str(root), "12", self.env)
+            self.assertEqual(result[3], 12)
+            self.assertEqual(result[0], self.granite.resolve())
+        with patch.object(profiles, "selected_root", return_value=None):
+            with self.assertRaises(profiles.ConfigurationError):
+                profiles.preflight(None, None, str(root), "12", self.env)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
