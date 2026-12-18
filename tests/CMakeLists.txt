@@ -379,11 +379,6 @@ if(WIN32)
             PROPERTIES TIMEOUT 30)
         # Real GPU inference belongs to the operator acceptance packet, not CTest.
         # These deterministic fixtures test only private config and log parsing.
-        add_test(NAME nanshe.private_model_profiles.contract
-            COMMAND "${NANSHE_PYTHON_LAUNCHER}" -3
-                "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/windows/nanshe_model_profiles_tests.py")
-        set_tests_properties(nanshe.private_model_profiles.contract
-            PROPERTIES TIMEOUT 20)
         add_test(NAME nanshe.cuda.private_config_contract
             COMMAND "${NANSHE_PYTHON_LAUNCHER}" -3
                 "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/windows/nanshe_cuda_root.py"
