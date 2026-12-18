@@ -1,6 +1,7 @@
 #include <datapacket/NetworkPolicy.h>
 #include <array>
 #include <cstdint>
+#include <utility>
 namespace salix::datapacket {
 namespace {
 bool host_label(const std::string& host,std::size_t start,std::size_t end) {
@@ -68,11 +69,12 @@ bool public_ip(const std::string& ip) noexcept {
     std::array<unsigned,4> a{};
     if(!dotted_ipv4(ip,a))return false;
     const unsigned x=a[0],y=a[1],z=a[2];
-    if(x==0||x==10||x==127||x>=224||x==169&&y==254||
-       x==100&&y>=64&&y<=127||x==172&&y>=16&&y<=31||
-       x==192&&(y==168||y==0&&z==0||y==0&&z==2||y==88&&z==99)||
-       x==198&&(y==18||y==19||y==51&&z==100)||
-       x==203&&y==0&&z==113)return false;
+    if(x==0||x==10||x==127||x>=224||
+       (x==169&&y==254)||(x==100&&y>=64&&y<=127)||
+       (x==172&&y>=16&&y<=31)||
+       (x==192&&(y==168||(y==0&&(z==0||z==2))||(y==88&&z==99)))||
+       (x==198&&(y==18||y==19||(y==51&&z==100)))||
+       (x==203&&y==0&&z==113))return false;
     return true;
 }
 bool approved_endpoint(const std::vector<std::string>& resolved,

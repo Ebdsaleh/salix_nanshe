@@ -63,7 +63,7 @@ bool has_last(const PipelineOutcome& result,ItemState state) {
 bool run(const std::string& scenario) {
     Fetcher fetch;Store store;Scanner scanner;Approver approval;
     std::atomic<bool> cancel{false};
-    if(scenario=="no_scan")scanner.status=ScanResult::Unavailable;
+    if(scenario=="no_scan"||scenario=="unscanned_cannot_deliver")scanner.status=ScanResult::Unavailable;
     else if(scenario=="scan_error")scanner.status=ScanResult::Error;
     else if(scenario=="malware")scanner.status=ScanResult::Malicious;
     else if(scenario=="no_operator")approval.yes=false;
