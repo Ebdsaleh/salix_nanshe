@@ -62,6 +62,31 @@ foreach(required IN ITEMS
         message(FATAL_ERROR "Profile tool contract missing: ${required}")
     endif()
 endforeach()
+# The saved-config path MUST leave the parenthesised IF before invoking
+# Python, otherwise CMD eagerly expands %ERRORLEVEL% to a stale zero and
+# the run archive can falsely claim PASS after an actual RED.
+string(FIND "${runner}" "\n:model_accept_saved\n" saved_label)
+string(FIND "${runner}" "\n:model_accept_bad_args\n" bad_args_label)
+string(FIND "${runner}" "goto :model_accept_saved" saved_dispatch)
+if(saved_label LESS core_label OR bad_args_label LESS saved_label OR
+   saved_dispatch LESS core_label OR saved_dispatch GREATER saved_label)
+    message(FATAL_ERROR "Saved GGUF acceptance not separated from IF command block")
+endif()
+math(EXPR saved_length "${bad_args_label} - ${saved_label}")
+string(SUBSTRING "${runner}" ${saved_label} ${saved_length} saved_block)
+string(FIND "${saved_block}"
+    "py -3 \"%NANSHE_SCRIPT_DIR%nanshe_model_profiles.py\" accept\n exit /b %ERRORLEVEL%"
+    saved_python_exit)
+if(saved_python_exit LESS 0)
+    message(FATAL_ERROR "Native RED exit not propagated outside CMD IF block")
+endif()
+# Disallow the cmd /s quoting mode which turned the BAT path into
+# a literal quoted command and failed before the CUDA build.
+string(FIND "${python}" "\"cmd.exe\", \"/d\", \"/c\", \"call\"" safe_argv)
+string(FIND "${python}" "\"cmd.exe\", \"/d\", \"/s\"" unsafe_argv)
+if(safe_argv LESS 0 OR NOT unsafe_argv EQUAL -1)
+    message(FATAL_ERROR "CUDA child batch invocation has unsafe CMD quoting")
+endif()
 string(FIND "${runner}" "FULL_GRANITE_GGUF_PATH" old_placeholder)
 if(NOT old_placeholder EQUAL -1)
     message(FATAL_ERROR "Do not ship placeholder acceptance runner examples")
