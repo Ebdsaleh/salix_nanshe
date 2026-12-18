@@ -12,6 +12,13 @@ claimed here. The older chronology below is retained as historical context.
 
 Experimental C++17 local inference service and planned local-first chatbot/agent network.
 
+**Private Granite/Qwen configuration recovery (18 December 2026):**
+Nanshe's model acceptance runner now supports independent per-user GGUF
+settings and explicit read-only import from saved VCCC profiles.
+See [private model profiles](docs/PRIVATE_MODEL_PROFILES.md).
+The existing `set-model`/active model and CPU/CUDA build targets are
+preserved. New exact-SHA ERIDU native validation is still required.
+
 **New, separate DataPacket foundation (18 December 2026):** the `test`
 branch includes portable, passive `SDP1` packet framing, `DPM1` manifests,
 a bounded `DPR1` admission/audit journal, quarantine/scanner interfaces
