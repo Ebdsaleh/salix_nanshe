@@ -485,8 +485,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
      if not "%~2"=="" goto :model_accept_bad_args
      if not "%~3"=="" goto :model_accept_bad_args
      if not "%~4"=="" goto :model_accept_bad_args
-     py -3 "%NANSHE_SCRIPT_DIR%nanshe_model_profiles.py" accept
-     exit /b %ERRORLEVEL%
+     goto :model_accept_saved
  )
  if "%~2"=="" goto :model_accept_bad_args
  if "%~3"=="" goto :model_accept_bad_args
@@ -494,6 +493,12 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  rem Explicit legacy invocation retains its four original positions and wins
  rem over environment / saved per-user model settings.
  py -3 "%NANSHE_SCRIPT_DIR%nanshe_model_profiles.py" accept --granite "%~1" --qwen4 "%~2" --root "%~3" --layers "%~4"
+ exit /b %ERRORLEVEL%
+
+:model_accept_saved
+ rem Keep the Python call OUTSIDE CMD parentheses: %ERRORLEVEL% expanded
+ rem inside an IF block can capture the stale pre-call zero (false PASS).
+ py -3 "%NANSHE_SCRIPT_DIR%nanshe_model_profiles.py" accept
  exit /b %ERRORLEVEL%
 
 :model_accept_bad_args
