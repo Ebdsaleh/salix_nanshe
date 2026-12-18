@@ -85,9 +85,14 @@ bool ConsignmentReport::finished() const noexcept {
 std::vector<Digest> ConsignmentReport::admitted_hashes() const {
     std::vector<Digest> result;
     if(!finished())return result;
-    for(auto id:ids_)for(auto e=events_.rbegin();e!=events_.rend();++e)
-        if(e->item_id==id){if(e->state==ItemState::Admitted)
-            result.push_back(e->evidence.digest);break;}
+    for(const auto id:ids_) {
+        for(auto it=events_.rbegin();it!=events_.rend();++it) {
+            if(it->item_id!=id)continue;
+            if(it->state==ItemState::Admitted)
+                result.push_back(it->evidence.digest);
+            break;
+        }
+    }
     return result;
 }
 bool ConsignmentReport::serialize(std::vector<std::uint8_t>& output) const {
