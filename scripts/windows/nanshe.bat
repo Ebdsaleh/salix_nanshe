@@ -50,6 +50,13 @@ if /I "%NANSHE_ACTION%"=="web-search" goto :web_search
 if /I "%NANSHE_ACTION%"=="ground-web" goto :ground_web
 if /I "%NANSHE_ACTION%"=="protocol-demo" goto :protocol_demo
 if /I "%NANSHE_ACTION%"=="set-model" goto :set_model
+if /I "%NANSHE_ACTION%"=="set-granite" goto :set_granite
+if /I "%NANSHE_ACTION%"=="set-qwen4" goto :set_qwen4
+if /I "%NANSHE_ACTION%"=="models-status" goto :models_status
+if /I "%NANSHE_ACTION%"=="models-preflight" goto :models_preflight
+if /I "%NANSHE_ACTION%"=="import-vccc-models" goto :import_vccc_models
+if /I "%NANSHE_ACTION%"=="import-legacy-granite" goto :import_legacy_granite
+if /I "%NANSHE_ACTION%"=="import-legacy-qwen4" goto :import_legacy_qwen4
 if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo [NANSHE] ERROR: Unknown command "%NANSHE_ACTION%".
  goto :help_error
@@ -73,7 +80,8 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo   set-cuda-root PRIVATE per-user toolkit root: set-cuda-root "C:\Tools\Nvidia\CUDA\v12.9"
  echo   cuda-doctor Verify explicitly selected/private/discovered nvcc version
  echo   model-cuda-full Separate SM75 CUDA build and all dynamically discovered CTests
- echo   model-cuda-accept "GRANITE.gguf" "QWEN.gguf" "SOURCE_ROOT" "GPU_LAYERS"
+ echo   model-cuda-accept  Use saved Granite/Qwen GGUFs, source checkout and default 12 GPU layers
+ echo   model-cuda-accept "GRANITE" "QWEN" "ROOT" "GPU_LAYERS"  Legacy 4-argument override
  echo   model-probe Run single-turn GGUF completion: nanshe model-probe "MODEL.gguf" "prompt"
  echo   model-chat  Granite 3.3 text-only instruction probe: nanshe model-chat "MODEL.gguf" "prompt"
  echo   model-pipe Operator-started real CPU Granite named pipe: model-pipe active_model "SOURCE_ROOT"
@@ -85,7 +93,14 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo   find-file   Literal file search: find-file "ALLOWED_ROOT" "relative.txt" "text"
  echo   repo-search Explicit recursive repo READ: repo-search "ALLOWED_ROOT" "ASCII_LITERAL"
  echo   replay-model  Private logged Granite replay: replay-model active_model ^<--smoke^|"prompts.txt"^>
- echo   set-model  Store GGUF path privately outside Git: set-model "MODEL.gguf"
+ echo   set-model  Legacy active_model path outside Git ^(unchanged^)
+ echo   set-granite  Persist Granite GGUF privately, without changing legacy active_model
+ echo   set-qwen4    Persist Qwen4 GGUF privately, independent from Granite
+ echo   models-status  Validate both independent saved GGUFs and show origin/status
+ echo   models-preflight Check saved GGUFs, source root, layers and CUDA toolkit
+ echo   import-vccc-models  Explicit read-only import of BOTH VCCC saved profiles
+ echo   import-legacy-granite  Explicit import of legacy active_model as Granite
+ echo   import-legacy-qwen4    Explicit import of legacy active_model as Qwen
  echo   coverage   Not wired yet: fails explicitly rather than claiming coverage
  echo Set NANSHE_ROOT if checkout is not in the expected ERIDU directory.
  echo Optional: NANSHE_CONFIG=Release, NANSHE_CUDA=ON, NANSHE_BUILD, NANSHE_LOG_DIR.
@@ -437,16 +452,14 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  exit /b %ERRORLEVEL%
 
 :model_cuda_accept
- rem ONE explicit owner-native gate; no implicit pull/model download/driver edit.
- if "%~2"=="" exit /b 2
- if "%~3"=="" exit /b 2
- if "%~4"=="" exit /b 2
- if "%~5"=="" exit /b 2
+ rem Preserve immutable evidence even on a failed private preflight. Both
+ rem saved profiles are resolved by Python WITHOUT passing model paths through
+ rem CMD's for /f, code page or unquoted environment expansion.
  call :begin_evidence
  if errorlevel 1 exit /b 3
  echo [NANSHE] CUDA acceptance run: %NANSHE_RUN_ID%
- echo [NANSHE] Running CUDA build, CPU regressions, real model turns and citations.
- call :model_cuda_accept_core "%~2" "%~3" "%~4" "%~5" >"%NANSHE_EVIDENCE_DIR%\console_output.txt" 2>&1
+ echo [NANSHE] Validating both private GGUF profiles, CUDA toolkit and source root.
+ call :model_cuda_accept_core "%~2" "%~3" "%~4" "%~5" "%~6" >"%NANSHE_EVIDENCE_DIR%\console_output.txt" 2>&1
  set "NANSHE_RUN_RC=%ERRORLEVEL%"
  type "%NANSHE_EVIDENCE_DIR%\console_output.txt"
  set "NANSHE_OUTCOME=FAIL"
@@ -459,43 +472,33 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  exit /b %NANSHE_RUN_RC%
 
 :model_cuda_accept_core
- if not exist "%~1" (
-     echo [NANSHE] RED: Granite GGUF unavailable.
+ where py >nul 2>&1
+ if errorlevel 1 (
+     echo [NANSHE] RED: Python 3 launcher unavailable for private model preflight.
      exit /b 2
  )
- if not exist "%~2" (
-     echo [NANSHE] RED: Qwen GGUF unavailable.
+ if not "%~5"=="" (
+     echo [NANSHE] RED: model-cuda-accept accepts zero or four positional arguments.
      exit /b 2
  )
- if not exist "%~3\src\core\InferenceWorker.cpp" (
-     echo [NANSHE] RED: allowed source root must contain Nanshe C++ fixture.
-     exit /b 2
+ if "%~1"=="" (
+     if not "%~2"=="" goto :model_accept_bad_args
+     if not "%~3"=="" goto :model_accept_bad_args
+     if not "%~4"=="" goto :model_accept_bad_args
+     py -3 "%NANSHE_SCRIPT_DIR%nanshe_model_profiles.py" accept
+     exit /b %ERRORLEVEL%
  )
- echo [NANSHE] CUDA CANDIDATE SOURCE:
- git -C "%NANSHE_ROOT%" log -1 --format="%%H"
- git -C "%NANSHE_ROOT%" status --short --branch
- echo [NANSHE] Building CUDA and executing full CUDA-tree CTests.
- call "%~f0" model-cuda-full
- if errorlevel 1 exit /b 1
- echo [NANSHE] Rechecking separate CPU baseline at same HEAD.
- call "%~f0" model-full
- if errorlevel 1 exit /b 1
- if not exist "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-pipe.exe" exit /b 2
- if not exist "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-acceptance-client.exe" exit /b 2
- mkdir "%NANSHE_EVIDENCE_DIR%\cuda-granite"
- if errorlevel 1 exit /b 3
- py -3 "%NANSHE_SCRIPT_DIR%nanshe_cuda_smoke.py" "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-pipe.exe" "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-acceptance-client.exe" granite "%~1" "%~3" "%~4" "%NANSHE_EVIDENCE_DIR%\cuda-granite"
- if errorlevel 1 exit /b 1
- mkdir "%NANSHE_EVIDENCE_DIR%\cuda-qwen4"
- if errorlevel 1 exit /b 3
- py -3 "%NANSHE_SCRIPT_DIR%nanshe_cuda_smoke.py" "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-pipe.exe" "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-acceptance-client.exe" qwen4 "%~2" "%~3" "%~4" "%NANSHE_EVIDENCE_DIR%\cuda-qwen4"
- if errorlevel 1 exit /b 1
- mkdir "%NANSHE_EVIDENCE_DIR%\cuda-cpu-fallback"
- if errorlevel 1 exit /b 3
- py -3 "%NANSHE_SCRIPT_DIR%nanshe_cuda_smoke.py" "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-pipe.exe" "%NANSHE_CUDA_MODEL_BUILD%\nanshe-model-acceptance-client.exe" granite "%~1" "%~3" 0 "%NANSHE_EVIDENCE_DIR%\cuda-cpu-fallback"
- if errorlevel 1 exit /b 1
- echo [NANSHE] PASS: combined CUDA/CPU CTests and real Granite/Qwen/CPU grounded probes.
- exit /b 0
+ if "%~2"=="" goto :model_accept_bad_args
+ if "%~3"=="" goto :model_accept_bad_args
+ if "%~4"=="" goto :model_accept_bad_args
+ rem Explicit legacy invocation retains its four original positions and wins
+ rem over environment / saved per-user model settings.
+ py -3 "%NANSHE_SCRIPT_DIR%nanshe_model_profiles.py" accept --granite "%~1" --qwen4 "%~2" --root "%~3" --layers "%~4"
+ exit /b %ERRORLEVEL%
+
+:model_accept_bad_args
+ echo [NANSHE] RED: Specify no arguments for saved profiles, or all four legacy arguments.
+ exit /b 2
 
 :model_probe
  if not exist "%NANSHE_MODEL_EXE%" (
@@ -1026,6 +1029,42 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
      )
      "%NANSHE_CONVERSATION_EXE%" "%NANSHE_CONVERSATION_MODEL%"
  )
+ exit /b %ERRORLEVEL%
+
+:set_granite
+ if "%~2"=="" (
+     echo [NANSHE] RED: set-granite requires an existing absolute Granite GGUF path.
+     exit /b 2
+ )
+ py -3 "%NANSHE_SCRIPT_DIR%nanshe_model_profiles.py" set granite "%~2"
+ exit /b %ERRORLEVEL%
+
+:set_qwen4
+ if "%~2"=="" (
+     echo [NANSHE] RED: set-qwen4 requires an existing absolute Qwen4 GGUF path.
+     exit /b 2
+ )
+ py -3 "%NANSHE_SCRIPT_DIR%nanshe_model_profiles.py" set qwen4 "%~2"
+ exit /b %ERRORLEVEL%
+
+:models_status
+ py -3 "%NANSHE_SCRIPT_DIR%nanshe_model_profiles.py" status
+ exit /b %ERRORLEVEL%
+
+:models_preflight
+ py -3 "%NANSHE_SCRIPT_DIR%nanshe_model_profiles.py" preflight
+ exit /b %ERRORLEVEL%
+
+:import_vccc_models
+ py -3 "%NANSHE_SCRIPT_DIR%nanshe_model_profiles.py" import-vccc
+ exit /b %ERRORLEVEL%
+
+:import_legacy_granite
+ py -3 "%NANSHE_SCRIPT_DIR%nanshe_model_profiles.py" import-legacy granite
+ exit /b %ERRORLEVEL%
+
+:import_legacy_qwen4
+ py -3 "%NANSHE_SCRIPT_DIR%nanshe_model_profiles.py" import-legacy qwen4
  exit /b %ERRORLEVEL%
 
 :set_model
