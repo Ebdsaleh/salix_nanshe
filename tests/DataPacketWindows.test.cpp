@@ -7,6 +7,16 @@
 #include <string>
 #include <vector>
 int wmain() {
+    using salix::datapacket::ScanResult;
+    using salix::datapacket::windows::classify_amsi_result;
+    // The native Win32 SDK is required: these tests guard the exact macro
+    // name and the malware, administrator block and risk-score semantics.
+    if(classify_amsi_result(AMSI_RESULT_DETECTED)!=ScanResult::Malicious||
+       classify_amsi_result(AMSI_RESULT_BLOCKED_BY_ADMIN_START)!=ScanResult::Malicious||
+       classify_amsi_result(AMSI_RESULT_CLEAN)!=ScanResult::Clean||
+       classify_amsi_result(AMSI_RESULT_NOT_DETECTED)!=ScanResult::Clean||
+       classify_amsi_result(static_cast<AMSI_RESULT>(1234))!=ScanResult::Error)
+        return 8;
     wchar_t buffer[1024]{};
     const DWORD count=GetTempPathW(1024,buffer);
     if(count==0||count>=1024)return 2;

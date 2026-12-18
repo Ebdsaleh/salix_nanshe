@@ -5,6 +5,9 @@
 #include <windows.h>
 #include <amsi.h>
 namespace salix::datapacket::windows {
+// Interpret AMSI's documented result categories without treating an
+// intermediate provider-specific risk score as a clean admission.
+ScanResult classify_amsi_result(AMSI_RESULT value) noexcept;
 class WindowsQuarantine final : public IQuarantineStore {
 public:
     explicit WindowsQuarantine(std::wstring trusted_root);

@@ -105,6 +105,15 @@ bool WindowsQuarantine::read_immutable(const std::string& token,
                  &read,nullptr)||read!=candidate.size())return false;
     data=std::move(candidate);return true;
 }
+ScanResult classify_amsi_result(AMSI_RESULT value) noexcept {
+    if(AmsiResultIsMalware(value) ||
+       (value>=AMSI_RESULT_BLOCKED_BY_ADMIN_START &&
+        value<=AMSI_RESULT_BLOCKED_BY_ADMIN_END))
+        return ScanResult::Malicious;
+    if(value==AMSI_RESULT_CLEAN||value==AMSI_RESULT_NOT_DETECTED)
+        return ScanResult::Clean; // Negative result, NOT proof of provider identity.
+    return ScanResult::Error; // Provider-specific nonzero risk: hold.
+}
 AmsiScanner::AmsiScanner() {
     if(FAILED(AmsiInitialize(L"SalixNanshe.DataPacket.Quarantine",&context_)))
         context_=nullptr;
@@ -124,13 +133,7 @@ ScanEvidence AmsiScanner::scan(const std::vector<std::uint8_t>& bytes) {
          static_cast<ULONG>(scan_buffer.size()),L"PassiveQuarantine",
          nullptr,&result);
     if(FAILED(hr)){evidence.result=ScanResult::Error;return evidence;}
-    if(AmsiResultIsMalware(result)||
-       (result>=AMSI_RESULT_BLOCKED_BY_ADMIN_START &&
-        result<=AMSI_RESULT_BLOCKED_BY_ADMIN_END))
-        evidence.result=ScanResult::Malicious;
-    else if(result==AMSI_RESULT_CLEAN||result==AMSI_RESULT_NOT_DETECTED)
-        evidence.result=ScanResult::Clean; // Only "not detected", not safe.
-    else evidence.result=ScanResult::Error;
+    evidence.result=classify_amsi_result(result);
     return evidence;
 }
 } // namespace
