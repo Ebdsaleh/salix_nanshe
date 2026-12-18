@@ -218,7 +218,8 @@ class ModelProfileTests(unittest.TestCase):
         def fake_launch(command, **kwargs):
             launched.append(command)
             return SimpleNamespace(returncode=0)
-        with patch.object(profiles.subprocess, "run", side_effect=fake_launch):
+        with patch.object(profiles.subprocess, "run", side_effect=fake_launch), \
+                patch.object(profiles, "cuda_runtime_env", return_value={**env, "PATH": "synthetic-cuda-bin"}):
             profiles.run_accept(self.granite, self.qwen, root, 12, env)
         self.assertEqual(len(launched), 5)
         self.assertIn("model-cuda-full", launched[0][-1])
@@ -228,6 +229,19 @@ class ModelProfileTests(unittest.TestCase):
             self.assertNotIn(str(self.qwen), " ".join(cmd))
         self.assertEqual([x[4] for x in launched[2:]], ["granite", "qwen4", "granite"])
         self.assertEqual([x[7] for x in launched[2:]], ["12", "12", "0"])
+
+    def test_cuda_runtime_env_is_child_only_and_requires_dll(self):
+        cuda = self.base / "Private CUDA Toolkit"
+        runtime = cuda / "bin"
+        runtime.mkdir(parents=True)
+        env = {**self.env, "PATH": "inherited-tools"}
+        with patch.object(profiles, "selected_root", return_value=("per-user setting", cuda)):
+            with self.assertRaisesRegex(profiles.ConfigurationError, "cudart64_12.dll"):
+                profiles.cuda_runtime_env(env)
+            (runtime / "cudart64_12.dll").write_bytes(b"synthetic DLL marker, not executable")
+            child = profiles.cuda_runtime_env(env)
+        self.assertEqual(child["PATH"], str(runtime) + os.pathsep + "inherited-tools")
+        self.assertEqual(env["PATH"], "inherited-tools")
 
     def test_native_build_failure_is_red_not_configuration_failure(self):
         from types import SimpleNamespace

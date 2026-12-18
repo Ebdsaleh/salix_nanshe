@@ -430,6 +430,20 @@ def _run_batch(runner: Path, action: str, root: Path) -> None:
         raise NativeGateFailure(f"{action}: native build or CTest failed, exit_code={code}; review retained evidence")
 
 
+def cuda_runtime_env(env: Mapping[str, str]) -> dict[str, str]:
+    """Scoped CUDA DLL search path for launched model children, not OS PATH."""
+    selected = selected_root(dict(env), setting_file(dict(env)))
+    if not selected:
+        raise ConfigurationError("configured CUDA toolkit unavailable for native model subprocess")
+    runtime_dir = selected[1] / "bin"
+    if not (runtime_dir / "cudart64_12.dll").is_file():
+        raise ConfigurationError("configured CUDA toolkit lacks bin/cudart64_12.dll")
+    child_env = dict(env)
+    existing = child_env.get("PATH", "")
+    child_env["PATH"] = str(runtime_dir) + (os.pathsep + existing if existing else "")
+    return child_env
+
+
 def run_accept(g: Path, q: Path, root: Path, layers: int, env: Mapping[str, str]) -> None:
     evidence_path = env.get("NANSHE_EVIDENCE_DIR")
     if not evidence_path:
@@ -441,6 +455,7 @@ def run_accept(g: Path, q: Path, root: Path, layers: int, env: Mapping[str, str]
     # No successful native CUDA claim from a single preflight/status command.
     _run_batch(runner, "model-cuda-full", root)
     _run_batch(runner, "model-full", root)
+    smoke_env = cuda_runtime_env(env)
     config = env.get("NANSHE_CONFIG", "Debug")
     if config not in {"Debug", "Release"}:
         raise ConfigurationError("NANSHE_CONFIG must be Debug or Release")
@@ -458,7 +473,7 @@ def run_accept(g: Path, q: Path, root: Path, layers: int, env: Mapping[str, str]
         command = [sys.executable, str(smoke), str(server), str(client), profile,
                    str(model), str(root), str(n), str(output)]
         try:
-            code = subprocess.run(command, check=False, cwd=str(root)).returncode
+            code = subprocess.run(command, check=False, cwd=str(root), env=smoke_env).returncode
         except OSError as exc:
             raise ConfigurationError("model NSH1 smoke launcher unavailable") from exc
         if code:

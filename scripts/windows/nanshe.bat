@@ -437,6 +437,13 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo [NANSHE] CUDA SM: 75, GGML_CUDA=ON, build root "%NANSHE_CUDA_MODEL_BUILD%"
  "%NANSHE_SELECTED_CUDA_ROOT%\bin\nvcc.exe" --version
  if errorlevel 1 exit /b 2
+ rem Native CUDA model executables need cudart64_12.dll at process startup.
+ rem This PATH is scoped to the opt-in CUDA CMD child, never the machine PATH.
+ if not exist "%NANSHE_SELECTED_CUDA_ROOT%\bin\cudart64_12.dll" (
+     echo [NANSHE] RED: selected CUDA toolkit lacks bin\cudart64_12.dll.
+     exit /b 2
+ )
+ set "PATH=%NANSHE_SELECTED_CUDA_ROOT%\bin;%PATH%"
  cmake -S "%NANSHE_ROOT%" -B "%NANSHE_CUDA_MODEL_BUILD%" -G Ninja -DCMAKE_BUILD_TYPE=%NANSHE_CONFIG% -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=ON -DNANSHE_BUILD_RUNTIME=OFF -DNANSHE_ENABLE_LLAMA=ON -DNANSHE_CUDA_BUILD=ON -DGGML_CUDA=ON -DGGML_NATIVE=OFF -DGGML_CUDA_CUB_3DOT2=OFF -DCMAKE_CUDA_ARCHITECTURES=75 "-DCUDAToolkit_ROOT:PATH=%NANSHE_SELECTED_CUDA_ROOT%" "-DCMAKE_CUDA_COMPILER:FILEPATH=%NANSHE_SELECTED_CUDA_ROOT%\bin\nvcc.exe"
  if errorlevel 1 (
      echo [NANSHE] RED: isolated SM75 CUDA configuration failed; CPU cache unchanged.

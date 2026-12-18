@@ -403,6 +403,35 @@ if(NANSHE_ENABLE_LLAMA)
     endif()
 endif()
 
+# Direct CTest and nested CMake router tests need the configured CUDA runtime DLLs.
+# Do not depend on a user-wide PATH or deploy vendor DLL copies into the repo.
+if(NANSHE_CUDA_BUILD AND WIN32)
+    if(CMAKE_VERSION VERSION_LESS "3.22")
+        message(FATAL_ERROR "CUDA CTest runtime isolation requires CMake >= 3.22")
+    endif()
+    if(NOT EXISTS "${CUDAToolkit_ROOT}/bin/cudart64_12.dll")
+        message(FATAL_ERROR "Configured CUDA toolkit bin/cudart64_12.dll missing")
+    endif()
+    set(_nanshe_cuda_runtime_tests
+        nanshe.granite_conversation.unavailable_model
+        nanshe.granite_conversation.replay_parser
+        nanshe.granite_conversation.smoke_fixture
+        nanshe.granite_conversation.recall_scoring
+        nanshe.granite_conversation.grounded_prompt
+        nanshe.granite_conversation.tool_command_parser
+        nanshe.model_stdio.offline_frame
+        nanshe.model_pipe.cpu_profile_contract
+        nanshe.model_pipe.gpu_policy_contract
+        nanshe.model_pipe.synthetic_worker_contract
+        nanshe.model_pipe.rooted_router_contract
+        nanshe.llama.unavailable_model
+        nanshe.llama.granite_template_conformance
+        nanshe.llama.granite_history_template
+        nanshe.windows_model_loopback.unavailable_model)
+    set_tests_properties(${_nanshe_cuda_runtime_tests} PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${CUDAToolkit_ROOT}/bin")
+endif()
+
 message(STATUS "Nanshe runtime enabled: ${NANSHE_BUILD_RUNTIME}")
 message(STATUS "Nanshe CTest enabled: ${BUILD_TESTING}")
 message(STATUS "Nanshe optional llama.cpp probe: ${NANSHE_ENABLE_LLAMA}")

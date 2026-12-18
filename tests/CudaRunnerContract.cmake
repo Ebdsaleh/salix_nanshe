@@ -4,6 +4,8 @@ if(NOT DEFINED NANSHE_SOURCE_DIR)
 endif()
 file(READ "${NANSHE_SOURCE_DIR}/scripts/windows/nanshe.bat" runner)
 file(READ "${NANSHE_SOURCE_DIR}/scripts/windows/prepare-nanshe.bat" prepare)
+file(READ "${NANSHE_SOURCE_DIR}/scripts/windows/nanshe_model_profiles.py" profiles)
+file(READ "${NANSHE_SOURCE_DIR}/CMakeLists.txt" project_cmake)
 # Windows Git checkouts may use CRLF: normalise only the in-memory
 # test input, never rewrite the tracked batch files.
 string(REPLACE "\r\n" "\n" runner "${runner}")
@@ -38,7 +40,6 @@ foreach(required IN ITEMS
     "-DCMAKE_CUDA_ARCHITECTURES=75"
     "NANSHE_CUDA_MODEL_BUILD"
     "nanshe_cuda_root.py"
-    "nanshe_cuda_smoke.py"
     "model_cuda_accept_core"
     "NANSHE_CUDA_MODEL_CANON"
     "NANSHE_CPU_MODEL_CANON"
@@ -52,6 +53,30 @@ foreach(required IN ITEMS
         message(FATAL_ERROR "CUDA CMD contract missing ${required}")
     endif()
 endforeach()
+# The saved-profile Python controller launches the CUDA smoke, and both
+# direct CTest and the CMD/Python acceptance children require a local DLL path.
+foreach(required IN ITEMS
+    "nanshe_cuda_smoke.py"
+    "def cuda_runtime_env("
+    "cudart64_12.dll"
+    "env=smoke_env")
+    string(FIND "${profiles}" "${required}" found)
+    if(found LESS 0)
+        message(FATAL_ERROR "CUDA Python accept contract missing ${required}")
+    endif()
+endforeach()
+foreach(required IN ITEMS
+    "cudart64_12.dll"
+    "set \"PATH=%NANSHE_SELECTED_CUDA_ROOT%\\bin;%PATH%\"")
+    string(FIND "${runner}" "${required}" found)
+    if(found LESS 0)
+        message(FATAL_ERROR "CUDA CMD runtime contract missing ${required}")
+    endif()
+endforeach()
+string(FIND "${project_cmake}" "PATH=path_list_prepend:" ctest_runtime)
+if(ctest_runtime LESS 0)
+    message(FATAL_ERROR "Native CUDA CTest runtime PATH not scoped to toolkit")
+endif()
 string(FIND "${prepare}" "win-x64-%NANSHE_CONFIG%-llama-cuda" cuda_output)
 string(FIND "${prepare}" "win-x64-%NANSHE_CONFIG%-llama\"" cpu_output)
 if(cuda_output LESS 0 OR cpu_output LESS 0)
