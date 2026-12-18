@@ -49,6 +49,7 @@ add_library(salix_datapacket STATIC
     src/datapacket/Sha256.cpp
     src/datapacket/DataPacket.cpp
     src/datapacket/NetworkPolicy.cpp
+    src/datapacket/JsonSyntax.cpp
     src/datapacket/Manifest.cpp
     src/datapacket/Consignment.cpp
     src/datapacket/RetrievalPipeline.cpp)

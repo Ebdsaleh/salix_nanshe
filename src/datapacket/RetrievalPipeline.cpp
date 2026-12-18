@@ -1,5 +1,6 @@
 #include <datapacket/RetrievalPipeline.h>
 #include <datapacket/NetworkPolicy.h>
+#include <datapacket/JsonSyntax.h>
 #include <algorithm>
 #include <chrono>
 #include <utility>
@@ -67,9 +68,8 @@ bool detect_passive_mime(const std::vector<std::uint8_t>& bytes,
     while(at<finish&&(bytes[at]==' '||bytes[at]=='\n'||bytes[at]=='\t'||bytes[at]=='\r'))++at;
     while(finish>at&&(bytes[finish-1]==' '||bytes[finish-1]=='\n'||
           bytes[finish-1]=='\t'||bytes[finish-1]=='\r'))--finish;
-    if(finish>at && (bytes[at]=='{'||bytes[at]=='[') &&
-       (bytes[finish-1]=='}'||bytes[finish-1]==']')) {
-        // Shape recognition only: downstream MUST use a bounded JSON parser.
+    if(at<finish && (bytes[at]=='{'||bytes[at]=='[')) {
+        if(!valid_json_syntax(bytes))return false;
         mime="application/json";return true;
     }
     mime="text/plain";return true;
