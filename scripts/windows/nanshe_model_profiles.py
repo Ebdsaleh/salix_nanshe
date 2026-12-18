@@ -35,6 +35,10 @@ class ConfigurationError(Exception):
     """Actionable, non-path-disclosing private configuration error."""
 
 
+class NativeGateFailure(ConfigurationError):
+    """The requested native gate actually ran and returned nonzero."""
+
+
 def model_dir(env: Mapping[str, str]) -> Path:
     value = env.get("LOCALAPPDATA")
     if not value:
@@ -415,7 +419,7 @@ def _run_batch(runner: Path, action: str, root: Path) -> None:
     except OSError as exc:
         raise ConfigurationError("Windows CMD launcher unavailable for native build") from exc
     if code:
-        raise ConfigurationError(f"{action}: native build or CTest failed, exit_code={code}; review retained evidence")
+        raise NativeGateFailure(f"{action}: native build or CTest failed, exit_code={code}; review retained evidence")
 
 
 def run_accept(g: Path, q: Path, root: Path, layers: int, env: Mapping[str, str]) -> None:
@@ -450,7 +454,7 @@ def run_accept(g: Path, q: Path, root: Path, layers: int, env: Mapping[str, str]
         except OSError as exc:
             raise ConfigurationError("model NSH1 smoke launcher unavailable") from exc
         if code:
-            raise ConfigurationError(f"{profile}: model-backed {n}-layer NSH1 probe failed, exit_code={code}; review evidence")
+            raise NativeGateFailure(f"{profile}: model-backed {n}-layer NSH1 probe failed, exit_code={code}; review evidence")
     print("[NANSHE] PASS: CUDA/CPU CTests, Granite/Qwen GPU and zero-layer NSH1 acceptance", flush=True)
 
 
@@ -487,6 +491,9 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
             return 0
         print("Usage: set granite|qwen4 FULL_GGUF | status | import-vccc | import-legacy granite|qwen4 | preflight [--granite FILE --qwen4 FILE --root ROOT --layers 1..128] | accept [same options]", file=sys.stderr)
         return 2
+    except NativeGateFailure as exc:
+        print(f"[NANSHE] RED: {exc}", file=sys.stderr)
+        return 1
     except ConfigurationError as exc:
         print(f"[NANSHE] RED: {exc}", file=sys.stderr)
         return 2
