@@ -79,6 +79,29 @@ configured CUDA toolkit's nvcc version. The batch runner creates the
 immutable evidence run-ID **before** preflight when acceptance is requested,
 so a RED still produces recoverable logs and SHA-256 sidecars.
 
+## CMD launcher correction and evidence integrity
+
+The first owner-native saved-profile run `NANSHE-20261218-194524-716b7e3b`
+confirmed both persisted models and CUDA Toolkit 12.9, but Windows
+rejected the nested batch invocation before running CMake or CTest.
+The archived inner manifest incorrectly reported PASS/zero despite the
+console's RED: the saved-profile branch had a `%ERRORLEVEL%` expansion
+inside a parenthesised CMD `IF` block. **Do not treat that archive as
+native acceptance.** Preserve it unchanged.
+
+The repair launches the trusted batch file as separate Windows CMD
+arguments (`cmd.exe /d /c call`, without `/s` quote stripping), allows
+Unicode/spaces in its checkout path but rejects CMD metacharacters, and
+returns Python's native failure status from an unparenthesised batch
+label. Regression tests cover launcher argument framing, expected RED
+status, and an actual Windows-only synthetic batch child fixture. All
+real model paths remain private and are never embedded in CMD commands.
+
+The Windows child-process fixture must pass at the repaired exact SHA
+before accepting the source. The historical archive manifest is an
+**unreliable outcome assertion**, though its original ZIP and matching
+SHA-256 sidecar establish byte integrity.
+
 ## One-command acceptance from a fresh x64 Developer CMD
 
 **After both private settings are valid**, and from the existing
