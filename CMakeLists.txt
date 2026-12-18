@@ -43,6 +43,36 @@ else()
     target_compile_options(nanshe_core PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 
+# Portable Salix DataPacket v1. No inference, CUDA, OS, scanner, or
+# network implementation dependencies; candidate for later extraction.
+add_library(salix_datapacket STATIC
+    src/datapacket/Sha256.cpp
+    src/datapacket/DataPacket.cpp
+    src/datapacket/NetworkPolicy.cpp
+    src/datapacket/Manifest.cpp
+    src/datapacket/Consignment.cpp
+    src/datapacket/RetrievalPipeline.cpp)
+target_include_directories(salix_datapacket PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_features(salix_datapacket PUBLIC cxx_std_17)
+target_link_libraries(salix_datapacket PUBLIC Threads::Threads)
+if(MSVC)
+    target_compile_options(salix_datapacket PRIVATE /W4 /WX)
+else()
+    target_compile_options(salix_datapacket PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
+# Win32 quarantine/AMSI is a separately linked optional implementation.
+# This library does NOT install services or enable network downloads.
+if(WIN32)
+    add_library(salix_datapacket_wininspect STATIC
+        src/datapacket/windows/WindowsInspection.cpp)
+    target_link_libraries(salix_datapacket_wininspect PUBLIC
+        salix_datapacket PRIVATE amsi bcrypt)
+    if(MSVC)
+        target_compile_options(salix_datapacket_wininspect PRIVATE /W4 /WX)
+    endif()
+endif()
+
 # The named-pipe transport is a Windows-only library, not a production daemon.
 # Explicit current-user ACL and local-only pipe restrictions are part of the code.
 if(WIN32)

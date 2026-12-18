@@ -24,6 +24,43 @@ foreach(scenario IN ITEMS
         COMMAND nanshe_core_contract_test "${scenario}")
 endforeach()
 
+# SDP1 and DPM1 isolated portable contracts. Neither target contains
+# inference, CUDA, Windows APIs or any live network adapter.
+add_executable(nanshe_datapacket_codec_test DataPacketCodec.test.cpp)
+target_link_libraries(nanshe_datapacket_codec_test PRIVATE salix_datapacket)
+add_executable(nanshe_datapacket_pipeline_test DataPacketPipeline.test.cpp)
+target_link_libraries(nanshe_datapacket_pipeline_test PRIVATE salix_datapacket)
+if(MSVC)
+    target_compile_options(nanshe_datapacket_codec_test PRIVATE /W4 /WX)
+    target_compile_options(nanshe_datapacket_pipeline_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_datapacket_codec_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_compile_options(nanshe_datapacket_pipeline_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    sha_empty sha_abc sha_million
+    packet_roundtrip packet_hash packet_header packet_length packet_flags
+    packet_version packet_type packet_trailing packet_reserved packet_mime
+    packet_atomic packet_oversize
+    manifest_roundtrip manifest_corrupt manifest_trailing manifest_bad_reserved
+    manifest_truncated manifest_atomic manifest_duplicate_id manifest_duplicate_url
+    manifest_budget manifest_zero manifest_http manifest_overlong
+    url_https url_userinfo url_loopback url_private url_ipv6 url_bad_dns url_redirect
+    state_invalid state_scan_gate state_reject state_path
+    report_immutable report_deterministic reputation_reversible)
+    add_test(NAME "nanshe.datapacket.codec.${scenario}"
+        COMMAND nanshe_datapacket_codec_test "${scenario}")
+endforeach()
+foreach(scenario IN ITEMS
+    admitted roundtrip no_execute no_scan scan_error malware no_operator
+    tampered_quarantine lost_quarantine fetch_failure private_ip loopback_ip
+    metadata_ip dns_rebind tls_missing unpinned redirect_to_private
+    redirect_to_http status_302 mime_mismatch header_lie oversized
+    unsupported_content cancelled unscanned_cannot_deliver)
+    add_test(NAME "nanshe.datapacket.pipeline.${scenario}"
+        COMMAND nanshe_datapacket_pipeline_test "${scenario}")
+endforeach()
+
 # Pure framing contracts: independent of Windows, sockets and the model.
 add_executable(nanshe_frame_contract_test FrameProtocol.test.cpp)
 target_link_libraries(nanshe_frame_contract_test PRIVATE nanshe_core)
