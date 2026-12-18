@@ -62,6 +62,18 @@ foreach(scenario IN ITEMS
         COMMAND nanshe_datapacket_pipeline_test "${scenario}")
 endforeach()
 
+# Actual Win32 quarantine file and AMSI adapter API smoke (no network).
+if(WIN32)
+    add_executable(nanshe_datapacket_win_test DataPacketWindows.test.cpp)
+    target_link_libraries(nanshe_datapacket_win_test PRIVATE salix_datapacket_wininspect)
+    if(MSVC)
+        target_compile_options(nanshe_datapacket_win_test PRIVATE /W4 /WX)
+    endif()
+    add_test(NAME nanshe.datapacket.windows_quarantine
+        COMMAND nanshe_datapacket_win_test)
+    set_tests_properties(nanshe.datapacket.windows_quarantine PROPERTIES TIMEOUT 15)
+endif()
+
 # Pure framing contracts: independent of Windows, sockets and the model.
 add_executable(nanshe_frame_contract_test FrameProtocol.test.cpp)
 target_link_libraries(nanshe_frame_contract_test PRIVATE nanshe_core)
