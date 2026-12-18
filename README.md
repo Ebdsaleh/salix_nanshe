@@ -12,6 +12,16 @@ claimed here. The older chronology below is retained as historical context.
 
 Experimental C++17 local inference service and planned local-first chatbot/agent network.
 
+**New, separate DataPacket foundation (18 December 2026):** the `test`
+branch includes portable, passive `SDP1` packet framing, `DPM1` manifests,
+a bounded `DPR1` admission/audit journal, quarantine/scanner interfaces
+and a separate Win32 quarantine/AMSI adapter. See
+[DataPacket v1](docs/DATAPACKET_V1.md). A source-blob-verified isolated
+GCC and Clang sanitizer subset has passed **68/68 portable tests** in each
+configuration; full ERIDU Windows, CPU/CUDA and Win32 adapter validation
+remain pending for this NEW source. **No unrestricted live downloader exists.**
+Existing NSH1, CUDA and inference code has not been modified.
+
 **Windows status (2026-12-16):** ERIDU accepted **137/137 CPU-model CTests**
 at `fd65c17`. A supervised five-turn Granite demo completed all 5 real
 inference calls, but its functional gate was **RED**: repository search
