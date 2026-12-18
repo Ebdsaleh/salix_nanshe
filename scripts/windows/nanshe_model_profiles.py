@@ -413,13 +413,13 @@ def _run_batch(runner: Path, action: str, root: Path) -> None:
     # Model paths never pass through cmd.exe. All batch invocations use only a
     # trusted checked source runner and a fixed action token.
     # Windows cmd /s /c may strip the inner quotes from a quoted BAT
-    # invocation, producing a literal \\"C:\\...\\nanshe.bat\\" command.
+    # invocation may present the path's surrounding quotes as literal characters.
     # Supply CALL and the checked script path as separate argv components;
     # Python quotes spaced/Unicode paths via Windows list2cmdline. No GGUF
     # paths or other untrusted content enter the command interpreter.
     if action not in ("model-cuda-full", "model-full"):
         raise ConfigurationError("unsupported native build action")
-    if any(ch in str(runner) for ch in '"%&|<>^!\\r\\n'):
+    if any(ch in str(runner) for ch in '"%&|<>^!\r\n'):
         raise ConfigurationError("checkout path contains unsafe CMD metacharacters")
     try:
         code = subprocess.run(["cmd.exe", "/d", "/c", "call", str(runner), action],
