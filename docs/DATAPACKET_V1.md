@@ -1,0 +1,120 @@
+# Salix DataPacket v1 — portable passive data boundary
+
+Status: development candidate on `test`; no final interoperable format or production
+network security guarantee. Introduced after the Nanshe CUDA baseline
+`abb3f00a52c98912139c2bbc17aba5274f028779`. This is not a new
+repository. All three message families are independent of llama.cpp, NSH1,
+CUDA, Win32, and any network transport.
+
+## SDP1: passive typed packet
+
+The packet starts with exactly 64 bytes, explicitly little-endian:
+
+| Offset | Width | Field |
+| --- | ---: | --- |
+| 0 | 4 | ASCII `SDP1` |
+| 4 | 2 | Wire version = 1 |
+| 6 | 2 | Passive packet kind (1 text, 2 binary, 3 manifest, 4 report) |
+| 8 | 4 | Zero flags / reserved |
+| 12 | 8 | Nonzero request/response correlation ID |
+| 20 | 4 | Payload length |
+| 24 | 4 | Canonical MIME descriptor length |
+| 28 | 32 | SHA-256 of exact payload bytes |
+| 60 | 4 | Reserved zero |
+
+The MIME descriptor bytes and passive payload follow immediately, without
+padding. Maximum MIME descriptor length: 96 ASCII bytes, canonical lowercase
+type/subtype. Maximum payload: 1 MiB. Parser rejects extra trailing data,
+unknown versions/types, nonzero reserved fields, impossible lengths, and
+hash mismatches. The supplied SHA-256 is **integrity metadata**, not proof of
+the source's identity or trustworthiness. Packet fields carry no command,
+permission, executable path, or callback capability. Consumers must still
+parse each payload defensively and reject prompt-injection instructions.
+
+## DPM1: declarative retrieval manifest
+
+Canonical `DPM1` manifest begins with 4-byte magic, 16-bit version,
+16-bit item count, 64-bit manifest ID, and 64-bit correlation ID.
+Each item contains a nonzero 64-bit ID, 32-bit maximum bytes, bounded
+16-bit URL/MIME/purpose lengths and reserved-zero fields, then explicit
+UTF-8/ASCII descriptor bytes. Reject duplicate item IDs or identical URLs,
+unknown version, trailing bytes, oversized descriptors or exceeding
+consignment quota. Maximum 16 items, 1 MiB per item and 8 MiB total.
+Manifest text is passive: parsing a manifest does not grant permission to
+fetch URLs or write to disk.
+
+Version 1 URL policy is intentionally narrow: canonical ASCII
+`https://` DNS names, no username/port/IP-literal/IPv6 URL authority,
+no insecure redirects or alternate schemes. The public-IP policy rejects
+recognized private, loopback, link-local, metadata-service and testing
+ranges; all observed DNS results and the actual connected peer must pass.
+This policy **alone is insufficient to secure a live HTTP request**: a
+future native fetcher must perform TLS verification, bind the destination
+socket to the checked resolved peer address, revalidate every redirect, and
+enforce byte/time budgets during the transfer. No live fetch adapter is
+currently enabled. Do not connect arbitrary user URLs to WinHTTP or VCCC.
+
+## DPR1: bounded consignment event journal
+
+`ConsignmentReport` stores immutable event snapshots, allowing
+Planned -> Downloading -> Quarantined -> Scanning ->
+Admitted / Rejected / Held, with terminal states immutable.
+Admitted requires a clean scan result, scanner identity and version label,
+detected/expected MIME agreement, a nonempty hash and explicit exact-hash
+operator approval. The report encodes manifest/correlation/item identity,
+UTC epoch milliseconds, elapsed timings, original/final URLs, domains,
+redirect chain, resolved/connected IPs, size, SHA-256, scan results and
+admission reasons. `DPR1` serialization is deterministic and bounded to
+1 MiB. The current report is **in-memory append-only**, and its encoded
+form has no implemented reader, crash recovery, durable storage, or
+signing. Those are later gates, not implied by this source.
+
+Reputation decisions are separated by hash, URL, domain and IP and are
+reversible operator actions. A malicious file does not automatically block
+a shared CDN, domain or IP address. History is bounded and currently
+in-memory only.
+
+## Quarantine and scanning boundary
+
+Portable `RetrievalPipeline` uses explicit injected interfaces:
+`IRestrictedFetcher`, `IQuarantineStore`, `IContentScanner`,
+`IAdmission`. Its one-consignment async worker rejects missing/unsafe
+fetch evidence, content over quota, unexpected MIME/signatures, malformed
+JSON, changed quarantine content, failed/unavailable/malicious scanners
+and absent specific operator approval. It emits no admitted packet before
+all gates pass.
+
+Windows has separately linked `WindowsQuarantine` (opaque random
+non-executable `.quarantine` filenames, no silent directory creation,
+write/flush/readback and file reparse-point refusal) and
+`AmsiScanner` (AMSI API result, fail closed on errors/unavailability).
+Its `AMSI.API.v1` label is an API identifier, **not installed antivirus
+signature version**. A clean / not-detected result does not guarantee safety.
+Additional file locking, ACL/TOCTOU, path swap, crash recovery, image
+decoding/format authenticity and security review remain open; quarantine
+is not a permission sandbox.
+
+No automatic web research, downloader, packet consumption by VCCC,
+arbitrary shell execution, cloud services, new privileged tools,
+NSH1 replacement or CUDA change is introduced by this module.
+
+## Tests and owner-native gate
+
+Nanshe CMake builds `salix_datapacket` in ordinary portable, CPU and CUDA
+configurations, independent of GGUF and Windows dependencies. A separate
+Windows-only `salix_datapacket_wininspect` target requires AMSI and BCrypt.
+Portable codec/manifest/state/pipeline tests register **68** scenarios;
+the Windows adapter has a separate smoke test. Actual test count is
+determined by CTest discovery.
+
+A source-blob-matched isolated GNU C++17 build and Clang ASan/UBSan build
+both passed 68/68 portable scenarios. That is **developer-side evidence only**,
+not Nanshe's full CMake checkout, Windows/AMSI execution, the accepted
+CPU/CUDA regression gate, a network download, or an independent audit.
+Before accepting this candidate on ERIDU, run one exact-SHA native gate
+with CPU and CUDA builds, all discovered tests (including Windows
+quarantine), retained RED/GREEN logs, and no implicit PR merge.
+
+The prior GPU acceptance applies only to source
+`abb3f00a52c98912139c2bbc17aba5274f028779` and is not inherited
+by later source commits.
