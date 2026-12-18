@@ -115,12 +115,16 @@ ScanEvidence AmsiScanner::scan(const std::vector<std::uint8_t>& bytes) {
     evidence.provider="Windows.AMSI";
     evidence.version="AMSI.API.v1"; // Not the installed AV signature version.
     if(!context_||bytes.empty()||bytes.size()>MaxItemBytes)return evidence;
+    // AMSI's documented AmsiScanBuffer signature takes mutable PVOID,
+    // despite the buffer being input-only. Use an isolated bounded copy so
+    // neither a provider nor the Windows API can mutate the caller's bytes.
+    std::vector<std::uint8_t> scan_buffer(bytes);
     AMSI_RESULT result=AMSI_RESULT_NOT_DETECTED;
-    const auto hr=AmsiScanBuffer(context_,bytes.data(),
-         static_cast<ULONG>(bytes.size()),L"PassiveQuarantine",
+    const auto hr=AmsiScanBuffer(context_,scan_buffer.data(),
+         static_cast<ULONG>(scan_buffer.size()),L"PassiveQuarantine",
          nullptr,&result);
     if(FAILED(hr)){evidence.result=ScanResult::Error;return evidence;}
-    if(AMSI_RESULT_IS_MALWARE(result)||
+    if(AmsiResultIsMalware(result)||
        (result>=AMSI_RESULT_BLOCKED_BY_ADMIN_START &&
         result<=AMSI_RESULT_BLOCKED_BY_ADMIN_END))
         evidence.result=ScanResult::Malicious;
