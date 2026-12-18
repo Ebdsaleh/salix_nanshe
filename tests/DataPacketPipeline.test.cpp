@@ -1,0 +1,130 @@
+#include <datapacket/RetrievalPipeline.h>
+#include <datapacket/NetworkPolicy.h>
+#include <iostream>
+#include <string>
+#include <vector>
+using namespace salix::datapacket;
+namespace {
+const std::string url="https://docs.example.org/research";
+DataPacketManifest manifest() {
+    DataPacketManifest m;m.id=101;m.correlation_id=303;
+    m.items.push_back({7,url,"text/plain","research",1024});return m;
+}
+struct Fetcher final : IRestrictedFetcher {
+    FetchEvidence evidence;
+    bool success=true;
+    unsigned calls=0;
+    Fetcher() {
+        evidence.http_status=200;
+        evidence.response_mime="text/plain";
+        evidence.bytes={'h','e','l','l','o'};
+        evidence.hops={{url,{"8.8.8.8"},"8.8.8.8",true,true}};
+    }
+    bool acquire(const ManifestItem&,const std::atomic<bool>&,FetchEvidence& result) override {
+        ++calls;
+        if(!success)return false;
+        result=evidence;return true;
+    }
+};
+struct Store final : IQuarantineStore {
+    std::vector<std::uint8_t> copy;
+    bool corrupt=false,unavailable=false,staged=false;
+    bool stage(const std::vector<std::uint8_t>& bytes,std::string& token) override {
+        staged=true;
+        copy=bytes;token="quarantine-token";return true;
+    }
+    bool read_immutable(const std::string&,std::vector<std::uint8_t>& out) override {
+        if(unavailable)return false;
+        out=copy;
+        if(corrupt&&!out.empty())out.back()^=1;
+        return true;
+    }
+};
+struct Scanner final : IContentScanner {
+    ScanResult status=ScanResult::Clean;
+    unsigned calls=0;
+    ScanEvidence scan(const std::vector<std::uint8_t>&) override {
+        ++calls;return {status,"mock-scanner","fixture-v1"};
+    }
+};
+struct Approver final : IAdmission {
+    bool yes=true;
+    unsigned calls=0;
+    bool exact_hash_approved(std::uint64_t id,
+                const Digest&,const std::string& mime) override {
+        ++calls;
+        return yes&&id==7&&mime=="text/plain";
+    }
+};
+bool has_last(const PipelineOutcome& result,ItemState state) {
+    const auto& events=result.report.events();
+    return !events.empty()&&events.back().state==state;
+}
+bool run(const std::string& scenario) {
+    Fetcher fetch;Store store;Scanner scanner;Approver approval;
+    std::atomic<bool> cancel{false};
+    if(scenario=="no_scan")scanner.status=ScanResult::Unavailable;
+    else if(scenario=="scan_error")scanner.status=ScanResult::Error;
+    else if(scenario=="malware")scanner.status=ScanResult::Malicious;
+    else if(scenario=="no_operator")approval.yes=false;
+    else if(scenario=="tampered_quarantine")store.corrupt=true;
+    else if(scenario=="lost_quarantine")store.unavailable=true;
+    else if(scenario=="fetch_failure")fetch.success=false;
+    else if(scenario=="private_ip")fetch.evidence.hops[0].connected_ip="10.0.0.1";
+    else if(scenario=="loopback_ip")fetch.evidence.hops[0].connected_ip="127.0.0.1";
+    else if(scenario=="metadata_ip")fetch.evidence.hops[0].connected_ip="169.254.169.254";
+    else if(scenario=="dns_rebind")fetch.evidence.hops[0].resolved_ips={"8.8.8.8"};
+    else if(scenario=="tls_missing")fetch.evidence.hops[0].tls_verified=false;
+    else if(scenario=="unpinned")fetch.evidence.hops[0].peer_pinned=false;
+    else if(scenario=="redirect_to_private")fetch.evidence.hops.push_back({
+        "https://private.example.org/data",{"192.168.0.4"},"192.168.0.4",true,true});
+    else if(scenario=="redirect_to_http")fetch.evidence.hops.push_back({
+        "http://docs.example.org/insecure",{"8.8.8.8"},"8.8.8.8",true,true});
+    else if(scenario=="status_302")fetch.evidence.http_status=302;
+    else if(scenario=="mime_mismatch")fetch.evidence.response_mime="image/png";
+    else if(scenario=="header_lie")fetch.evidence.bytes={137,80,78,71,13,10,26,10,0};
+    else if(scenario=="oversized")fetch.evidence.bytes.resize(1025,'x');
+    else if(scenario=="unsupported_content")fetch.evidence.bytes={'%','P','D','F','-','1'};
+    else if(scenario=="cancelled")cancel=true;
+    else if(scenario!="admitted"&&scenario!="roundtrip"&&
+            scenario!="no_execute"&&scenario!="unscanned_cannot_deliver")
+        return false;
+    if(scenario=="dns_rebind")fetch.evidence.hops[0].connected_ip="8.8.4.4";
+    RetrievalPipeline pipeline(fetch,store,scanner,approval);
+    auto outcome=pipeline.submit(manifest(),cancel).get();
+    const bool admitted=scenario=="admitted"||scenario=="roundtrip"||
+                        scenario=="no_execute";
+    if(admitted) {
+        if(!outcome.valid||!outcome.report.finished()||
+           outcome.admitted.size()!=1||!has_last(outcome,ItemState::Admitted))
+            return false;
+        const auto& item=outcome.admitted[0];
+        if(item.item_id!=7||item.packet.kind!=PacketKind::PassiveText||
+           item.packet.mime!="text/plain"||item.packet.correlation_id!=303)
+            return false;
+        if(scenario=="roundtrip"){
+            std::vector<std::uint8_t> serialized;
+            Packet recovered;
+            return encode_packet(item.packet,serialized)&&
+                decode_packet(serialized,recovered)&&
+                recovered.payload==fetch.evidence.bytes;
+        }
+        if(scenario=="no_execute")
+            return item.packet.payload==fetch.evidence.bytes;
+        return scanner.calls==1&&approval.calls==1&&store.staged;
+    }
+    if(!outcome.admitted.empty()||!outcome.report.finished())return false;
+    if(scenario=="cancelled")return fetch.calls==0&&has_last(outcome,ItemState::Held);
+    if(scenario=="no_scan"||scenario=="scan_error"||
+       scenario=="no_operator"||scenario=="tampered_quarantine"||
+       scenario=="lost_quarantine"||scenario=="unscanned_cannot_deliver")
+        return has_last(outcome,ItemState::Held);
+    return has_last(outcome,ItemState::Rejected);
+}
+}
+int main(int argc,char** argv){
+    if(argc!=2)return 2;
+    const bool ok=run(argv[1]);
+    if(!ok){std::cerr<<"FAIL pipeline "<<argv[1]<<'\n';return 1;}
+    std::cout<<"PASS pipeline "<<argv[1]<<'\n';return 0;
+}
