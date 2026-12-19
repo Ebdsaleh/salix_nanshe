@@ -440,7 +440,8 @@ foreach(scenario IN ITEMS
     forged_peer_pin_dialed_ip_mismatch forged_tls_hostname_mismatch
     forged_tls_untrusted_chain forged_redirect_dns_rebind
     redirect_loop_revisits_url stream_overrun_truncated_as_complete
-    stream_overrun_attested_incomplete)
+    stream_overrun_attested_incomplete
+    stream_ceiling_enforced_before_buffering cancel_stops_reads_after_signal)
     add_test(NAME "nanshe.datapacket.transport_binding.contract_closed.${scenario}"
         COMMAND nanshe_transport_binding_test "${scenario}" expect=closed)
     set_tests_properties("nanshe.datapacket.transport_binding.contract_closed.${scenario}"
@@ -458,7 +459,7 @@ add_test(NAME nanshe.datapacket.transport_binding.contract_status_report
     COMMAND nanshe_transport_binding_test --status)
 set_tests_properties(nanshe.datapacket.transport_binding.contract_status_report
     PROPERTIES TIMEOUT 10 LABELS "datapacket;transport_binding;status_report"
-    PASS_REGULAR_EXPRESSION "CONTRACT_SUMMARY closed=7 open=0 deferred=6")
+    PASS_REGULAR_EXPRESSION "CONTRACT_SUMMARY closed=9 open=0 deferred=5")
 
 # Checkpoint 4: attestation primitives and pipeline trust-boundary tests.
 add_executable(nanshe_connection_attestation_test ConnectionAttestation.test.cpp)
@@ -511,4 +512,29 @@ foreach(scenario IN ITEMS
         COMMAND nanshe_replay_ledger_test "${scenario}")
     set_tests_properties("nanshe.datapacket.replay.${scenario}"
         PROPERTIES TIMEOUT 20 LABELS "datapacket;replay")
+endforeach()
+
+# Checkpoint 5 Phase B: BoundedFetchDriver (scripted streams only; no sockets).
+add_executable(nanshe_bounded_fetch_driver_test BoundedFetchDriver.test.cpp)
+target_link_libraries(nanshe_bounded_fetch_driver_test PRIVATE salix_datapacket)
+if(MSVC)
+    target_compile_options(nanshe_bounded_fetch_driver_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_bounded_fetch_driver_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    happy_path_admitted_by_real_pipeline exact_cap_ok cap_plus_one_oversized
+    oversized_never_buffered declared_length_over_cap declared_length_short
+    declared_length_long empty_body_incomplete mid_stream_failure
+    connect_failure default_stream_fails_closed connect_timeout total_timeout_mid_stream
+    clock_regression_before_read clock_regression_during_read cancel_before_connect
+    cancel_before_first_read cancel_mid_stream_no_further_reads cancel_at_end_of_stream
+    read_overrun_rejected zero_length_data_rejected close_called_once_every_path
+    invalid_limits_rejected invalid_item_rejected invalid_signer_rejected
+    too_many_hops_rejected attestation_binds_content driver_sets_ids_and_complete
+    partial_transfer_leaves_no_evidence replayed_driver_output_refused)
+    add_test(NAME "nanshe.datapacket.bounded_fetch.${scenario}"
+        COMMAND nanshe_bounded_fetch_driver_test "${scenario}")
+    set_tests_properties("nanshe.datapacket.bounded_fetch.${scenario}"
+        PROPERTIES TIMEOUT 10 LABELS "datapacket;bounded_fetch")
 endforeach()

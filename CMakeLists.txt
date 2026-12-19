@@ -53,6 +53,7 @@ add_library(salix_datapacket STATIC
     src/datapacket/Manifest.cpp
     src/datapacket/Consignment.cpp
     src/datapacket/ReplayLedger.cpp
+    src/datapacket/BoundedFetchDriver.cpp
     src/datapacket/ConnectionAttestation.cpp
     src/datapacket/RetrievalPipeline.cpp)
 target_include_directories(salix_datapacket PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")

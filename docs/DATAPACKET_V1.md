@@ -214,3 +214,33 @@ process (restricted token, ACL-protected named pipe, receives only driver-derive
 transfer records, never arbitrary observations) and/or an asymmetric signature
 (for example ECDSA P-256 via CNG with a non-exportable key) so the pipeline holds a
 public key only.
+
+## Replay protection (CP5 Phase A2)
+
+`NonceLedger` (injected `IMonotonicClock`) bounds replay state: at most
+`max_entries` nonces (default 1024, hard max 65536, reserved at construction) and
+a `lifetime_ms` (default 120000, hard max 600000). An attestation signed at time I
+is acceptable for now in [I, I + lifetime]; the nonce is remembered until it would
+be rejected as Expired anyway, so no entry is evicted early and none is dropped
+while a replay could still be accepted. Fail-closed verdicts: Replay, Expired,
+FutureTimestamp, ClockRegression (no state change), CapacityExhausted (no
+eviction), InvalidNonce, InvalidConfiguration. The ledger is thread-safe and may
+be shared by pipelines. It is not persisted: a restart forgets nonces, so replay
+across a restart inside the lifetime is not covered.
+
+## BoundedFetchDriver (CP5 Phase B)
+
+`BoundedFetchDriver` consumes an abstract `IConnectionStream` (hop facts and bytes
+only) and, with an injected clock and `RestrictedFetchBudget`, enforces the byte
+ceiling before any byte is retained (it requests at most one byte past the cap),
+connect and total timeouts, cancellation before every read, and complete-or-nothing
+transfers. On every failure the evidence is cleared. On success the driver, not the
+stream, derives completeness, size, hash, IDs, nonce and time and signs them with
+its `AttestationSigner`. No live HTTPS adapter exists.
+
+Limits: a blocking `read` cannot be pre-empted, so a real stream must enforce
+socket timeouts; per-hop connect timing and redirect revalidation are CP7; the
+stream's hop facts are still only as truthful as the stream (socket-derived
+observations are deferred). `IRestrictedFetcher::acquire` has no manifest or
+correlation IDs, so the driver takes them in `FetchContext`; extending the
+interface is an owner decision and was not done.

@@ -20,6 +20,7 @@
 // the registry disagrees, so test names/labels cannot silently drift.
 // Exit codes: 0 pass, 1 contract/guard violated, 2 usage/unknown scenario,
 // 3 unexpected GREEN for an Open contract, 4 registry/expectation mismatch.
+#include <datapacket/BoundedFetchDriver.h>
 #include <datapacket/ConnectionAttestation.h>
 #include <datapacket/RestrictedFetchBudget.h>
 #include <datapacket/RetrievalPipeline.h>
@@ -260,14 +261,16 @@ const Row registry[] = {
      "truncating adapter without attestation is refused"},
     {"stream_overrun_attested_incomplete", Status::Closed, "CP4",
      "authentic attestation with complete=false is refused"},
-    {"stream_ceiling_enforced_before_buffering", Status::Deferred, "CP5",
-     "bounded fetch driver; budget currently exercised in isolation only"},
-    {"cancel_stops_reads_after_signal", Status::Deferred, "CP5",
-     "driver must stop accepting bytes once cancel is observed"},
+    {"stream_ceiling_enforced_before_buffering", Status::Closed, "CP5",
+     "BoundedFetchDriver rejects oversized transfers before buffering; scripted stream, not a socket"},
+    {"cancel_stops_reads_after_signal", Status::Closed, "CP5",
+     "BoundedFetchDriver issues zero reads after cancel is observed; scripted stream, not a socket"},
     {"dns_validate_then_dial_validated_ip", Status::Deferred, "CP6",
      "resolver abstraction and pin policy; rebinding at the resolver"},
     {"per_hop_redirect_revalidation_in_transport", Status::Deferred, "CP7",
      "transport-side redirect state machine; pipeline only re-checks the result"},
+    {"fetcher_interface_carries_manifest_context", Status::Deferred, "owner decision",
+     "IRestrictedFetcher::acquire lacks manifest/correlation IDs; driver takes them via FetchContext"},
     {"socket_derived_observations", Status::Deferred, "post-CP10 (owner-gated)",
      "real Windows adapter must populate observations from live TCP/TLS; unproven"},
     {"signer_isolation_and_asymmetric_scheme", Status::Deferred, "post-CP10 (owner-gated)",
@@ -281,8 +284,60 @@ const char* name(Status s) {
     return s == Status::Closed ? "CLOSED" : s == Status::Open ? "OPEN" : "DEFERRED";
 }
 
+// Scripted connection stream for driver contracts (no sockets).
+struct ScriptedStream final : IConnectionStream {
+    std::size_t available = 0, served = 0, reads = 0, reads_after_signal = 0, max_request = 0;
+    std::size_t cancel_after_reads = 0;      // 0 = never
+    std::atomic<bool>* cancel = nullptr;
+    bool connect(const ManifestItem&, StreamConnected& info) override {
+        AttestedHop h;
+        h.url = request_url; h.resolved_ips = {"8.8.8.8"};
+        h.dialed_ip = "8.8.8.8"; h.connected_ip = "8.8.8.8";
+        h.tls_chain_validated = true; h.tls_hostname_validated = true;
+        info.hops = {h}; info.http_status = 200; info.response_mime = "text/plain";
+        return true;
+    }
+    StreamRead read(std::uint8_t* buf, std::size_t capacity) override {
+        ++reads;
+        max_request = std::max(max_request, capacity);
+        if (cancel && cancel->load()) ++reads_after_signal;
+        if (served >= available) return {StreamState::EndOfStream, 0};
+        const std::size_t n = std::min(capacity, available - served);
+        for (std::size_t i = 0; i < n; ++i) buf[i] = 'x';
+        served += n;
+        if (cancel && cancel_after_reads != 0 && reads == cancel_after_reads) cancel->store(true);
+        return {StreamState::Data, n};
+    }
+};
+bool driver_contract(const std::string& s) {
+    ManualClock clock(1000);
+    AttestationSigner signer(std::vector<std::uint8_t>(32, 0x77), clock);
+    BoundedFetchDriver driver(clock, signer, RestrictedFetchLimits{}, 256);
+    ManifestItem item{7, request_url, "text/plain", "research", static_cast<std::uint32_t>(cap_bytes)};
+    FetchContext ctx{101, 303};
+    std::atomic<bool> cancel{false};
+    FetchEvidence ev;
+    ScriptedStream st;
+    if (s == "stream_ceiling_enforced_before_buffering") {
+        st.available = cap_bytes * 16;       // server keeps sending far past the ceiling
+        const auto r = driver.fetch(item, ctx, st, cancel, ev);
+        // Never asked for more than one byte beyond the ceiling, and kept nothing.
+        return r == FetchOutcome::Oversized && ev.bytes.empty() && !ev.attested &&
+               st.served <= cap_bytes + 1 + 256 && st.max_request <= 256;
+    }
+    if (s == "cancel_stops_reads_after_signal") {
+        st.available = cap_bytes; st.cancel = &cancel; st.cancel_after_reads = 2;
+        const auto r = driver.fetch(item, ctx, st, cancel, ev);
+        return r == FetchOutcome::Cancelled && st.reads == 2 && st.reads_after_signal == 0 &&
+               ev.bytes.empty() && !ev.attested;
+    }
+    return false;
+}
+
 // ---- contracts: return true when the CONTRACT is satisfied ------------------
 bool contract(const std::string& s) {
+    if (s == "stream_ceiling_enforced_before_buffering" ||
+        s == "cancel_stops_reads_after_signal") return driver_contract(s);
     Script g = good_script();
     Mode mode = Mode::Naive;
     if (s == "forged_peer_pin_dialed_ip_mismatch") {
