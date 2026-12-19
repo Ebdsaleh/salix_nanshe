@@ -537,19 +537,37 @@ std::vector<Case> walk_cases() { return {
         }
         return seen_set >= reads; }},
     {"walk_cancel_raised_by_the_dial_gate_clock_read_blocks_that_dial", [] {
-        // The read just before each dial raises cancel: that dial must not happen.
-        Rig probe; Rig::two_hop(probe);
-        unsigned reads = 0; bool set = false; no_dial_after_cancel(0, reads, set);
-        unsigned blocked = 0;
-        for (unsigned k = 1; k <= reads; ++k) {
+        // Identify, from a clean walk, the clock read that immediately precedes each dial. Raising cancel
+        // exactly on that read must stop that dial: the transport sees one open fewer, never one more.
+        struct ReadProbe final : IHopTransport {
+            ScriptedHopTransport& in; const RaceClock& rc; std::vector<unsigned> reads_at_open;
+            ReadProbe(ScriptedHopTransport& t, const RaceClock& c) : in(t), rc(c) {}
+            bool open(const HopDial& d, HopResponse& r) override { reads_at_open.push_back(rc.reads); return in.open(d, r); }
+            StreamRead read(std::uint8_t* b, std::size_t n) override { return in.read(b, n); }
+            void close() override { in.close(); }
+        };
+        std::vector<unsigned> gate_reads;
+        {
             Rig r; Rig::two_hop(r);
-            RaceClock rc(r.clock, r.cancel, r.tr, k);
+            RaceClock rc(r.clock, r.cancel, r.tr, 0);                       // 0: never raises
+            ReadProbe probe(r.tr, rc);
+            RedirectingStream s(rc, r.res, probe, r.cancel, r.limits);
+            StreamConnected info; const ManifestItem item{7, A, "text/plain", "research", 1024};
+            if (!s.connect(item, info)) return false;
+            s.close();
+            gate_reads = probe.reads_at_open;
+        }
+        if (gate_reads.size() != 2) return false;
+        for (std::size_t d = 0; d < gate_reads.size(); ++d) {
+            Rig r; Rig::two_hop(r);
+            RaceClock rc(r.clock, r.cancel, r.tr, gate_reads[d]);
             RedirectingStream s(rc, r.res, r.tr, r.cancel, r.limits);
             StreamConnected info; const ManifestItem item{7, A, "text/plain", "research", 1024};
             const bool ok = s.connect(item, info); s.close();
-            if (!ok && s.failure() == RedirectFailure::Cancelled && static_cast<int>(r.tr.opens) == rc.opens_when_set) ++blocked;
+            if (ok || s.failure() != RedirectFailure::Cancelled || r.tr.opens != d || r.tr.opens != r.tr.closes) return false;
         }
-        return blocked >= 2; }},
+        return true; }},
+
     {"walk_clock_near_uint64_max_does_not_wrap", [] {
         Rig r; Rig::two_hop(r); r.clock.now = ~std::uint64_t{0} - 100000;
         r.tr.hops[A].delay_ms = 100; r.tr.hops[B].delay_ms = 100;
