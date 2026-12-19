@@ -202,8 +202,11 @@ struct Hand final : IRestrictedFetcher {
         TransportObservation o;
         o.manifest_id = request.manifest_id; o.correlation_id = request.correlation_id;
         o.item_id = request.item.id; o.http_status = 200; o.response_mime = "text/plain"; o.complete = true;
-        for (const auto& h : hops) {
-            AttestedHop a; a.url = h.url; a.resolved_ips = h.answers; a.dialed_ip = h.dialed;
+        for (std::size_t i = 0; i < hops.size(); ++i) {
+            const auto& h = hops[i];
+            AttestedHop a; a.url = h.url;
+            if (i + 1 < hops.size()) { a.redirect_status = 302; a.location = hops[i + 1].url; }  // CP7 linkage
+            a.resolved_ips = h.answers; a.dialed_ip = h.dialed;
             a.connected_ip = h.connected; a.tls_chain_validated = a.tls_hostname_validated = true;
             a.resolved_at_ms = h.resolved; a.dialed_at_ms = h.dialed_at;
             o.hops.push_back(a);

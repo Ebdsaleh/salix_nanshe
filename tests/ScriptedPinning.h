@@ -66,6 +66,7 @@ struct PinningStream final : salix::datapacket::IConnectionStream {
                 hop.dialed_ip = pin.address();
                 hop.connected_ip = peer;
             }
+            if (i + 1 < urls.size()) { hop.redirect_status = 302; hop.location = urls[i + 1]; } // CP7 linkage
             hop.resolved_at_ms = (reuse_resolution && i > 0) ? first_resolved : pin.resolved_at_ms();
             hop.dialed_at_ms = clock.now;
             info.hops.push_back(hop);

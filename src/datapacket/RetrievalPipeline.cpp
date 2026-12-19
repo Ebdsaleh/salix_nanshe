@@ -1,6 +1,7 @@
 #include <datapacket/DnsPinning.h>
 #include <datapacket/RetrievalPipeline.h>
 #include <datapacket/NetworkPolicy.h>
+#include <datapacket/RedirectPolicy.h>
 #include <datapacket/JsonSyntax.h>
 #include <algorithm>
 #include <chrono>
@@ -49,10 +50,26 @@ bool attested_evidence(const DataPacketManifest& m,const ManifestItem& item,
     if(o.hops.front().url!=item.requested_url)return false;
     if(a.content_size!=e.bytes.size()||
        !equal_digest(a.content_sha256,sha256(e.bytes)))return false;
+    // Redirect chain (CP7). Every hop must canonicalise; later hops must already be
+    // canonical; no canonical-equivalent revisit; and each hop's signed redirect status
+    // and Location must, under the shared policy, resolve to exactly the next hop's URL.
+    std::vector<std::string> canon;
+    canon.reserve(o.hops.size());
+    for(std::size_t i=0;i<o.hops.size();++i) {
+        std::string c;
+        if(!canonicalise_https_url(o.hops[i].url,c)||(i>0&&o.hops[i].url!=c))return false;
+        for(const auto& earlier:canon)
+            if(earlier==c)return false; // redirect loop / canonical-equivalent revisit
+        canon.push_back(std::move(c));
+    }
     for(std::size_t i=0;i<o.hops.size();++i) {
         const auto& hop=o.hops[i];
-        for(std::size_t j=0;j<i;++j)
-            if(o.hops[j].url==hop.url)return false; // redirect loop / revisit
+        if(i+1<o.hops.size()) {
+            std::string next;
+            if(!is_redirect_status(hop.redirect_status)||
+               resolve_redirect_target(canon[i],hop.location,next)!=LocationVerdict::Ok||
+               next!=canon[i+1])return false;
+        } else if(hop.redirect_status!=0||!hop.location.empty())return false;
         std::string domain;
         if(!parse_https_url(hop.url,domain)||!hop.tls_chain_validated||
            !hop.tls_hostname_validated||hop.connected_ip!=hop.dialed_ip||

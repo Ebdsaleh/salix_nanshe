@@ -46,6 +46,13 @@ struct AttestedHop {
     // resolved >= previous hop's dialed, which forces a fresh resolution per hop.
     std::uint64_t resolved_at_ms = 0;
     std::uint64_t dialed_at_ms = 0;
+    // Redirect linkage (CP7). A hop that redirected records the redirect status and the
+    // raw Location value it received; the LAST hop has redirect_status 0 and an empty
+    // location (its status is TransportObservation::http_status). The pipeline re-derives
+    // the next hop's URL from this Location itself, so a chain whose hops are not linked
+    // by a verified redirect is refused. Scripted-contract evidence, not socket truth.
+    std::uint16_t redirect_status = 0;
+    std::string location;
 };
 struct TransportObservation {
     std::uint64_t manifest_id = 0, correlation_id = 0, item_id = 0;

@@ -56,6 +56,8 @@ add_library(salix_datapacket STATIC
     src/datapacket/ReplayLedger.cpp
     src/datapacket/BoundedFetchDriver.cpp
     src/datapacket/ConnectionAttestation.cpp
+    src/datapacket/RedirectPolicy.cpp
+    src/datapacket/RedirectingStream.cpp
     src/datapacket/RetrievalPipeline.cpp)
 target_include_directories(salix_datapacket PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_features(salix_datapacket PUBLIC cxx_std_17)

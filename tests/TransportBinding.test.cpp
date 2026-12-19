@@ -91,6 +91,7 @@ struct Fetcher final : IRestrictedFetcher {
         ++calls; out = FetchEvidence{};
         TransportObservation obs;
         obs.manifest_id = 101; obs.correlation_id = 303; obs.item_id = item.id;
+        std::size_t hop_index = 0;
         for (const auto& g : script.hops) {
             NetworkHop h; // UNTRUSTED claims, never consulted by the pipeline
             h.url = g.url; h.resolved_ips = g.validated_answers;
@@ -103,6 +104,9 @@ struct Fetcher final : IRestrictedFetcher {
             a.connected_ip = g.actual_peer_ip;
             a.tls_chain_validated = g.chain_trusted;
             a.tls_hostname_validated = g.name_matches;
+            if (++hop_index < script.hops.size()) {       // CP7: redirect linkage to the next hop
+                a.redirect_status = 302; a.location = script.hops[hop_index].url;
+            }
             obs.hops.push_back(a);
         }
         out.http_status = 200; out.response_mime = "text/plain";

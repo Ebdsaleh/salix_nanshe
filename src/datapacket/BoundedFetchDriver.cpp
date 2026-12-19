@@ -39,13 +39,19 @@ FetchOutcome BoundedFetchDriver::fetch(const FetchRequest& request, IConnectionS
     if (!tick(now)) return FetchOutcome::ClockFault;
     if (cancelled.load()) return FetchOutcome::Cancelled;
     if (!connected) return FetchOutcome::ConnectFailed;
-    if (now - start > limits_.total_timeout_ms ||
-        now - start > limits_.connect_timeout_ms) return FetchOutcome::TimedOut;
+    if (now - start > limits_.total_timeout_ms) return FetchOutcome::TimedOut;
     if (info.hops.empty() || info.hops.size() > MaxAttestedHops ||
         info.hops.size() - 1 > limits_.max_redirects) return FetchOutcome::ConnectFailed;
-    if (!budget.connected(now)) return FetchOutcome::StreamFailed;
-    for (std::size_t i = 1; i < info.hops.size(); ++i)   // per-hop timing is CP7
-        if (!budget.redirect(now) || !budget.connected(now)) return FetchOutcome::StreamFailed;
+    // Each hop gets its own connect allowance; RedirectingStream enforces them one by one.
+    if (now - start > limits_.connect_timeout_ms * info.hops.size()) return FetchOutcome::TimedOut;
+    // Per-hop connect timing belongs to the transport (RedirectingStream measures every
+    // hop with its own clock readings); the driver bounds the whole connect phase above.
+    // The budget is advanced through its hop phases at the start time so that only its
+    // redirect-count and phase rules apply here, not a connect window that would wrongly
+    // be measured across all hops. Total time and bytes are enforced from `now` below.
+    if (!budget.connected(start)) return FetchOutcome::StreamFailed;
+    for (std::size_t i = 1; i < info.hops.size(); ++i)
+        if (!budget.redirect(start) || !budget.connected(start)) return FetchOutcome::StreamFailed;
     if (info.has_declared_length &&
         (info.declared_length > cap)) return FetchOutcome::Oversized;
     if (info.has_declared_length && info.declared_length == 0) return FetchOutcome::Incomplete;

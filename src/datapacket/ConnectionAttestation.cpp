@@ -1,4 +1,5 @@
 #include <datapacket/ConnectionAttestation.h>
+#include <datapacket/RedirectPolicy.h>
 #include <array>
 #include <utility>
 namespace salix::datapacket {
@@ -60,7 +61,7 @@ bool encode_attestation_body(const ConnectionAttestation& a, std::vector<std::ui
     if (o.hops.empty() || o.hops.size() > MaxAttestedHops || a.content_size > MaxContentBytes)
         return false;
     out.insert(out.end(), {'N', 'A', 'T', '1'});
-    u16(out, 3); // body version (2 added issued_at_ms; 3 adds per-hop resolved/dialed times)
+    u16(out, 4); // body version (2 added issued_at_ms; 3 per-hop resolved/dialed times; 4 per-hop redirect status and Location)
     u16(out, static_cast<std::uint16_t>(o.hops.size()));
     u64(out, o.manifest_id); u64(out, o.correlation_id); u64(out, o.item_id);
     u64(out, a.nonce);
@@ -83,6 +84,8 @@ bool encode_attestation_body(const ConnectionAttestation& a, std::vector<std::ui
                                           (h.tls_hostname_validated ? 2 : 0)));
         u64(out, h.resolved_at_ms);
         u64(out, h.dialed_at_ms);
+        u16(out, h.redirect_status);
+        if (!str16(out, h.location, MaxLocationBytes)) return false;
     }
     return true;
 }
