@@ -598,3 +598,21 @@ foreach(scenario IN ITEMS
     set_tests_properties("nanshe.datapacket.dns_pinning.${scenario}"
         PROPERTIES TIMEOUT 10 LABELS "datapacket;dns_pinning")
 endforeach()
+
+# Container self-aliasing lint (native RED at 92795c1: MSVC Debug STL assertion in
+# ConnectionAttestation.test.cpp issue_limits). The first test proves the lint detects the
+# original defect pattern; the others prove the fixed pattern and the whole tree are clean.
+add_test(NAME nanshe.lint.container_aliasing.detects_original_defect
+    COMMAND ${CMAKE_COMMAND} -DMODE=expect_flag
+        -DFILE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/container_aliasing_defect.txt
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/check_container_aliasing.cmake)
+add_test(NAME nanshe.lint.container_aliasing.safe_patterns_not_flagged
+    COMMAND ${CMAKE_COMMAND} -DMODE=expect_clean
+        -DFILE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/container_aliasing_safe.txt
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/check_container_aliasing.cmake)
+add_test(NAME nanshe.lint.container_aliasing.tree_clean
+    COMMAND ${CMAKE_COMMAND} -DMODE=scan_tree -DROOT=${PROJECT_SOURCE_DIR}
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/check_container_aliasing.cmake)
+set_tests_properties(nanshe.lint.container_aliasing.detects_original_defect
+    nanshe.lint.container_aliasing.safe_patterns_not_flagged
+    nanshe.lint.container_aliasing.tree_clean PROPERTIES TIMEOUT 30 LABELS "lint;container_aliasing")
