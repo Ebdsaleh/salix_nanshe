@@ -57,7 +57,7 @@ foreach(scenario IN ITEMS
     private_ip loopback_ip metadata_ip dns_rebind dns_public_private_mix
     dns_special_use excess_dns_addresses tls_missing unpinned redirect_to_private
     redirect_to_http redirect_tls_missing redirect_peer_mismatch
-    redirect_over_limit status_302 mime_mismatch header_lie oversized
+    redirect_over_limit status_302 status_65535 status_65536 mime_mismatch header_lie oversized
     unsupported_content invalid_json valid_json cancelled
     unscanned_cannot_deliver)
     add_test(NAME "nanshe.datapacket.pipeline.${scenario}"

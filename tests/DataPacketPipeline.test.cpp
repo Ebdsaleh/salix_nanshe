@@ -3,6 +3,7 @@
 #include <datapacket/RestrictedFetchBudget.h>
 #include "TestClock.h"
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 using namespace salix::datapacket;
@@ -54,7 +55,12 @@ struct Fetcher final : IRestrictedFetcher {
             a.tls_chain_validated=a.tls_hostname_validated=h.tls_verified;
             o.hops.push_back(a);
         }
-        o.http_status=evidence.http_status;o.response_mime=evidence.response_mime;
+        // The scripted legacy field is unsigned; the signed observation is uint16_t.
+        // Refuse an out-of-range fixture value instead of truncating it into a
+        // different, possibly valid-looking status.
+        if(evidence.http_status>std::numeric_limits<std::uint16_t>::max())return false;
+        o.http_status=static_cast<std::uint16_t>(evidence.http_status);
+        o.response_mime=evidence.response_mime;
         o.complete=true;
         result.attested=signer().issue(o,evidence.bytes,result.attestation);
         return true;
@@ -148,6 +154,8 @@ bool run(const std::string& scenario) {
             "https://public.example.org/page"+std::to_string(n),
             {"8.8.4.4"},"8.8.4.4",true,true});
     else if(scenario=="status_302")fetch.evidence.http_status=302;
+    else if(scenario=="status_65535")fetch.evidence.http_status=65535u;     // uint16_t maximum
+    else if(scenario=="status_65536")fetch.evidence.http_status=65536u;     // would truncate to 0
     else if(scenario=="mime_mismatch")fetch.evidence.response_mime="image/png";
     else if(scenario=="header_lie")fetch.evidence.bytes={137,80,78,71,13,10,26,10,0};
     else if(scenario=="oversized")fetch.evidence.bytes.resize(1025,'x');
