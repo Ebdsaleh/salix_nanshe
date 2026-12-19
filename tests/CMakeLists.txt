@@ -473,7 +473,7 @@ foreach(scenario IN ITEMS
     isolation_types_unrelated isolation_verifier_has_no_issue isolation_no_downcast_from_verifier
     isolation_signer_cannot_verify roundtrip short_key_fails_closed default_verifier_rejects wrong_key_rejected
     tamper_connected_ip tamper_dialed_ip tamper_tls_chain tamper_tls_hostname
-    tamper_complete tamper_status tamper_nonce tamper_content_hash tamper_content_size
+    tamper_complete tamper_status tamper_nonce tamper_issued_at tamper_content_hash tamper_content_size
     tamper_item_id tamper_manifest_id tamper_hop_url tamper_resolved_ips tamper_mime
     tamper_tag tamper_extra_hop issue_limits nonce_unique body_deterministic
     pipeline_authentic_admitted pipeline_missing_attestation pipeline_legacy_claims_ignored
@@ -483,9 +483,32 @@ foreach(scenario IN ITEMS
     pipeline_tls_hostname_false pipeline_dialed_not_in_answers pipeline_connected_ne_dialed
     pipeline_private_peer pipeline_incomplete pipeline_status_302 pipeline_hop0_url_mismatch
     pipeline_redirect_loop pipeline_too_many_hops pipeline_invalid_verifier
-    pipeline_default_verifier_rejects)
+    pipeline_default_verifier_rejects pipeline_replay_across_pipelines pipeline_expired_attestation
+    pipeline_future_timestamp pipeline_ledger_full_refused pipeline_invalid_ledger_refused
+    pipeline_clock_regression_refused pipeline_policy_failure_does_not_consume_nonce)
     add_test(NAME "nanshe.datapacket.attestation.${scenario}"
         COMMAND nanshe_connection_attestation_test "${scenario}")
     set_tests_properties("nanshe.datapacket.attestation.${scenario}"
         PROPERTIES TIMEOUT 10 LABELS "datapacket;attestation")
+endforeach()
+
+# Checkpoint 5 Phase A2: bounded replay ledger.
+add_executable(nanshe_replay_ledger_test ReplayLedger.test.cpp)
+target_link_libraries(nanshe_replay_ledger_test PRIVATE salix_datapacket)
+if(MSVC)
+    target_compile_options(nanshe_replay_ledger_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_replay_ledger_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    accepts_then_rejects_duplicate distinct_nonces_accepted zero_nonce_rejected
+    expiry_boundary_inclusive expired_attestation_rejected replay_rejected_within_whole_lifetime
+    future_timestamp_rejected clock_regression_fails_closed_without_mutation
+    capacity_exhaustion_fails_closed no_eviction_within_lifetime recovery_after_expiry
+    memory_bound_holds_under_flood invalid_configuration_rejects_everything
+    concurrent_same_nonce_accepted_once concurrent_capacity_exact steady_clock_is_monotonic)
+    add_test(NAME "nanshe.datapacket.replay.${scenario}"
+        COMMAND nanshe_replay_ledger_test "${scenario}")
+    set_tests_properties("nanshe.datapacket.replay.${scenario}"
+        PROPERTIES TIMEOUT 20 LABELS "datapacket;replay")
 endforeach()

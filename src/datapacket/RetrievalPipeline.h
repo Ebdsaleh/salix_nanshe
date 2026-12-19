@@ -4,7 +4,6 @@
 #include <datapacket/DataPacket.h>
 #include <atomic>
 #include <future>
-#include <set>
 #include <string>
 #include <vector>
 namespace salix::datapacket {
@@ -80,13 +79,14 @@ struct PipelineOutcome {
 };
 class RetrievalPipeline {
 public:
-    // The verifier is mandatory: there is no default trust path. A verifier that
-    // is invalid or absent rejects every consignment.
+    // The verifier and the replay ledger are mandatory: there is no default trust
+    // path. An invalid verifier or ledger rejects every consignment. The ledger may
+    // be shared by several pipelines; it must outlive them.
     RetrievalPipeline(IRestrictedFetcher& fetcher,IQuarantineStore& quarantine,
                       IContentScanner& scanner,IAdmission& admission,
-                      const IAttestationVerifier& verifier)
+                      const IAttestationVerifier& verifier,NonceLedger& ledger)
         :fetcher_(fetcher),quarantine_(quarantine),scanner_(scanner),
-         admission_(admission),verifier_(verifier){}
+         admission_(admission),verifier_(verifier),ledger_(ledger){}
     // At most one running consignment per instance. Owner must retain
     // injected adapters and pipeline until future has completed.
     std::future<PipelineOutcome> submit(DataPacketManifest manifest,
@@ -99,7 +99,7 @@ private:
     IContentScanner& scanner_;
     IAdmission& admission_;
     const IAttestationVerifier& verifier_;
-    std::set<std::uint64_t> seen_nonces_; // replay guard; touched only by the single in-flight consignment
+    NonceLedger& ledger_;
     std::atomic<bool> busy_{false};
 };
 bool detect_passive_mime(const std::vector<std::uint8_t>& bytes,

@@ -36,13 +36,13 @@ bool utf8(const std::vector<std::uint8_t>& v) noexcept {
 // FetchEvidence are deliberately never read.
 bool attested_evidence(const DataPacketManifest& m,const ManifestItem& item,
                        const FetchEvidence& e,const IAttestationVerifier& verifier,
-                       const std::set<std::uint64_t>& seen,Provenance& p) {
+                       NonceLedger& ledger,Provenance& p) {
     if(!e.attested)return false;
     const auto& a=e.attestation;
     const auto& o=a.observed;
     if(!verifier.verify(a))return false;
     if(o.manifest_id!=m.id||o.correlation_id!=m.correlation_id||
-       o.item_id!=item.id||seen.count(a.nonce)!=0)return false;
+       o.item_id!=item.id)return false;
     if(o.hops.empty()||o.hops.size()>MaxAttestedHops||o.http_status!=200||
        !o.complete)return false;
     if(o.hops.front().url!=item.requested_url)return false;
@@ -69,7 +69,8 @@ bool attested_evidence(const DataPacketManifest& m,const ManifestItem& item,
     }
     if(p.resolved_ips.size()>8)return false;
     p.final_url=o.hops.back().url;
-    return true;
+    // Last, so only fully valid evidence consumes a nonce. Bounded and fail closed.
+    return ledger.consume(a.nonce,a.issued_at_ms)==ReplayVerdict::Accepted;
 }
 }
 bool detect_passive_mime(const std::vector<std::uint8_t>& bytes,
@@ -143,10 +144,9 @@ PipelineOutcome RetrievalPipeline::execute(
         if(cancelled.load()){step(ItemState::Held,Decision::Cancelled);continue;}
         if(e.bytes.empty()||e.bytes.size()>item.max_bytes||
            e.bytes.size()>MaxItemBytes||
-           !attested_evidence(m,item,e,verifier_,seen_nonces_,p)) {
+           !attested_evidence(m,item,e,verifier_,ledger_,p)) {
             step(ItemState::Rejected,Decision::Policy);continue;
         }
-        seen_nonces_.insert(e.attestation.nonce); // consumed only after full verification
         p.content_bytes=static_cast<std::uint32_t>(e.bytes.size());
         p.digest=sha256(e.bytes);
         if(!canonical_mime(e.attestation.observed.response_mime)||

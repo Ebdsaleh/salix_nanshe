@@ -60,10 +60,11 @@ bool encode_attestation_body(const ConnectionAttestation& a, std::vector<std::ui
     if (o.hops.empty() || o.hops.size() > MaxAttestedHops || a.content_size > MaxContentBytes)
         return false;
     out.insert(out.end(), {'N', 'A', 'T', '1'});
-    u16(out, 1); // body version
+    u16(out, 2); // body version (2 adds issued_at_ms)
     u16(out, static_cast<std::uint16_t>(o.hops.size()));
     u64(out, o.manifest_id); u64(out, o.correlation_id); u64(out, o.item_id);
     u64(out, a.nonce);
+    u64(out, a.issued_at_ms);
     u16(out, o.http_status);
     u8(out, o.complete ? 1 : 0);
     u8(out, 0); // reserved
@@ -95,6 +96,7 @@ bool AttestationSigner::issue(const TransportObservation& observed,
     ConnectionAttestation a;
     a.observed = observed;
     a.nonce = nonce_.fetch_add(1);
+    a.issued_at_ms = clock_.now_ms();
     a.content_size = static_cast<std::uint32_t>(content.size());
     a.content_sha256 = sha256(content);
     std::vector<std::uint8_t> body;

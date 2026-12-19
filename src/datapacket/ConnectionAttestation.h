@@ -1,4 +1,5 @@
 #pragma once
+#include <datapacket/ReplayLedger.h>
 #include <datapacket/Sha256.h>
 #include <atomic>
 #include <cstddef>
@@ -50,6 +51,7 @@ struct TransportObservation {
 struct ConnectionAttestation {
     TransportObservation observed;
     std::uint64_t nonce = 0;
+    std::uint64_t issued_at_ms = 0; // signer's monotonic clock at signing; bounds replay lifetime
     std::uint32_t content_size = 0;
     Digest content_sha256{};
     Digest tag{}; // HMAC-SHA256 over the canonical body
@@ -85,8 +87,8 @@ private:
 // core dumps may keep copies).
 class AttestationSigner final {
 public:
-    explicit AttestationSigner(std::vector<std::uint8_t> key)
-        : key_(std::move(key)) {}
+    AttestationSigner(std::vector<std::uint8_t> key, const IMonotonicClock& clock)
+        : key_(std::move(key)), clock_(clock) {}
     AttestationSigner(const AttestationSigner&) = delete;
     AttestationSigner& operator=(const AttestationSigner&) = delete;
     ~AttestationSigner();
@@ -97,6 +99,7 @@ public:
                ConnectionAttestation& out);
 private:
     std::vector<std::uint8_t> key_;
+    const IMonotonicClock& clock_;
     std::atomic<std::uint64_t> nonce_{1};
 };
 

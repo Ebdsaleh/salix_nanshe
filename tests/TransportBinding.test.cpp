@@ -23,6 +23,7 @@
 #include <datapacket/ConnectionAttestation.h>
 #include <datapacket/RestrictedFetchBudget.h>
 #include <datapacket/RetrievalPipeline.h>
+#include "TestClock.h"
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -64,8 +65,12 @@ Script good_script() {
 }
 
 enum class Mode { Honest, Naive, Truncating };
+ManualClock& test_clock() {
+    static ManualClock c(5000);
+    return c;
+}
 AttestationSigner& signer() {
-    static AttestationSigner s(std::vector<std::uint8_t>(32, 0xA5));
+    static AttestationSigner s(std::vector<std::uint8_t>(32, 0xA5), test_clock());
     return s;
 }
 const HmacAttestationVerifier& verifier() {
@@ -149,7 +154,8 @@ Outcome drive(Script script, Mode mode, bool cancel_in_acquire = false) {
     Store store; Scanner scanner; Approver approver;
     std::atomic<bool> cancel{false};
     if (cancel_in_acquire) fetch.raise_cancel = &cancel;
-    RetrievalPipeline pipeline(fetch, store, scanner, approver, verifier());
+    NonceLedger ledger(test_clock(), ReplayPolicy{});
+    RetrievalPipeline pipeline(fetch, store, scanner, approver, verifier(), ledger);
     const auto r = pipeline.submit(manifest(), cancel).get();
     Outcome o; o.valid = r.valid; o.admitted = !r.admitted.empty();
     o.staged = store.staged; o.scans = scanner.calls; o.fetches = fetch.calls;

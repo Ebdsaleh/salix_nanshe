@@ -1,6 +1,7 @@
 #include <datapacket/RetrievalPipeline.h>
 #include <datapacket/NetworkPolicy.h>
 #include <datapacket/RestrictedFetchBudget.h>
+#include "TestClock.h"
 #include <iostream>
 #include <string>
 #include <vector>
@@ -15,8 +16,12 @@ DataPacketManifest manifest() {
 }
 // Test transport: holds the authority and, like a real transport, signs what it
 // "observed". The legacy claim fields below are the scripted observation.
+ManualClock& test_clock() {
+    static ManualClock c(5000);
+    return c;
+}
 AttestationSigner& signer() {
-    static AttestationSigner s(std::vector<std::uint8_t>(32,0x5a));
+    static AttestationSigner s(std::vector<std::uint8_t>(32,0x5a),test_clock());
     return s;
 }
 const HmacAttestationVerifier& verifier() {
@@ -99,7 +104,8 @@ bool run(const std::string& scenario) {
         if(offline.acquire(manifest().items.front(),cancel,old) ||
            !old.bytes.empty() || !old.hops.empty() || old.http_status!=0)
             return false;
-        RetrievalPipeline pipeline(offline,store,scanner,approval,verifier());
+        NonceLedger ledger(test_clock(),ReplayPolicy{});
+        RetrievalPipeline pipeline(offline,store,scanner,approval,verifier(),ledger);
         const auto result=pipeline.submit(manifest(),cancel).get();
         return result.valid && result.report.finished() &&
                result.admitted.empty() && has_last(result,ItemState::Rejected) &&
@@ -158,7 +164,8 @@ bool run(const std::string& scenario) {
             scenario!="no_execute"&&scenario!="unscanned_cannot_deliver")
         return false;
     if(scenario=="dns_rebind")fetch.evidence.hops[0].connected_ip="8.8.4.4";
-    RetrievalPipeline pipeline(fetch,store,scanner,approval,verifier());
+    NonceLedger ledger(test_clock(),ReplayPolicy{});
+    RetrievalPipeline pipeline(fetch,store,scanner,approval,verifier(),ledger);
     auto request=manifest();
     if(scenario=="valid_json"||scenario=="invalid_json")
         request.items[0].expected_mime="application/json";

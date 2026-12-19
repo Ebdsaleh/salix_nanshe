@@ -4,6 +4,7 @@
 // fail verification. "pipeline_" scenarios run the real RetrievalPipeline.
 #include <datapacket/ConnectionAttestation.h>
 #include <datapacket/RetrievalPipeline.h>
+#include "TestClock.h"
 #include <functional>
 #include <iostream>
 #include <string>
@@ -29,12 +30,21 @@ std::string hex(const Digest& d) {
     for (auto b : d) { o += k[b >> 4]; o += k[b & 15]; }
     return o;
 }
+ManualClock& test_clock() {
+    static ManualClock c(5000);
+    return c;
+}
 AttestationSigner& signer() {
-    static AttestationSigner s(Bytes(32, 0x11));
+    static AttestationSigner s(Bytes(32, 0x11), test_clock());
     return s;
 }
 AttestationSigner& other_signer() {
-    static AttestationSigner s(Bytes(32, 0x22));
+    static AttestationSigner s(Bytes(32, 0x22), test_clock());
+    return s;
+}
+AttestationSigner& ahead_signer() { // signs with a clock 10 s ahead of the verifier side
+    static ManualClock ahead(15000);
+    static AttestationSigner s(Bytes(32, 0x11), ahead);
     return s;
 }
 const HmacAttestationVerifier& verifier() {
@@ -87,7 +97,7 @@ bool primitive(const std::string& s) {
                a.nonce != 0;
     }
     if (s == "short_key_fails_closed") {
-        AttestationSigner weak_signer(Bytes(31, 1)); HmacAttestationVerifier weak_verifier(Bytes(31, 1));
+        AttestationSigner weak_signer(Bytes(31, 1), test_clock()); HmacAttestationVerifier weak_verifier(Bytes(31, 1));
         ConnectionAttestation a;
         a.nonce = 1;
         return !weak_signer.valid() && !weak_verifier.valid() &&
@@ -133,6 +143,7 @@ bool primitive(const std::string& s) {
     if (s == "tamper_tls_hostname") return tamper([](auto& a) { a.observed.hops[0].tls_hostname_validated = false; });
     if (s == "tamper_complete") return tamper([](auto& a) { a.observed.complete = false; });
     if (s == "tamper_status") return tamper([](auto& a) { a.observed.http_status = 302; });
+    if (s == "tamper_issued_at") return tamper([](auto& a) { a.issued_at_ms += 1; });
     if (s == "tamper_nonce") return tamper([](auto& a) { a.nonce += 1; });
     if (s == "tamper_content_hash") return tamper([](auto& a) { a.content_sha256[0] ^= 1; });
     if (s == "tamper_content_size") return tamper([](auto& a) { a.content_size += 1; });
@@ -203,9 +214,11 @@ struct Yes final : IAdmission {
     bool exact_hash_approved(std::uint64_t, const Digest&, const std::string&) override { return true; }
 };
 struct Result { bool admitted = false, refused = false, staged = false; };
-Result run(Transport& t, const IAttestationVerifier& v, unsigned times = 1) {
+Result run(Transport& t, const IAttestationVerifier& v, unsigned times = 1,
+           NonceLedger* shared = nullptr) {
     Store store; Scan scan; Yes yes; std::atomic<bool> cancel{false};
-    RetrievalPipeline p(t, store, scan, yes, v);
+    NonceLedger local(test_clock(), ReplayPolicy{});
+    RetrievalPipeline p(t, store, scan, yes, v, shared ? *shared : local);
     Result r;
     for (unsigned i = 0; i < times; ++i) {
         const auto out = p.submit(manifest(), cancel).get();
@@ -252,10 +265,55 @@ bool pipeline(const std::string& s) {
     if (s == "pipeline_replay_nonce") {
         Transport t; t.cache = true;           // same signed evidence offered twice
         Store store; Scan scan; Yes yes; std::atomic<bool> cancel{false};
-        RetrievalPipeline p(t, store, scan, yes, verifier());
+        NonceLedger ledger(test_clock(), ReplayPolicy{});
+        RetrievalPipeline p(t, store, scan, yes, verifier(), ledger);
         const auto first = p.submit(manifest(), cancel).get();
         const auto second = p.submit(manifest(), cancel).get();
         return first.valid && !first.admitted.empty() && second.valid && second.admitted.empty();
+    }
+    if (s == "pipeline_replay_across_pipelines") {
+        Transport t; t.cache = true;           // one ledger shared by two pipelines
+        NonceLedger shared(test_clock(), ReplayPolicy{});
+        const auto first = run(t, verifier(), 1, &shared);
+        const auto second = run(t, verifier(), 1, &shared);
+        return first.admitted && second.refused && !second.admitted && shared.size() == 1;
+    }
+    if (s == "pipeline_expired_attestation") {
+        test_clock().now = 5000;
+        Transport t; ReplayPolicy policy;
+        t.post = [&](FetchEvidence&) { test_clock().now += policy.lifetime_ms + 1; };
+        const bool ok = refused_clean([&](Transport& x) { x.post = t.post; });
+        test_clock().now = 5000;
+        return ok;
+    }
+    if (s == "pipeline_future_timestamp")
+        return refused_clean([](Transport& t) { t.signer = &ahead_signer(); });
+    if (s == "pipeline_ledger_full_refused") {
+        ReplayPolicy tiny; tiny.max_entries = 1;
+        NonceLedger ledger(test_clock(), tiny);
+        if (ledger.consume(900, test_clock().now) != ReplayVerdict::Accepted) return false;
+        Transport t; const auto r = run(t, verifier(), 1, &ledger);
+        return r.refused && !r.admitted && !r.staged && ledger.size() == 1;
+    }
+    if (s == "pipeline_invalid_ledger_refused") {
+        ReplayPolicy bad; bad.max_entries = 0;
+        NonceLedger ledger(test_clock(), bad);
+        Transport t; const auto r = run(t, verifier(), 1, &ledger);
+        return !ledger.valid() && r.refused && !r.admitted && !r.staged;
+    }
+    if (s == "pipeline_clock_regression_refused") {
+        ManualClock ledger_clock(6000);
+        NonceLedger ledger(ledger_clock, ReplayPolicy{});
+        if (ledger.consume(901, 6000) != ReplayVerdict::Accepted) return false;
+        ledger_clock.now = 5000;               // clock went backwards
+        Transport t; const auto r = run(t, verifier(), 1, &ledger);
+        return r.refused && !r.admitted && !r.staged && ledger.size() == 1;
+    }
+    if (s == "pipeline_policy_failure_does_not_consume_nonce") {
+        NonceLedger ledger(test_clock(), ReplayPolicy{});
+        Transport t; t.obs.hops[0].tls_chain_validated = false;
+        const auto r = run(t, verifier(), 1, &ledger);
+        return r.refused && ledger.size() == 0;
     }
     if (s == "pipeline_tls_chain_false") return refused_clean([](Transport& t) { t.obs.hops[0].tls_chain_validated = false; });
     if (s == "pipeline_tls_hostname_false") return refused_clean([](Transport& t) { t.obs.hops[0].tls_hostname_validated = false; });
