@@ -24,10 +24,12 @@
 #include <datapacket/ConnectionAttestation.h>
 #include <datapacket/RestrictedFetchBudget.h>
 #include <datapacket/RetrievalPipeline.h>
+#include "ScriptedPinning.h"
 #include "TestClock.h"
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -266,14 +268,14 @@ const Row registry[] = {
      "BoundedFetchDriver rejects oversized transfers before buffering; scripted stream, not a socket"},
     {"cancel_stops_reads_after_signal", Status::Closed, "CP5",
      "BoundedFetchDriver issues zero reads after cancel is observed; scripted stream, not a socket"},
-    {"dns_validate_then_dial_validated_ip", Status::Deferred, "CP6",
-     "resolver abstraction and pin policy; rebinding at the resolver"},
+    {"dns_validate_then_dial_validated_ip", Status::Closed, "CP6",
+     "pipeline requires whole-set validation, dial of first answer, fresh ordered resolution; scripted transports, not sockets"},
     {"per_hop_redirect_revalidation_in_transport", Status::Deferred, "CP7",
      "transport-side redirect state machine; pipeline only re-checks the result"},
-    {"fetcher_interface_carries_manifest_context", Status::Deferred, "owner decision",
-     "RESOLVED in CP6: acquire() takes a pipeline-built FetchRequest"},
+    {"fetcher_interface_carries_manifest_context", Status::Closed, "CP6",
+     "acquire() takes a pipeline-built FetchRequest; no compatibility overload"},
     {"socket_derived_observations", Status::Deferred, "post-CP10 (owner-gated)",
-     "real Windows adapter must populate observations from live TCP/TLS; unproven"},
+     "real Windows adapter must populate observations from live DNS/TCP/TLS and enforce the pin on a real socket; unproven"},
     {"signer_isolation_and_asymmetric_scheme", Status::Deferred, "post-CP10 (owner-gated)",
      "in-process key holders can still forge; isolate signer, verify-only pipeline"},
 };
@@ -334,8 +336,53 @@ bool driver_contract(const std::string& s) {
     return false;
 }
 
+struct DnsRun { bool admitted = false; std::size_t resolutions = 0; };
+DnsRun dns_run(bool naive) {
+    ManualClock clock(2000000);
+    ScriptedResolver resolver; resolver.script = {{"8.8.8.8"}, {"10.0.0.7"}};   // rebinds on the 2nd query
+    PinningStream stream(clock, resolver, {request_url});
+    stream.naive_reresolve = naive;
+    AttestationSigner sgn(std::vector<std::uint8_t>(32, 0x31), clock);
+    HmacAttestationVerifier ver(std::vector<std::uint8_t>(32, 0x31));
+    BoundedFetchDriver driver(clock, sgn, RestrictedFetchLimits{}, 256);
+    struct Bridge final : IRestrictedFetcher {
+        BoundedFetchDriver& d; PinningStream& s;
+        Bridge(BoundedFetchDriver& dd, PinningStream& ss) : d(dd), s(ss) {}
+        bool acquire(const FetchRequest& r, const std::atomic<bool>& c, FetchEvidence& o) override {
+            return d.fetch(r, s, c, o) == FetchOutcome::Ok;
+        }
+    } bridge(driver, stream);
+    Store store; Scanner scanner; Approver approver; std::atomic<bool> cancel{false};
+    NonceLedger ledger(clock, ReplayPolicy{});
+    RetrievalPipeline pipeline(bridge, store, scanner, approver, ver, ledger);
+    const auto r = pipeline.submit(manifest(), cancel).get();
+    return {r.valid && !r.admitted.empty(), resolver.calls};
+}
+bool request_context_contract() {
+    struct Recording final : IRestrictedFetcher {
+        std::uint64_t m = 0, c = 0, i = 0; unsigned calls = 0;
+        bool acquire(const FetchRequest& r, const std::atomic<bool>&, FetchEvidence& out) override {
+            ++calls; m = r.manifest_id; c = r.correlation_id; i = r.item.id; out = FetchEvidence{};
+            return false;
+        }
+    } fetch;
+    Store store; Scanner scanner; Approver approver; std::atomic<bool> cancel{false};
+    NonceLedger ledger(test_clock(), ReplayPolicy{});
+    RetrievalPipeline pipeline(fetch, store, scanner, approver, verifier(), ledger);
+    (void)pipeline.submit(manifest(), cancel).get();
+    return fetch.calls == 1 && fetch.m == 101 && fetch.c == 303 && fetch.i == 7;
+}
+
 // ---- contracts: return true when the CONTRACT is satisfied ------------------
 bool contract(const std::string& s) {
+    if (s == "dns_validate_then_dial_validated_ip") {
+        // A pinning transport resolves once, dials the pin, and survives a rebinding
+        // resolver; a transport that re-resolves at dial time is refused by the pipeline.
+        const auto honest = dns_run(false);
+        const auto naive = dns_run(true);
+        return honest.admitted && honest.resolutions == 1 && !naive.admitted;
+    }
+    if (s == "fetcher_interface_carries_manifest_context") return request_context_contract();
     if (s == "stream_ceiling_enforced_before_buffering" ||
         s == "cancel_stops_reads_after_signal") return driver_contract(s);
     Script g = good_script();
@@ -362,11 +409,102 @@ bool contract(const std::string& s) {
     } else return false;
     return refused(drive(g, mode));
 }
+
+// ---- classification: PASS / FAIL / XFAIL / XPASS / DEFERRED --------------------
+// Closed rows are enforced contracts. Open rows are KNOWN failing (XFAIL) and must never
+// count as passing security contracts; if one starts passing it is XPASS and needs human
+// review before promotion. Deferred rows are not run. XFAIL and DEFERRED both exit 77
+// (CTest SKIP_RETURN_CODE) so they appear as Skipped in every default ctest summary.
+enum class Class { Pass, Fail, Xfail, Xpass, Deferred };
+constexpr int ExitSkip = 77;
+Class classify(Status s, bool satisfied) {
+    if (s == Status::Deferred) return Class::Deferred;
+    if (s == Status::Closed) return satisfied ? Class::Pass : Class::Fail;
+    return satisfied ? Class::Xpass : Class::Xfail;
+}
+int exit_code(Class c) {
+    switch (c) {
+        case Class::Pass: return 0;
+        case Class::Fail: return 1;
+        case Class::Xpass: return 3;
+        case Class::Xfail:
+        case Class::Deferred: return ExitSkip;
+    }
+    return 1;
+}
+const char* class_name(Class c) {
+    switch (c) {
+        case Class::Pass: return "PASS";
+        case Class::Fail: return "FAIL";
+        case Class::Xfail: return "XFAIL";
+        case Class::Xpass: return "XPASS";
+        case Class::Deferred: return "DEFERRED";
+    }
+    return "FAIL";
+}
+const char* expect_name(Status s) {
+    return s == Status::Closed ? "closed" : s == Status::Open ? "open" : "deferred";
+}
+Class evaluate(const Row& r, bool enforce = false) {
+    if (r.status == Status::Deferred) return Class::Deferred;
+    const bool satisfied = contract(r.id);
+    if (enforce && r.status == Status::Open) return satisfied ? Class::Pass : Class::Fail;
+    return classify(r.status, satisfied);
+}
+bool selftest() {
+    // Full truth table, including the exit codes CTest relies on.
+    return classify(Status::Closed, true) == Class::Pass && classify(Status::Closed, false) == Class::Fail &&
+           classify(Status::Open, false) == Class::Xfail && classify(Status::Open, true) == Class::Xpass &&
+           classify(Status::Deferred, true) == Class::Deferred && classify(Status::Deferred, false) == Class::Deferred &&
+           exit_code(Class::Pass) == 0 && exit_code(Class::Fail) == 1 && exit_code(Class::Xpass) == 3 &&
+           exit_code(Class::Xfail) == 77 && exit_code(Class::Deferred) == 77 &&
+           exit_code(Class::Xfail) != exit_code(Class::Pass) &&   // XFAIL can never look like PASS
+           std::string(class_name(Class::Xfail)) != class_name(Class::Deferred);
+}
+std::string json_escape(const std::string& s) {
+    std::string o;
+    for (char c : s) { if (c == '"' || c == '\\') o += '\\'; if (static_cast<unsigned char>(c) >= 0x20) o += c; }
+    return o;
+}
+int report(const char* path) {
+    unsigned n[5] = {0, 0, 0, 0, 0};
+    std::string json = "{\"schema\":\"nanshe.contract_report.v1\",\"rows\":[";
+    bool first = true;
+    for (const auto& r : registry) {
+        const Class c = evaluate(r);
+        ++n[static_cast<int>(c)];
+        std::cout << "CONTRACT_RESULT " << class_name(c) << ' ' << r.id << " registry=" << name(r.status)
+                  << " owner=" << r.owner << " :: " << r.note << '\n';
+        json += std::string(first ? "" : ",") + "{\"id\":\"" + json_escape(r.id) + "\",\"registry\":\"" +
+                expect_name(r.status) + "\",\"class\":\"" + class_name(c) + "\",\"owner\":\"" +
+                json_escape(r.owner) + "\",\"note\":\"" + json_escape(r.note) + "\"}";
+        first = false;
+    }
+    const unsigned pass = n[0], fail = n[1], xfail = n[2], xpass = n[3], deferred = n[4];
+    json += "],\"counts\":{\"pass\":" + std::to_string(pass) + ",\"fail\":" + std::to_string(fail) +
+            ",\"xfail\":" + std::to_string(xfail) + ",\"xpass\":" + std::to_string(xpass) +
+            ",\"deferred\":" + std::to_string(deferred) + "}}\n";
+    std::cout << "CONTRACT_COUNTS pass=" << pass << " fail=" << fail << " xfail=" << xfail
+              << " xpass=" << xpass << " deferred=" << deferred << '\n';
+    if (path) {
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        f << json;
+        if (!f.good()) { std::cerr << "cannot write contract report " << path << '\n'; return 1; }
+        std::cout << "CONTRACT_REPORT_FILE " << path << '\n';
+    }
+    return fail != 0 ? 1 : xpass != 0 ? 3 : 0;
+}
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
     const std::string s = argv[1];
+    if (s == "--selftest") {
+        const bool ok = selftest();
+        std::cout << (ok ? "PASS" : "FAIL") << " contract classification truth table\n";
+        return ok ? 0 : 1;
+    }
+    if (s == "--report") return report(argc > 2 ? argv[2] : nullptr);
     if (s == "--status") {
         unsigned n[3] = {0, 0, 0};
         for (const auto& r : registry) {
@@ -392,22 +530,14 @@ int main(int argc, char** argv) {
         return ok ? 0 : 1;
     }
     const Row* row = find(s);
-    if (!row || row->status == Status::Deferred) return 2; // deferred rows have no scenario
-    if (expect && std::string(expect) != (row->status == Status::Closed ? "closed" : "open")) {
+    if (!row) return 2;
+    if (expect && std::string(expect) != expect_name(row->status)) {
         std::cerr << "REGISTRY-MISMATCH " << s << " is " << name(row->status) << '\n';
         return 4;
     }
-    const bool satisfied = contract(s);
-    if (row->status == Status::Closed || enforce) {
-        std::cout << (satisfied ? "PASS" : "RED") << " transport binding contract (" << name(row->status)
-                  << ") " << s << '\n';
-        return satisfied ? 0 : 1;
-    }
-    if (satisfied) {
-        std::cerr << "UNEXPECTED-GREEN open contract " << s
-                  << " - production now closes this gap; promote to Closed\n";
-        return 3;
-    }
-    std::cout << "OPEN-CONFIRMED (tripwire) transport binding contract " << s << '\n';
-    return 0;
+    const Class c = evaluate(*row, enforce);
+    std::cout << class_name(c) << " transport binding contract (" << name(row->status) << ") " << s << '\n';
+    if (c == Class::Xpass)
+        std::cerr << "XPASS open contract " << s << " now passes: review and promote to Closed deliberately\n";
+    return exit_code(c);
 }

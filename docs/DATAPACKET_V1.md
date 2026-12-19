@@ -277,3 +277,29 @@ the Windows (or other) platform adapter and native integration validation (still
 under `socket_derived_observations`). The attestation body version is internal, not a
 stable compatibility surface (see CP5 review). Per-hop connect timing and redirect state
 machine ownership remain CP7.
+
+## Security-contract reporting (CP6)
+
+`tests/TransportBinding.test.cpp` holds the contract registry. Each row is classified:
+
+| Class | Meaning | Exit | CTest shows |
+|---|---|---|---|
+| PASS | Closed contract enforced and verified | 0 | Passed |
+| FAIL | Closed contract violated, drift, or any unexpected failure | 1, 4 | Failed |
+| XFAIL | Open contract failing as expected (known gap) | 77 | Skipped |
+| XPASS | Open contract unexpectedly passing; review, then promote deliberately | 3 | Failed |
+| DEFERRED | Postponed; not run | 77 | Skipped |
+
+Skipped means an unresolved requirement, never a pass. A default `ctest` run lists every
+skipped contract under "The following tests did not run", so the list reaches any
+`--output-log` without extra flags. `contract_report` runs every row, prints
+`CONTRACT_RESULT <CLASS> <id>` lines and `CONTRACT_COUNTS pass=.. fail=.. xfail=.. xpass=..
+deferred=..`, and writes `contract_report.json` (schema `nanshe.contract_report.v1`) next to
+the test binary in the build tree; that file separates XFAIL from DEFERRED. The expected
+counts in `tests/CMakeLists.txt` detect drift between the registry and the registered tests.
+`--selftest` checks the classification truth table. XFAIL/XPASS behaviour in real CTest was
+verified on a scratch copy with synthetic Open rows (not committed). No Open row exists today.
+
+Proposed, not applied: the Windows acceptance script does not archive
+`contract_report.json`. Collecting it would need a `nanshe.bat`/packaging change that
+requires maintainer approval.

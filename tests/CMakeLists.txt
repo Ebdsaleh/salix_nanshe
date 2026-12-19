@@ -436,12 +436,20 @@ foreach(scenario IN ITEMS
     set_tests_properties("nanshe.datapacket.transport_binding.guard.${scenario}"
         PROPERTIES TIMEOUT 10 LABELS "datapacket;transport_binding;guard")
 endforeach()
+# Contract classification (CP6): PASS / FAIL / XFAIL / XPASS / DEFERRED.
+#  closed   -> enforced: exit 0 = PASS, exit 1 = FAIL
+#  open     -> known failing: exit 77 = XFAIL (CTest Skipped, never a pass); exit 3 = XPASS
+#              (CTest failure that forces human review before promotion)
+#  deferred -> not run: exit 77 (CTest Skipped), listed by contract_report
+# Skipped therefore means "unresolved requirement", not "passed". The machine-readable
+# report (contract_report.json in the build tree) separates XFAIL from DEFERRED.
 foreach(scenario IN ITEMS
     forged_peer_pin_dialed_ip_mismatch forged_tls_hostname_mismatch
     forged_tls_untrusted_chain forged_redirect_dns_rebind
     redirect_loop_revisits_url stream_overrun_truncated_as_complete
     stream_overrun_attested_incomplete
-    stream_ceiling_enforced_before_buffering cancel_stops_reads_after_signal)
+    stream_ceiling_enforced_before_buffering cancel_stops_reads_after_signal
+    dns_validate_then_dial_validated_ip fetcher_interface_carries_manifest_context)
     add_test(NAME "nanshe.datapacket.transport_binding.contract_closed.${scenario}"
         COMMAND nanshe_transport_binding_test "${scenario}" expect=closed)
     set_tests_properties("nanshe.datapacket.transport_binding.contract_closed.${scenario}"
@@ -449,17 +457,36 @@ foreach(scenario IN ITEMS
 endforeach()
 set(NANSHE_TRANSPORT_OPEN_CONTRACTS "") # add ids here only with a matching Open registry row
 foreach(scenario IN LISTS NANSHE_TRANSPORT_OPEN_CONTRACTS)
-    add_test(NAME "nanshe.datapacket.transport_binding.contract_open_tripwire.${scenario}"
+    add_test(NAME "nanshe.datapacket.transport_binding.contract_xfail.${scenario}"
         COMMAND nanshe_transport_binding_test "${scenario}" expect=open)
-    set_tests_properties("nanshe.datapacket.transport_binding.contract_open_tripwire.${scenario}"
-        PROPERTIES TIMEOUT 10 LABELS "datapacket;transport_binding;contract;open")
+    set_tests_properties("nanshe.datapacket.transport_binding.contract_xfail.${scenario}"
+        PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77 LABELS "datapacket;transport_binding;contract;xfail")
 endforeach()
-# Always-visible status listing (ctest -V -R contract_status_report). Reports; does not gate.
+foreach(scenario IN ITEMS
+    per_hop_redirect_revalidation_in_transport socket_derived_observations
+    signer_isolation_and_asymmetric_scheme)
+    add_test(NAME "nanshe.datapacket.transport_binding.contract_deferred.${scenario}"
+        COMMAND nanshe_transport_binding_test "${scenario}" expect=deferred)
+    set_tests_properties("nanshe.datapacket.transport_binding.contract_deferred.${scenario}"
+        PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77 LABELS "datapacket;transport_binding;contract;deferred")
+endforeach()
+add_test(NAME nanshe.datapacket.transport_binding.contract_classification_selftest
+    COMMAND nanshe_transport_binding_test --selftest)
+set_tests_properties(nanshe.datapacket.transport_binding.contract_classification_selftest
+    PROPERTIES TIMEOUT 10 LABELS "datapacket;transport_binding;contract;selftest")
+# Runs every row and writes the machine-readable report. Counts double as drift
+# detection: a registry row not registered above (or a changed class) changes them.
+add_test(NAME nanshe.datapacket.transport_binding.contract_report
+    COMMAND nanshe_transport_binding_test --report "${CMAKE_CURRENT_BINARY_DIR}/contract_report.json")
+set_tests_properties(nanshe.datapacket.transport_binding.contract_report
+    PROPERTIES TIMEOUT 20 LABELS "datapacket;transport_binding;contract_report"
+    PASS_REGULAR_EXPRESSION "CONTRACT_COUNTS pass=11 fail=0 xfail=0 xpass=0 deferred=3")
+# Always-visible plain listing (ctest -V -R contract_status_report). Reports; does not gate.
 add_test(NAME nanshe.datapacket.transport_binding.contract_status_report
     COMMAND nanshe_transport_binding_test --status)
 set_tests_properties(nanshe.datapacket.transport_binding.contract_status_report
     PROPERTIES TIMEOUT 10 LABELS "datapacket;transport_binding;status_report"
-    PASS_REGULAR_EXPRESSION "CONTRACT_SUMMARY closed=9 open=0 deferred=5")
+    PASS_REGULAR_EXPRESSION "CONTRACT_SUMMARY closed=11 open=0 deferred=3")
 
 # Checkpoint 4: attestation primitives and pipeline trust-boundary tests.
 add_executable(nanshe_connection_attestation_test ConnectionAttestation.test.cpp)
