@@ -587,8 +587,8 @@ std::vector<Case> walk_cases() { return {
     {"policy_resolved_target_is_canonical_fixed_point_bounded_exhaustive", [] {
         // Bounded-model proof obligation behind the loop checks: every accepted redirect target is
         // already canonical, so canonicalising it again changes nothing. Every path suffix of up to
-        // 5 symbols over {a A . % 2 4 1 e E /} after a path-absolute or absolute-https prefix.
-        static const char sym[] = {'a', 'A', '.', '%', '2', '4', '1', 'e', 'E', '/'};
+        // 5 symbols over {a A . % 2 5 4 1 e E /} after a path-absolute or absolute-https prefix.
+        static const char sym[] = {'a', 'A', '.', '%', '2', '5', '4', '1', 'e', 'E', '/'};
         const std::string base = "https://docs.example.org/dir/page";
         const std::string prefixes[] = {"/", "https://DOCS.example.org/"};
         unsigned long accepted = 0, total = 0;
