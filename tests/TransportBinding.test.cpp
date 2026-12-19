@@ -83,8 +83,9 @@ struct Fetcher final : IRestrictedFetcher {
     Script script; Mode mode; std::atomic<bool>* raise_cancel = nullptr;
     unsigned calls = 0; std::size_t bytes_read = 0;
     Fetcher(Script s, Mode m) : script(std::move(s)), mode(m) {}
-    bool acquire(const ManifestItem& item, const std::atomic<bool>& cancel,
+    bool acquire(const FetchRequest& request, const std::atomic<bool>& cancel,
                  FetchEvidence& out) override {
+        const ManifestItem& item = request.item;
         ++calls; out = FetchEvidence{};
         TransportObservation obs;
         obs.manifest_id = 101; obs.correlation_id = 303; obs.item_id = item.id;
@@ -270,7 +271,7 @@ const Row registry[] = {
     {"per_hop_redirect_revalidation_in_transport", Status::Deferred, "CP7",
      "transport-side redirect state machine; pipeline only re-checks the result"},
     {"fetcher_interface_carries_manifest_context", Status::Deferred, "owner decision",
-     "IRestrictedFetcher::acquire lacks manifest/correlation IDs; driver takes them via FetchContext"},
+     "RESOLVED in CP6: acquire() takes a pipeline-built FetchRequest"},
     {"socket_derived_observations", Status::Deferred, "post-CP10 (owner-gated)",
      "real Windows adapter must populate observations from live TCP/TLS; unproven"},
     {"signer_isolation_and_asymmetric_scheme", Status::Deferred, "post-CP10 (owner-gated)",
@@ -314,20 +315,19 @@ bool driver_contract(const std::string& s) {
     AttestationSigner signer(std::vector<std::uint8_t>(32, 0x77), clock);
     BoundedFetchDriver driver(clock, signer, RestrictedFetchLimits{}, 256);
     ManifestItem item{7, request_url, "text/plain", "research", static_cast<std::uint32_t>(cap_bytes)};
-    FetchContext ctx{101, 303};
     std::atomic<bool> cancel{false};
     FetchEvidence ev;
     ScriptedStream st;
     if (s == "stream_ceiling_enforced_before_buffering") {
         st.available = cap_bytes * 16;       // server keeps sending far past the ceiling
-        const auto r = driver.fetch(item, ctx, st, cancel, ev);
+        const auto r = driver.fetch(FetchRequest{101, 303, item}, st, cancel, ev);
         // Never asked for more than one byte beyond the ceiling, and kept nothing.
         return r == FetchOutcome::Oversized && ev.bytes.empty() && !ev.attested &&
                st.served <= cap_bytes + 1 + 256 && st.max_request <= 256;
     }
     if (s == "cancel_stops_reads_after_signal") {
         st.available = cap_bytes; st.cancel = &cancel; st.cancel_after_reads = 2;
-        const auto r = driver.fetch(item, ctx, st, cancel, ev);
+        const auto r = driver.fetch(FetchRequest{101, 303, item}, st, cancel, ev);
         return r == FetchOutcome::Cancelled && st.reads == 2 && st.reads_after_signal == 0 &&
                ev.bytes.empty() && !ev.attested;
     }

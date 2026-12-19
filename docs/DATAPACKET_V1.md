@@ -241,6 +241,8 @@ its `AttestationSigner`. No live HTTPS adapter exists.
 Limits: a blocking `read` cannot be pre-empted, so a real stream must enforce
 socket timeouts; per-hop connect timing and redirect revalidation are CP7; the
 stream's hop facts are still only as truthful as the stream (socket-derived
-observations are deferred). `IRestrictedFetcher::acquire` has no manifest or
-correlation IDs, so the driver takes them in `FetchContext`; extending the
-interface is an owner decision and was not done.
+observations are deferred). Before CP6 `acquire` carried no manifest or
+correlation IDs; since CP6 it takes a pipeline-built
+`FetchRequest` (manifest ID, correlation ID, item). Fetchers and the driver pass these
+through unchanged and never originate identifiers; the pipeline still re-checks them
+against the signed observation. There is no compatibility overload.

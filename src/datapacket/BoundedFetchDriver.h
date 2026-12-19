@@ -36,9 +36,6 @@ public:
     virtual void close() {}                  // always called exactly once after connect()
 };
 
-struct FetchContext {                        // IDs come from the caller, never the stream
-    std::uint64_t manifest_id = 0, correlation_id = 0;
-};
 enum class FetchOutcome {
     Ok, Cancelled, TimedOut, Oversized, Incomplete, ConnectFailed, StreamFailed,
     ClockFault, SigningFailed, InvalidArguments
@@ -55,8 +52,7 @@ public:
     BoundedFetchDriver(const IMonotonicClock& clock, AttestationSigner& signer,
                        RestrictedFetchLimits limits = {}, std::size_t chunk_bytes = 4096)
         : clock_(clock), signer_(signer), limits_(limits), chunk_bytes_(chunk_bytes) {}
-    FetchOutcome fetch(const ManifestItem& item, const FetchContext& context,
-                       IConnectionStream& stream, const std::atomic<bool>& cancelled,
+    FetchOutcome fetch(const FetchRequest& request, IConnectionStream& stream, const std::atomic<bool>& cancelled,
                        FetchEvidence& out);
 private:
     const IMonotonicClock& clock_;

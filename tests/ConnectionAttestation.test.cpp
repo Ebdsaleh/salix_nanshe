@@ -189,7 +189,7 @@ struct Transport final : IRestrictedFetcher {
     bool sign = true;
     bool cache = false; bool have = false; FetchEvidence cached;
     std::function<void(FetchEvidence&)> post;
-    bool acquire(const ManifestItem&, const std::atomic<bool>&, FetchEvidence& out) override {
+    bool acquire(const FetchRequest&, const std::atomic<bool>&, FetchEvidence& out) override {
         if (cache && have) { out = cached; return true; }
         out = FetchEvidence{};
         out.bytes = body;

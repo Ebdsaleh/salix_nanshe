@@ -31,12 +31,20 @@ struct FetchEvidence {
 // ConnectionAttestation for the exact bytes from its AttestationSigner.
 // Flags or fields a fetcher merely asserts are not authentication. No live
 // network adapter is enabled by this library.
+// Authoritative request context. The PIPELINE builds it from the validated manifest;
+// a fetcher or driver must pass these identifiers through unchanged and must never
+// invent or replace them. The pipeline re-checks them against the signed observation.
+struct FetchRequest {
+    std::uint64_t manifest_id=0;
+    std::uint64_t correlation_id=0;
+    const ManifestItem& item;
+};
 class IRestrictedFetcher {
 public:
     virtual ~IRestrictedFetcher()=default;
     // Safe default: explicit transport injection is required for any I/O.
     // Clear stale candidate evidence on failure; never imply a successful fetch.
-    virtual bool acquire(const ManifestItem&,const std::atomic<bool>&,
+    virtual bool acquire(const FetchRequest&,const std::atomic<bool>&,
                          FetchEvidence& result) {
         result=FetchEvidence{};
         return false;

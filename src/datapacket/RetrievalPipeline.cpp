@@ -138,7 +138,7 @@ PipelineOutcome RetrievalPipeline::execute(
         if(cancelled.load()){step(ItemState::Held,Decision::Cancelled);continue;}
         if(!step(ItemState::Downloading,Decision::Pending)){result.valid=false;break;}
         FetchEvidence e;
-        if(!fetcher_.acquire(item,cancelled,e)){
+        if(!fetcher_.acquire(FetchRequest{m.id,m.correlation_id,item},cancelled,e)){
             step(ItemState::Rejected,Decision::FetchError);continue;
         }
         if(cancelled.load()){step(ItemState::Held,Decision::Cancelled);continue;}

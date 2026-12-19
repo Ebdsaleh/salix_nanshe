@@ -532,7 +532,8 @@ foreach(scenario IN ITEMS
     read_overrun_rejected zero_length_data_rejected close_called_once_every_path
     invalid_limits_rejected invalid_item_rejected invalid_signer_rejected
     too_many_hops_rejected attestation_binds_content driver_sets_ids_and_complete
-    partial_transfer_leaves_no_evidence replayed_driver_output_refused)
+    partial_transfer_leaves_no_evidence replayed_driver_output_refused
+    pipeline_supplies_request_context wrong_request_ids_refused_by_pipeline)
     add_test(NAME "nanshe.datapacket.bounded_fetch.${scenario}"
         COMMAND nanshe_bounded_fetch_driver_test "${scenario}")
     set_tests_properties("nanshe.datapacket.bounded_fetch.${scenario}"

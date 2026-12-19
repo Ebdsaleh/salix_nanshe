@@ -38,7 +38,8 @@ struct Fetcher final : IRestrictedFetcher {
         evidence.bytes={'h','e','l','l','o'};
         evidence.hops={{url,{"8.8.8.8"},"8.8.8.8",true,true}};
     }
-    bool acquire(const ManifestItem& item,const std::atomic<bool>&,FetchEvidence& result) override {
+    bool acquire(const FetchRequest& request,const std::atomic<bool>&,FetchEvidence& result) override {
+        const ManifestItem& item=request.item;
         ++calls;
         if(!success)return false;
         result=evidence;
@@ -101,7 +102,7 @@ bool run(const std::string& scenario) {
         FetchEvidence old;
         old.bytes={'s','t','a','l','e'};
         old.hops={{url,{"8.8.8.8"},"8.8.8.8",true,true}};
-        if(offline.acquire(manifest().items.front(),cancel,old) ||
+        if(offline.acquire(FetchRequest{101,303,manifest().items.front()},cancel,old) ||
            !old.bytes.empty() || !old.hops.empty() || old.http_status!=0)
             return false;
         NonceLedger ledger(test_clock(),ReplayPolicy{});

@@ -83,10 +83,12 @@ struct Yes final : IAdmission {
 };
 // Adapter: the real pipeline calls a fetcher that delegates to the driver.
 struct DriverFetcher final : IRestrictedFetcher {
-    BoundedFetchDriver& driver; Stream& stream; FetchContext ctx; FetchOutcome last = FetchOutcome::InvalidArguments;
-    DriverFetcher(BoundedFetchDriver& d, Stream& s) : driver(d), stream(s), ctx{101, 303} {}
-    bool acquire(const ManifestItem& it, const std::atomic<bool>& c, FetchEvidence& out) override {
-        last = driver.fetch(it, ctx, stream, c, out);
+    BoundedFetchDriver& driver; Stream& stream; FetchOutcome last = FetchOutcome::InvalidArguments;
+    std::uint64_t seen_manifest = 0, seen_correlation = 0;
+    DriverFetcher(BoundedFetchDriver& d, Stream& s) : driver(d), stream(s) {}
+    bool acquire(const FetchRequest& request, const std::atomic<bool>& c, FetchEvidence& out) override {
+        seen_manifest = request.manifest_id; seen_correlation = request.correlation_id;
+        last = driver.fetch(request, stream, c, out);
         return last == FetchOutcome::Ok;
     }
 };
@@ -108,12 +110,13 @@ Admit through_pipeline(DriverFetcher& f, NonceLedger& ledger, unsigned times = 1
 bool nothing(const FetchEvidence& e) { return e.bytes.empty() && !e.attested && e.attestation.nonce == 0; }
 
 struct Fixture {
-    ManifestItem it = item(); FetchContext ctx{101, 303}; std::atomic<bool> cancel{false};
+    ManifestItem it = item(); std::uint64_t manifest_id = 101, correlation_id = 303;
+    std::atomic<bool> cancel{false};
     FetchEvidence ev; Stream st;
     FetchOutcome go(RestrictedFetchLimits l = {}, std::size_t chunk = 256) {
         clk.now = 1000;
         BoundedFetchDriver d(clk, signer(), l, chunk);
-        return d.fetch(it, ctx, st, cancel, ev);
+        return d.fetch(FetchRequest{manifest_id, correlation_id, it}, st, cancel, ev);
     }
 };
 
@@ -127,6 +130,29 @@ bool run(const std::string& s) {
         NonceLedger ledger(clk, ReplayPolicy{});
         const auto a = through_pipeline(fetcher, ledger);
         return fetcher.last == FetchOutcome::Ok && a.admitted && a.staged && f.st.closes == 1;
+    }
+    if (s == "pipeline_supplies_request_context") {
+        clk.now = 1000; f.st.available = 64;
+        BoundedFetchDriver d(clk, signer(), {}, 256);
+        DriverFetcher fetcher(d, f.st);
+        NonceLedger ledger(clk, ReplayPolicy{});
+        const auto a = through_pipeline(fetcher, ledger);
+        // IDs reach the fetcher from the manifest and are bound into the attestation
+        return a.admitted && fetcher.seen_manifest == 101 && fetcher.seen_correlation == 303;
+    }
+    if (s == "wrong_request_ids_refused_by_pipeline") {
+        // A driver told the wrong IDs signs them truthfully; the pipeline must refuse.
+        f.manifest_id = 999; f.st.available = 64;
+        if (f.go() != FetchOutcome::Ok) return false;
+        struct Fixed final : IRestrictedFetcher {
+            FetchEvidence saved;
+            bool acquire(const FetchRequest&, const std::atomic<bool>&, FetchEvidence& o) override { o = saved; return true; }
+        } fixed; fixed.saved = f.ev;
+        Store store; Scan scan; Yes yes; std::atomic<bool> cancel{false};
+        NonceLedger ledger(clk, ReplayPolicy{});
+        RetrievalPipeline p(fixed, store, scan, yes, verifier(), ledger);
+        const auto out = p.submit(manifest(), cancel).get();
+        return out.admitted.empty() && !store.staged;
     }
     if (s == "exact_cap_ok") {
         f.st.available = cap;
@@ -173,7 +199,8 @@ bool run(const std::string& s) {
         IConnectionStream base; clk.now = 1000;
         BoundedFetchDriver d(clk, signer(), {}, 256);
         FetchEvidence ev; std::atomic<bool> c{false};
-        return d.fetch(item(), FetchContext{101, 303}, base, c, ev) == FetchOutcome::ConnectFailed &&
+        const ManifestItem it = item();
+        return d.fetch(FetchRequest{101, 303, it}, base, c, ev) == FetchOutcome::ConnectFailed &&
                nothing(ev);
     }
     if (s == "connect_timeout") {
@@ -208,7 +235,7 @@ bool run(const std::string& s) {
             void close() override { ++closes; }
         } cx(f.cancel);
         clk.now = 1000; BoundedFetchDriver d(clk, signer(), {}, 256);
-        return d.fetch(f.it, f.ctx, cx, f.cancel, f.ev) == FetchOutcome::Cancelled &&
+        return d.fetch(FetchRequest{f.manifest_id, f.correlation_id, f.it}, cx, f.cancel, f.ev) == FetchOutcome::Cancelled &&
                cx.reads == 0 && cx.closes == 1 && nothing(f.ev);
     }
     if (s == "cancel_mid_stream_no_further_reads") {
@@ -268,7 +295,7 @@ bool run(const std::string& s) {
         AttestationSigner weak(std::vector<std::uint8_t>(8, 1), clk);
         clk.now = 1000; BoundedFetchDriver d(clk, weak, {}, 256);
         f.st.available = 10;
-        return d.fetch(f.it, f.ctx, f.st, f.cancel, f.ev) == FetchOutcome::InvalidArguments &&
+        return d.fetch(FetchRequest{f.manifest_id, f.correlation_id, f.it}, f.st, f.cancel, f.ev) == FetchOutcome::InvalidArguments &&
                nothing(f.ev) && f.st.reads == 0;
     }
     if (s == "too_many_hops_rejected") {
@@ -306,10 +333,10 @@ bool run(const std::string& s) {
         clk.now = 1000; f.st.available = 200;
         BoundedFetchDriver d(clk, signer(), {}, 256);
         FetchEvidence ev; std::atomic<bool> c{false};
-        if (d.fetch(f.it, f.ctx, f.st, c, ev) != FetchOutcome::Ok) return false;
+        if (d.fetch(FetchRequest{f.manifest_id, f.correlation_id, f.it}, f.st, c, ev) != FetchOutcome::Ok) return false;
         struct Replay final : IRestrictedFetcher {
             FetchEvidence saved;
-            bool acquire(const ManifestItem&, const std::atomic<bool>&, FetchEvidence& o) override { o = saved; return true; }
+            bool acquire(const FetchRequest&, const std::atomic<bool>&, FetchEvidence& o) override { o = saved; return true; }
         } replay; replay.saved = ev;
         Store store; Scan scan; Yes yes; std::atomic<bool> cancel{false};
         NonceLedger ledger(clk, ReplayPolicy{});

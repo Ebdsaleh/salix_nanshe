@@ -10,11 +10,11 @@ struct CloseGuard {                       // close() runs exactly once after con
 };
 }
 
-FetchOutcome BoundedFetchDriver::fetch(const ManifestItem& item, const FetchContext& context,
-                                       IConnectionStream& stream,
+FetchOutcome BoundedFetchDriver::fetch(const FetchRequest& request, IConnectionStream& stream,
                                        const std::atomic<bool>& cancelled,
                                        FetchEvidence& out) {
     out = FetchEvidence{};
+    const ManifestItem& item = request.item;
     if (item.id == 0 || item.max_bytes == 0 || chunk_bytes_ == 0 ||
         chunk_bytes_ > MaxChunkBytes || !signer_.valid()) return FetchOutcome::InvalidArguments;
 
@@ -79,8 +79,8 @@ FetchOutcome BoundedFetchDriver::fetch(const ManifestItem& item, const FetchCont
     }
 
     TransportObservation obs;
-    obs.manifest_id = context.manifest_id;
-    obs.correlation_id = context.correlation_id;
+    obs.manifest_id = request.manifest_id;
+    obs.correlation_id = request.correlation_id;
     obs.item_id = item.id;
     obs.hops = std::move(info.hops);
     obs.http_status = info.http_status;
