@@ -5,6 +5,7 @@
 #include <vector>
 #include <datapacket/ConnectionAttestation.h>
 #include <datapacket/Manifest.h>
+#include <datapacket/MonotonicClock.h>
 #include <datapacket/ReplayLedger.h>
 #include <datapacket/RestrictedFetchBudget.h>
 #include <datapacket/RetrievalPipeline.h>

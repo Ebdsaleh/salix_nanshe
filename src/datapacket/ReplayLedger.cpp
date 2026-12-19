@@ -1,12 +1,6 @@
 #include <datapacket/ReplayLedger.h>
 #include <algorithm>
-#include <chrono>
 namespace salix::datapacket {
-std::uint64_t SteadyClock::now_ms() const {
-    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count());
-}
-
 NonceLedger::NonceLedger(const IMonotonicClock& clock, ReplayPolicy policy)
     : clock_(clock), policy_(policy) {
     valid_ = policy_.max_entries > 0 && policy_.max_entries <= MaxReplayEntries &&

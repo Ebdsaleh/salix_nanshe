@@ -3,19 +3,8 @@
 #include <cstdint>
 #include <mutex>
 #include <vector>
+#include <datapacket/MonotonicClock.h>
 namespace salix::datapacket {
-// Injected monotonic time source (milliseconds). Never wall-clock time.
-class IMonotonicClock {
-public:
-    virtual ~IMonotonicClock() = default;
-    virtual std::uint64_t now_ms() const = 0;
-};
-// std::chrono::steady_clock adapter.
-class SteadyClock final : public IMonotonicClock {
-public:
-    std::uint64_t now_ms() const override;
-};
-
 inline constexpr std::size_t MaxReplayEntries = 65536;
 inline constexpr std::uint64_t MaxReplayLifetimeMs = 600000;
 
@@ -46,7 +35,10 @@ enum class ReplayVerdict {
 // Thread-safe; one ledger can be shared by several pipelines. Memory is bounded by
 // max_entries (no allocation after construction). Not persisted: a restart forgets
 // nonces, so cross-restart replay inside the lifetime is NOT covered (and a
-// restarted signer's counter also restarts); keep lifetimes short.
+// restarted signer's counter also restarts); keep lifetimes short. The attestation's
+// issued_at_ms must come from the SAME clock domain as the ledger clock (see
+// MonotonicClock.h). Defaults (1024 entries, 120 s) are development defaults, not
+// production guarantees; composition roots should pass an explicit ReplayPolicy.
 class NonceLedger {
 public:
     NonceLedger(const IMonotonicClock& clock, ReplayPolicy policy);

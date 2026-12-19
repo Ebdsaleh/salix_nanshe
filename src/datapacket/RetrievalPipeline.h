@@ -1,6 +1,7 @@
 #pragma once
 #include <datapacket/Consignment.h>
 #include <datapacket/ConnectionAttestation.h>
+#include <datapacket/ReplayLedger.h>
 #include <datapacket/DataPacket.h>
 #include <atomic>
 #include <future>
