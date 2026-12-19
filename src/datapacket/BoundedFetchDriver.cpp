@@ -32,6 +32,11 @@ FetchOutcome BoundedFetchDriver::fetch(const FetchRequest& request, IConnectionS
     if (!budget.begin(item.max_bytes, limits_, start)) return FetchOutcome::InvalidArguments;
     const std::size_t cap = std::min<std::size_t>(item.max_bytes, limits_.max_bytes);
 
+    // Authority check BEFORE any connection: a walker allowed more than this driver allows
+    // (or enforcing an invalid set) is refused without resolving or dialing anything.
+    RestrictedFetchLimits walker_limits;
+    const bool walker_reports = stream.enforced_limits(walker_limits);
+    if (walker_reports && !limits_within(walker_limits, limits_)) return FetchOutcome::LimitsMismatch;
     StreamConnected info;
     CloseGuard guard{stream};
     const bool connected = stream.connect(item, info);
@@ -42,6 +47,8 @@ FetchOutcome BoundedFetchDriver::fetch(const FetchRequest& request, IConnectionS
     if (now - start > limits_.total_timeout_ms) return FetchOutcome::TimedOut;
     if (info.hops.empty() || info.hops.size() > MaxAttestedHops ||
         info.hops.size() - 1 > limits_.max_redirects) return FetchOutcome::ConnectFailed;
+    // Redirect chains are only accepted from a walker that proved its limits (see above).
+    if (info.hops.size() > 1 && !walker_reports) return FetchOutcome::LimitsMismatch;
     // Each hop gets its own connect allowance; RedirectingStream enforces them one by one.
     if (now - start > limits_.connect_timeout_ms * info.hops.size()) return FetchOutcome::TimedOut;
     // Per-hop connect timing belongs to the transport (RedirectingStream measures every

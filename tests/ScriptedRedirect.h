@@ -242,4 +242,67 @@ inline bool redirect_contract() {
     }
     return true;
 }
+
+// Drives the real BoundedFetchDriver directly against a caller-built stream.
+inline FetchOutcome fetch_direct(Rig& r, BoundedFetchDriver& driver, IConnectionStream& stream, FetchEvidence& ev,
+                                 const std::string& url = A) {
+    const ManifestItem item{7, url, "text/plain", "research", 1024};
+    const FetchRequest req{101, 303, item};
+    return driver.fetch(req, stream, r.cancel, ev);
+}
+
+// A clock that raises the cancel flag when it is read for the k-th time and remembers how
+// many connections had been opened at that moment (scripted cancellation race).
+struct RaceClock final : IMonotonicClock {
+    const ManualClock& base; std::atomic<bool>& flag; const ScriptedHopTransport& tr;
+    unsigned cancel_at; mutable unsigned reads = 0; mutable int opens_when_set = -1;
+    RaceClock(const ManualClock& b, std::atomic<bool>& f, const ScriptedHopTransport& t, unsigned k)
+        : base(b), flag(f), tr(t), cancel_at(k) {}
+    std::uint64_t now_ms() const override {
+        if (++reads == cancel_at) { opens_when_set = static_cast<int>(tr.opens); flag.store(true); }
+        return base.now;
+    }
+};
+// Walks with the cancel flag raised at clock read k. True when no connection was opened
+// after the flag was set (the property the dial gate must guarantee).
+inline bool no_dial_after_cancel(unsigned k, unsigned& total_reads, bool& flag_was_set) {
+    Rig r; Rig::two_hop(r);
+    RaceClock rc(r.clock, r.cancel, r.tr, k);
+    RedirectingStream s(rc, r.res, r.tr, r.cancel, r.limits);
+    StreamConnected info;
+    const ManifestItem item{7, A, "text/plain", "research", 1024};
+    s.connect(item, info);
+    s.close();
+    total_reads = rc.reads; flag_was_set = rc.opens_when_set >= 0;
+    return !flag_was_set || static_cast<int>(r.tr.opens) == rc.opens_when_set;
+}
+
+// CP8 adapter-boundary contract: limits authority, observation bounds, cancel gate.
+inline bool adapter_boundary_contract() {
+    {   // a walker allowed more than the driver is refused before any resolve or dial
+        Rig r; Rig::two_hop(r);
+        RestrictedFetchLimits walker; walker.total_timeout_ms = 60000;           // driver keeps the 30 s default
+        RedirectingStream stream(r.clock, r.res, r.tr, r.cancel, walker);
+        BoundedFetchDriver driver(r.clock, r.signer, r.limits, 256);
+        FetchEvidence ev;
+        if (fetch_direct(r, driver, stream, ev) != FetchOutcome::LimitsMismatch ||
+            r.tr.opens != 0 || !r.res.asked.empty() || ev.attested) return false;
+    }
+    {   // invalid limits are refused by the walker itself, before any resolve or dial
+        Rig r; Rig::two_hop(r); r.limits.connect_timeout_ms = 0;
+        const Walk w = r.walk();
+        if (w.ok || w.failure != RedirectFailure::InvalidLimits || r.tr.opens != 0 || !r.res.asked.empty()) return false;
+    }
+    {   // malformed observation metadata is refused before it can be compared or signed
+        Rig r; Rig::two_hop(r); r.tr.hops[B].mime = "text/plain\r\nX: y";
+        const E2E e = r.e2e();
+        if (e.admitted || r.captured.attested || r.tr.opens != r.tr.closes) return false;
+    }
+    {   // cancellation raised at every clock read never leads to a dial after the signal
+        unsigned reads = 0; bool set = false;
+        no_dial_after_cancel(0, reads, set);
+        for (unsigned k = 1; k <= reads + 1; ++k) { unsigned t; bool s; if (!no_dial_after_cancel(k, t, s)) return false; }
+    }
+    return true;
+}
 } // namespace redirect_harness

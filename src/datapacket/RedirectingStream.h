@@ -53,8 +53,17 @@ public:
 enum class RedirectFailure {
     None, Cancelled, ClockFault, TimedOut, TooManyHops, InvalidRequestUrl, PinFailed,
     ConnectFailed, PeerMismatch, TlsUntrusted, CertificateNameMismatch, BadStatus,
-    MissingLocation, AmbiguousLocation, BadLocation, Downgrade, Loop, UnexpectedLocation
+    MissingLocation, AmbiguousLocation, BadLocation, Downgrade, Loop, UnexpectedLocation,
+    InvalidLimits, BadObservation
 };
+
+// Bounds on what an adapter may hand over. They are checked on the raw observation
+// BEFORE any field is compared, trusted or stored, so a future adapter cannot smuggle
+// oversized, multi-line or non-ASCII metadata into the signed evidence.
+inline constexpr std::size_t MaxHopLocations = 8;
+inline constexpr std::size_t MaxPeerBytes = 45;          // longest textual IPv6
+inline constexpr std::size_t MaxServerNameBytes = 253;
+bool hop_response_well_formed(const HopResponse& r) noexcept;
 
 class RedirectingStream final : public IConnectionStream {
 public:
@@ -64,6 +73,7 @@ public:
         : clock_(clock), pinner_(clock, resolver), transport_(transport),
           cancelled_(cancelled), limits_(limits) {}
     bool connect(const ManifestItem& item, StreamConnected& info) override;
+    bool enforced_limits(RestrictedFetchLimits& out) const noexcept override { out = limits_; return true; }
     StreamRead read(std::uint8_t* buffer, std::size_t capacity) override;
     void close() override;
     RedirectFailure failure() const noexcept { return failure_; }

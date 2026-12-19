@@ -2,12 +2,39 @@
 #include <datapacket/NetworkPolicy.h>
 #include <algorithm>
 namespace salix::datapacket {
+// The hop cap and the redirect ceiling are one rule: N redirects mean N+1 hops.
+static_assert(MaxAttestedHops == MaxRedirectsCeiling + 1, "attested hop cap must match the redirect ceiling");
+namespace {
+bool printable(const std::string& s, std::size_t max, bool allow_space) noexcept {
+    if (s.size() > max) return false;
+    for (const unsigned char c : s)
+        if (c > 0x7e || c < 0x20 || (c == 0x20 && !allow_space)) return false;   // 0x7f is above 0x7e
+    return true;
+}
+bool address_text(const std::string& s) noexcept {
+    if (s.empty() || s.size() > MaxPeerBytes) return false;
+    for (const unsigned char c : s)
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') ||
+              c == '.' || c == ':')) return false;
+    return true;
+}
+} // namespace
+
+bool hop_response_well_formed(const HopResponse& r) noexcept {
+    if (!address_text(r.peer_ip) || !printable(r.tls_server_name, MaxServerNameBytes, false) ||
+        !printable(r.mime, MaxResponseMimeBytes, true) || r.locations.size() > MaxHopLocations) return false;
+    for (const std::string& l : r.locations)
+        if (l.size() > MaxLocationBytes) return false;      // content is judged by RedirectPolicy
+    return true;
+}
+
 bool RedirectingStream::connect(const ManifestItem& item, StreamConnected& info) {
     failure_ = RedirectFailure::None;
     pin_verdict_ = PinVerdict::Pinned;
     location_verdict_ = LocationVerdict::Ok;
     dialed_ = 0;
     info = StreamConnected{};
+    if (!limits_valid(limits_)) return fail(RedirectFailure::InvalidLimits);   // before any resolve or dial
     if (open_) { transport_.close(); open_ = false; }
     const bool ok = run(item, info);
     if (!ok) { info = StreamConnected{}; close(); }
@@ -61,6 +88,7 @@ bool RedirectingStream::run(const ManifestItem& item, StreamConnected& info) {
         // The deadline and the hop window include resolution time; nothing is dialed once either has passed.
         if (now - start > limits_.total_timeout_ms ||
             now - hop_start > limits_.connect_timeout_ms) return fail(RedirectFailure::TimedOut);
+        if (cancelled_.load()) return fail(RedirectFailure::Cancelled);   // last check before the dial
         const std::uint64_t dialed_at = now;
 
         HopResponse r;
@@ -72,6 +100,7 @@ bool RedirectingStream::run(const ManifestItem& item, StreamConnected& info) {
         if (now - start > limits_.total_timeout_ms ||
             now - hop_start > limits_.connect_timeout_ms) return fail(RedirectFailure::TimedOut);
         if (cancelled_.load()) return fail(RedirectFailure::Cancelled);
+        if (!hop_response_well_formed(r)) return fail(RedirectFailure::BadObservation);
 
         pin_verdict_ = pinner_.check_peer(pin, r.peer_ip);
         if (pin_verdict_ != PinVerdict::Pinned || !approved_endpoint(pin.answers(), r.peer_ip))

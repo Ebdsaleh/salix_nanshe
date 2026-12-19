@@ -35,11 +35,16 @@ public:
     // the driver, so a real stream MUST enforce its own socket timeouts (deferred).
     virtual StreamRead read(std::uint8_t*, std::size_t) { return StreamRead{}; }
     virtual void close() {}                  // always called exactly once after connect()
+    // A stream that enforces redirect or time limits itself (RedirectingStream) reports
+    // exactly what it enforces. The driver refuses a stream that would allow more than
+    // the driver's own limits, before any dial. A stream that reports nothing can only
+    // be bounded after the fact, so the driver refuses any multi-hop result from it.
+    virtual bool enforced_limits(RestrictedFetchLimits&) const noexcept { return false; }
 };
 
 enum class FetchOutcome {
     Ok, Cancelled, TimedOut, Oversized, Incomplete, ConnectFailed, StreamFailed,
-    ClockFault, SigningFailed, InvalidArguments
+    ClockFault, SigningFailed, InvalidArguments, LimitsMismatch
 };
 
 // Smallest portable bounded fetch driver. Enforces, using an injected monotonic

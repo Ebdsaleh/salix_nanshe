@@ -7,7 +7,6 @@ namespace {
 constexpr std::size_t MaxContentBytes = 1024u * 1024u;
 constexpr std::size_t MaxUrlBytes = 2048;
 constexpr std::size_t MaxIpBytes = 45;
-constexpr std::size_t MaxMimeBytes = 96;
 void u8(std::vector<std::uint8_t>& o, std::uint8_t v) { o.push_back(v); }
 void u16(std::vector<std::uint8_t>& o, std::uint16_t v) {
     for (unsigned i = 0; i < 2; ++i) o.push_back(static_cast<std::uint8_t>(v >> (8 * i)));
@@ -71,7 +70,7 @@ bool encode_attestation_body(const ConnectionAttestation& a, std::vector<std::ui
     u8(out, 0); // reserved
     u32(out, a.content_size);
     out.insert(out.end(), a.content_sha256.begin(), a.content_sha256.end());
-    if (!str16(out, o.response_mime, MaxMimeBytes)) return false;
+    if (!str16(out, o.response_mime, MaxResponseMimeBytes)) return false;
     for (const auto& h : o.hops) {
         if (!str16(out, h.url, MaxUrlBytes) || h.resolved_ips.size() > MaxAttestedAddresses)
             return false;

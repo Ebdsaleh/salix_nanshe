@@ -450,7 +450,7 @@ foreach(scenario IN ITEMS
     stream_overrun_attested_incomplete
     stream_ceiling_enforced_before_buffering cancel_stops_reads_after_signal
     dns_validate_then_dial_validated_ip fetcher_interface_carries_manifest_context
-    per_hop_redirect_revalidation_in_transport)
+    per_hop_redirect_revalidation_in_transport adapter_boundary_limits_and_observation_contract)
     add_test(NAME "nanshe.datapacket.transport_binding.contract_closed.${scenario}"
         COMMAND nanshe_transport_binding_test "${scenario}" expect=closed)
     set_tests_properties("nanshe.datapacket.transport_binding.contract_closed.${scenario}"
@@ -480,13 +480,13 @@ add_test(NAME nanshe.datapacket.transport_binding.contract_report
     COMMAND nanshe_transport_binding_test --report "${CMAKE_CURRENT_BINARY_DIR}/contract_report.json")
 set_tests_properties(nanshe.datapacket.transport_binding.contract_report
     PROPERTIES TIMEOUT 20 LABELS "datapacket;transport_binding;contract_report"
-    PASS_REGULAR_EXPRESSION "CONTRACT_COUNTS pass=12 fail=0 xfail=0 xpass=0 deferred=2")
+    PASS_REGULAR_EXPRESSION "CONTRACT_COUNTS pass=13 fail=0 xfail=0 xpass=0 deferred=2")
 # Always-visible plain listing (ctest -V -R contract_status_report). Reports; does not gate.
 add_test(NAME nanshe.datapacket.transport_binding.contract_status_report
     COMMAND nanshe_transport_binding_test --status)
 set_tests_properties(nanshe.datapacket.transport_binding.contract_status_report
     PROPERTIES TIMEOUT 10 LABELS "datapacket;transport_binding;status_report"
-    PASS_REGULAR_EXPRESSION "CONTRACT_SUMMARY closed=12 open=0 deferred=2")
+    PASS_REGULAR_EXPRESSION "CONTRACT_SUMMARY closed=13 open=0 deferred=2")
 
 # Checkpoint 4: attestation primitives and pipeline trust-boundary tests.
 add_executable(nanshe_connection_attestation_test ConnectionAttestation.test.cpp)
@@ -692,12 +692,27 @@ set(NANSHE_REDIRECT_SCENARIOS
     walk_cancel_before_start
     walk_cancel_during_first_connection_stops_chain
     walk_cancel_during_final_connection_refused
-    walk_hop_cap_holds_even_if_redirect_limit_is_raised
+    walk_raised_redirect_limit_refused_before_any_resolution
     walk_deadline_expired_during_first_resolution_never_dials
     walk_deadline_expired_during_later_resolution_never_dials
     walk_connect_window_spent_in_resolution_never_dials
     walk_deadline_expired_while_closing_hop_stops_before_next_resolution
     walk_deadline_boundary_exact_total_is_legal
+    limits_authority_matches_the_budget
+    limits_within_is_never_weaker
+    walk_invalid_limits_refused_before_any_resolution_or_dial
+    e2e_walker_allowed_more_than_driver_refused_before_any_dial
+    e2e_stricter_walker_than_driver_is_admitted
+    e2e_unreporting_multi_hop_stream_refused_single_hop_allowed
+    observation_bounds_are_exact
+    observation_control_and_non_ascii_refused
+    walk_hostile_response_metadata_refused_with_bounded_dials
+    walk_location_header_forms_refused
+    e2e_hostile_metadata_never_becomes_signed_evidence
+    walk_cancel_raised_at_every_clock_read_never_dials_after_the_signal
+    walk_cancel_raised_by_the_dial_gate_clock_read_blocks_that_dial
+    walk_clock_near_uint64_max_does_not_wrap
+    walk_clock_regression_at_each_boundary_refused
     walk_connect_timeout_per_hop
     walk_slow_resolution_makes_pin_stale
     walk_resolution_age_boundary_ok

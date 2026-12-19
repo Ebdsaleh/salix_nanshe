@@ -277,6 +277,8 @@ const Row registry[] = {
      "pipeline requires whole-set validation, dial of first answer, fresh ordered resolution; scripted transports, not sockets"},
     {"per_hop_redirect_revalidation_in_transport", Status::Closed, "CP7",
      "RedirectingStream revalidates every hop (fresh offline resolve, pin, peer, TLS evidence, status, Location, loop, limits) before the next dial; pipeline re-derives the chain from the signed hops; scripted offline transport, not sockets"},
+    {"adapter_boundary_limits_and_observation_contract", Status::Closed, "CP8",
+     "one validated limits authority; driver refuses a walker allowed more than itself before any dial; adapter observations bounded before use; cancel checked immediately before every dial; scripted offline, not sockets"},
     {"fetcher_interface_carries_manifest_context", Status::Closed, "CP6",
      "acquire() takes a pipeline-built FetchRequest; no compatibility overload"},
     {"socket_derived_observations", Status::Deferred, "post-CP10 (owner-gated)",
@@ -389,6 +391,7 @@ bool contract(const std::string& s) {
     }
     if (s == "fetcher_interface_carries_manifest_context") return request_context_contract();
     if (s == "per_hop_redirect_revalidation_in_transport") return redirect_harness::redirect_contract();
+    if (s == "adapter_boundary_limits_and_observation_contract") return redirect_harness::adapter_boundary_contract();
     if (s == "stream_ceiling_enforced_before_buffering" ||
         s == "cancel_stops_reads_after_signal") return driver_contract(s);
     Script g = good_script();

@@ -8,6 +8,8 @@
 #include <utility>
 #include <vector>
 namespace salix::datapacket {
+// Longest response MIME value an attestation can sign; adapters are bounded by the same number.
+inline constexpr std::size_t MaxResponseMimeBytes = 96;
 // TRUST BOUNDARY (read before changing).
 //  * The TRANSPORT observes the connection. Only the composition root creates an
 //    AttestationSigner and hands it to trusted transport code; the pipeline is

@@ -13,18 +13,36 @@ struct RestrictedFetchLimits {
     std::uint64_t connect_timeout_ms = 10000;
     std::uint64_t total_timeout_ms = 30000;
 };
+// The one authority for what a limits set may contain. The budget, the driver and every
+// redirect walker call this, so no component can accept a set another would refuse.
+// Zero where prohibited, values above the hard ceilings, and a total shorter than one
+// connect window are all invalid. (Unsigned fields cannot be negative.)
+inline constexpr unsigned MaxRedirectsCeiling = 4;
+inline constexpr std::uint64_t MaxConnectTimeoutMs = 30000;
+inline constexpr std::uint64_t MaxTotalTimeoutMs = 120000;
+inline bool limits_valid(const RestrictedFetchLimits& l) noexcept {
+    return l.max_bytes != 0 && l.max_bytes <= RestrictedMaxItemBytes &&
+           l.max_redirects <= MaxRedirectsCeiling &&
+           l.connect_timeout_ms != 0 && l.connect_timeout_ms <= MaxConnectTimeoutMs &&
+           l.total_timeout_ms >= l.connect_timeout_ms && l.total_timeout_ms <= MaxTotalTimeoutMs;
+}
+// True when a walker enforcing `walker` can never allow more than `authority` allows.
+// max_bytes is not compared: a walker reports hops, it does not retain body bytes.
+inline bool limits_within(const RestrictedFetchLimits& walker,
+                          const RestrictedFetchLimits& authority) noexcept {
+    return limits_valid(walker) && limits_valid(authority) &&
+           walker.max_redirects <= authority.max_redirects &&
+           walker.connect_timeout_ms <= authority.connect_timeout_ms &&
+           walker.total_timeout_ms <= authority.total_timeout_ms;
+}
+
 class RestrictedFetchBudget final {
 public:
     bool begin(std::size_t declared_max, RestrictedFetchLimits limits,
                std::uint64_t now_ms, bool cancelled = false) noexcept {
         if (phase_ != Phase::Idle) return fail();
         if (cancelled || declared_max == 0 ||
-            declared_max > RestrictedMaxItemBytes ||
-            limits.max_bytes == 0 || limits.max_bytes > RestrictedMaxItemBytes ||
-            limits.max_redirects > 4 || limits.connect_timeout_ms == 0 ||
-            limits.connect_timeout_ms > 30000 ||
-            limits.total_timeout_ms < limits.connect_timeout_ms ||
-            limits.total_timeout_ms > 120000) return fail();
+            declared_max > RestrictedMaxItemBytes || !limits_valid(limits)) return fail();
         max_bytes_ = declared_max < limits.max_bytes ? declared_max : limits.max_bytes;
         limits_ = limits;
         start_ms_ = now_ms;

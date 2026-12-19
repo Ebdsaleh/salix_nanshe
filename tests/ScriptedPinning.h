@@ -39,6 +39,9 @@ struct PinningStream final : salix::datapacket::IConnectionStream {
     PinningStream(ManualClock& c, ScriptedResolver& r, std::vector<std::string> hop_urls)
         : clock(c), resolver(r), pinner(c, r), urls(std::move(hop_urls)) {}
 
+    // Models an adapter that enforces the driver's default limits (CP8 authority check).
+    bool enforced_limits(salix::datapacket::RestrictedFetchLimits& l) const noexcept override {
+        l = salix::datapacket::RestrictedFetchLimits{}; return true; }
     bool connect(const salix::datapacket::ManifestItem&,
                  salix::datapacket::StreamConnected& info) override {
         using namespace salix::datapacket;

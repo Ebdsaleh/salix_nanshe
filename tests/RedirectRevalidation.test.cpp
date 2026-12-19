@@ -218,9 +218,15 @@ std::vector<Case> walk_cases() { return {
         const Walk w = r.walk();
         return refused(w, r, RedirectFailure::PeerMismatch) && r.tr.opens == 2; }},
     {"walk_peer_substitution_to_private_or_garbage", [] {
-        for (const char* p : {"10.0.0.7", "127.0.0.1", "not-an-ip", "0.0.0.0", "8.8.8.8 ", "1.1.1.01"}) {
+        // Well-formed but wrong address: the pin comparison refuses. Not an address at all:
+        // the observation is refused earlier (CP8), before any comparison.
+        for (const char* p : {"10.0.0.7", "127.0.0.1", "0.0.0.0", "1.1.1.01"}) {
             Rig r; Rig::two_hop(r); r.tr.hops[B].peer = p;
             if (!refused(r.walk(), r, RedirectFailure::PeerMismatch)) return false;
+        }
+        for (const char* p : {"not-an-ip", "8.8.8.8 ", "8.8.8.8\r\n"}) {
+            Rig r; Rig::two_hop(r); r.tr.hops[B].peer = p;
+            if (!refused(r.walk(), r, RedirectFailure::BadObservation)) return false;
         }
         return true; }},
     {"walk_peer_in_answer_set_but_not_pinned_refused", [] {
@@ -279,7 +285,8 @@ std::vector<Case> walk_cases() { return {
     {"walk_oversized_or_control_location", [] {
         Rig r; Rig::two_hop(r); r.redirect(A, "https://cdn.example.net/" + std::string(MaxLocationBytes, 'a'));
         Rig q; Rig::two_hop(q); q.redirect(A, "https://cdn.example.net/a\nb");
-        return refused(r.walk(), r, RedirectFailure::BadLocation) && refused(q.walk(), q, RedirectFailure::BadLocation); }},
+        // Oversized values never reach the policy: the observation bound refuses them first.
+        return refused(r.walk(), r, RedirectFailure::BadObservation) && refused(q.walk(), q, RedirectFailure::BadLocation); }},
     {"walk_location_on_final_response_refused", [] {
         Rig r; Rig::two_hop(r); r.tr.hops[B].locations = {C};
         return refused(r.walk(), r, RedirectFailure::UnexpectedLocation); }},
@@ -331,12 +338,12 @@ std::vector<Case> walk_cases() { return {
         Rig r; Rig::two_hop(r); r.tr.hops[B].raise_cancel = true;      // cancel lands while the LAST hop connects
         const Walk w = r.walk();
         return refused(w, r, RedirectFailure::Cancelled) && r.tr.opens == 2; }},
-    {"walk_hop_cap_holds_even_if_redirect_limit_is_raised", [] {
-        Rig r; Rig::two_hop(r); r.limits.max_redirects = 50;           // stream must not trust the limit alone
+    {"walk_raised_redirect_limit_refused_before_any_resolution", [] {
+        Rig r; Rig::two_hop(r); r.limits.max_redirects = 50;           // CP8: invalid limits are refused up front
         const std::string F = "https://docs.example.org/again";
         r.redirect(A, B); r.redirect(B, C); r.redirect(C, D); r.redirect(D, E5); r.redirect(E5, F); r.final(F);
         const Walk w = r.walk();
-        return refused(w, r, RedirectFailure::TooManyHops) && r.tr.opens == MaxAttestedHops; }},
+        return refused(w, r, RedirectFailure::InvalidLimits) && r.tr.opens == 0 && r.res.asked.empty(); }},
     {"walk_deadline_expired_during_first_resolution_never_dials", [] {
         Rig r; Rig::two_hop(r);
         r.limits.connect_timeout_ms = 1000; r.limits.total_timeout_ms = 1000;
@@ -367,6 +374,198 @@ std::vector<Case> walk_cases() { return {
         r.limits.connect_timeout_ms = 10000; r.limits.total_timeout_ms = 12000;
         r.tr.hops[A].delay_ms = 6000; r.tr.hops[B].delay_ms = 6000;     // exactly 12 s in total
         return r.walk().ok; }},
+    {"limits_authority_matches_the_budget", [] {
+        // limits_valid() is the budget's own predicate: both must agree on every combination.
+        const std::size_t bytes[] = {0, 1, RestrictedMaxItemBytes, RestrictedMaxItemBytes + 1, ~std::size_t{0}};
+        const unsigned reds[] = {0, 1, 4, 5, ~0u};
+        const std::uint64_t ms[] = {0, 1, 10000, 30000, 30001, 120000, 120001, ~std::uint64_t{0}};
+        for (auto b : bytes) for (auto rd : reds) for (auto c : ms) for (auto t : ms) {
+            RestrictedFetchLimits l; l.max_bytes = b; l.max_redirects = rd; l.connect_timeout_ms = c; l.total_timeout_ms = t;
+            RestrictedFetchBudget budget;
+            if (limits_valid(l) != budget.begin(1, l, 0)) return false;
+        }
+        return limits_valid(RestrictedFetchLimits{}); }},
+    {"limits_within_is_never_weaker", [] {
+        RestrictedFetchLimits a, w;
+        if (!limits_within(a, a)) return false;
+        w = a; w.max_redirects = 2; if (!limits_within(w, a)) return false;          // stricter is fine
+        w = a; w.connect_timeout_ms = 5000; w.total_timeout_ms = 20000; if (!limits_within(w, a)) return false;
+        w = a; w.max_redirects = 5; if (limits_within(w, a)) return false;           // invalid
+        a.max_redirects = 2; w = a; w.max_redirects = 3; if (limits_within(w, a)) return false;
+        a = RestrictedFetchLimits{}; w = a; w.connect_timeout_ms = 10001; if (limits_within(w, a)) return false;
+        w = a; w.total_timeout_ms = 30001; if (limits_within(w, a)) return false;
+        RestrictedFetchLimits bad = a; bad.total_timeout_ms = 1;                     // total below connect
+        return !limits_within(bad, a) && !limits_within(a, bad); }},
+    {"walk_invalid_limits_refused_before_any_resolution_or_dial", [] {
+        for (int v = 0; v < 9; ++v) {
+            Rig r; Rig::two_hop(r);
+            switch (v) {
+            case 0: r.limits.max_bytes = 0; break;
+            case 1: r.limits.max_bytes = RestrictedMaxItemBytes + 1; break;
+            case 2: r.limits.max_redirects = 5; break;
+            case 3: r.limits.connect_timeout_ms = 0; break;
+            case 4: r.limits.connect_timeout_ms = 30001; break;
+            case 5: r.limits.total_timeout_ms = r.limits.connect_timeout_ms - 1; break;
+            case 6: r.limits.total_timeout_ms = 120001; break;
+            case 7: r.limits.connect_timeout_ms = ~std::uint64_t{0}; r.limits.total_timeout_ms = ~std::uint64_t{0}; break;
+            default: r.limits.total_timeout_ms = ~std::uint64_t{0}; break;
+            }
+            const Walk w = r.walk();
+            if (w.ok || w.failure != RedirectFailure::InvalidLimits || r.tr.opens != 0 || !r.res.asked.empty()) return false;
+        }
+        return true; }},
+    {"e2e_walker_allowed_more_than_driver_refused_before_any_dial", [] {
+        for (int v = 0; v < 3; ++v) {
+            Rig r; Rig::two_hop(r);
+            RestrictedFetchLimits walker = r.limits;
+            if (v == 0) walker.max_redirects = 4, r.limits.max_redirects = 2;
+            if (v == 1) walker.connect_timeout_ms = 20000;
+            if (v == 2) walker.total_timeout_ms = 60000;
+            RedirectingStream stream(r.clock, r.res, r.tr, r.cancel, walker);
+            BoundedFetchDriver driver(r.clock, r.signer, r.limits, 256);
+            FetchEvidence ev;
+            if (fetch_direct(r, driver, stream, ev) != FetchOutcome::LimitsMismatch ||
+                r.tr.opens != 0 || !r.res.asked.empty() || ev.attested) return false;
+        }
+        return true; }},
+    {"e2e_stricter_walker_than_driver_is_admitted", [] {
+        Rig r; Rig::two_hop(r);
+        RestrictedFetchLimits walker = r.limits; walker.max_redirects = 1; walker.connect_timeout_ms = 8000; walker.total_timeout_ms = 20000;
+        RedirectingStream stream(r.clock, r.res, r.tr, r.cancel, walker);
+        BoundedFetchDriver driver(r.clock, r.signer, r.limits, 256);
+        FetchEvidence ev;
+        return fetch_direct(r, driver, stream, ev) == FetchOutcome::Ok && ev.attested; }},
+    {"e2e_unreporting_multi_hop_stream_refused_single_hop_allowed", [] {
+        struct Silent final : IConnectionStream {            // forwards, but never reports limits
+            IConnectionStream& in; explicit Silent(IConnectionStream& s) : in(s) {}
+            bool connect(const ManifestItem& i, StreamConnected& c) override { return in.connect(i, c); }
+            StreamRead read(std::uint8_t* b, std::size_t n) override { return in.read(b, n); }
+            void close() override { in.close(); }
+        };
+        Rig r; Rig::two_hop(r);
+        RedirectingStream inner(r.clock, r.res, r.tr, r.cancel, r.limits); Silent s(inner);
+        BoundedFetchDriver driver(r.clock, r.signer, r.limits, 256);
+        FetchEvidence ev;
+        if (fetch_direct(r, driver, s, ev) != FetchOutcome::LimitsMismatch || ev.attested) return false;
+        Rig q; Rig::two_hop(q); q.final(A);                    // a single hop needs no redirect authority
+        RedirectingStream inner2(q.clock, q.res, q.tr, q.cancel, q.limits); Silent s2(inner2);
+        BoundedFetchDriver d2(q.clock, q.signer, q.limits, 256);
+        return fetch_direct(q, d2, s2, ev) == FetchOutcome::Ok; }},
+    {"observation_bounds_are_exact", [] {
+        HopResponse ok; ok.peer_ip = "8.8.8.8"; ok.tls_server_name = "docs.example.org"; ok.mime = "text/plain";
+        if (!hop_response_well_formed(ok)) return false;
+        HopResponse r = ok; r.mime = std::string(MaxResponseMimeBytes, 'a'); if (!hop_response_well_formed(r)) return false;
+        r.mime += 'a'; if (hop_response_well_formed(r)) return false;
+        r = ok; r.tls_server_name = std::string(MaxServerNameBytes, 'a'); if (!hop_response_well_formed(r)) return false;
+        r.tls_server_name += 'a'; if (hop_response_well_formed(r)) return false;
+        r = ok; r.peer_ip = std::string(MaxPeerBytes, '1'); if (!hop_response_well_formed(r)) return false;
+        r.peer_ip += '1'; if (hop_response_well_formed(r)) return false;
+        r = ok; r.locations.assign(MaxHopLocations, "/x"); if (!hop_response_well_formed(r)) return false;
+        r.locations.push_back("/x"); if (hop_response_well_formed(r)) return false;
+        r = ok; r.locations = {std::string(MaxLocationBytes, 'a')}; if (!hop_response_well_formed(r)) return false;
+        r.locations = {std::string(MaxLocationBytes + 1, 'a')}; if (hop_response_well_formed(r)) return false;
+        r = ok; r.peer_ip.clear(); return !hop_response_well_formed(r); }},
+    {"observation_control_and_non_ascii_refused", [] {
+        HopResponse ok; ok.peer_ip = "8.8.8.8"; ok.tls_server_name = "docs.example.org"; ok.mime = "text/plain";
+        for (const char* bad : {"text/plain\r\nX: 1", "text/plain\n", "text/plain\t", "text/\x01plain", "text/pl\x7f" "ain", "t\xc3\xa9xt/plain"}) {
+            HopResponse r = ok; r.mime = std::string(bad, std::char_traits<char>::length(bad)); if (hop_response_well_formed(r)) return false;
+        }
+        { HopResponse r = ok; r.mime = std::string("text/plain\0x", 12); if (hop_response_well_formed(r)) return false; }   // embedded NUL
+        for (const char* bad : {"docs example.org", "docs.example.org\r\n", "d\xc3\xb6" "cs.example.org", "docs.example.org\x01"}) {
+            HopResponse r = ok; r.tls_server_name = bad; if (hop_response_well_formed(r)) return false;
+        }
+        for (const char* bad : {"8.8.8.8\r\n", "8.8.8.8 ", "8.8.8.8/32", "fe80::1%eth0", "google.com", "8.8.8.8\x01"}) {
+            HopResponse r = ok; r.peer_ip = bad; if (hop_response_well_formed(r)) return false;
+        }
+        return true; }},
+    {"walk_hostile_response_metadata_refused_with_bounded_dials", [] {
+        struct Arm { std::function<void(Rig&)> f; unsigned max_opens; };
+        const Arm arms[] = {
+            {[](Rig& r) { r.tr.hops[A].mime = "text/plain\r\nSet-Cookie: a=b"; }, 1},
+            {[](Rig& r) { r.tr.hops[A].mime = std::string(MaxResponseMimeBytes + 1, 'a'); }, 1},
+            {[](Rig& r) { r.tr.hops[B].server_name = "cdn.example.net\r\nHost: evil"; }, 2},
+            {[](Rig& r) { r.tr.hops[B].peer = "1.1.1.1\n"; }, 2},
+            {[](Rig& r) { r.tr.hops[A].locations = std::vector<std::string>(MaxHopLocations + 1, B); }, 1},
+            {[](Rig& r) { r.tr.hops[A].locations = {B + std::string(MaxLocationBytes, 'a')}; }, 1},
+        };
+        for (const auto& a : arms) {
+            Rig r; Rig::two_hop(r); a.f(r);
+            const Walk w = r.walk();
+            if (!refused(w, r, RedirectFailure::BadObservation) || r.tr.opens > a.max_opens) return false;
+        }
+        return true; }},
+    {"walk_location_header_forms_refused", [] {
+        struct Arm { std::vector<std::string> loc; RedirectFailure why; };
+        const Arm arms[] = {
+            {{}, RedirectFailure::MissingLocation},
+            {{B, B}, RedirectFailure::AmbiguousLocation},                      // identical duplicates are still ambiguous
+            {{B, C}, RedirectFailure::AmbiguousLocation},                      // conflicting duplicates
+            {{"https://cdn.example.net/a\r\nSet-Cookie: x=1"}, RedirectFailure::BadLocation},
+            {{"https://cdn.example.net/a\rb"}, RedirectFailure::BadLocation},
+            {{"https://cdn.example.net/a%0d%0ab"}, RedirectFailure::BadLocation},   // encoded CRLF
+            {{"https://cdn.example.net/a b"}, RedirectFailure::BadLocation},
+            {{"https://cd\xc3\xb1.example.net/a"}, RedirectFailure::BadLocation},   // non-ASCII authority
+            {{"//cdn.example.net/a"}, RedirectFailure::BadLocation},                // network-path reference
+            {{"cdn/a"}, RedirectFailure::BadLocation},                              // document-relative
+            {{"?q=1"}, RedirectFailure::BadLocation},
+            {{"https://u:p@cdn.example.net/a"}, RedirectFailure::BadLocation},      // userinfo
+            {{"https://cdn.example.net:8443/a"}, RedirectFailure::BadLocation},     // explicit port
+            {{"https://cdn.example.net/a#frag"}, RedirectFailure::BadLocation},
+            {{"ftp://cdn.example.net/a"}, RedirectFailure::BadLocation},
+            {{"http://cdn.example.net/a"}, RedirectFailure::Downgrade},
+            {{""}, RedirectFailure::BadLocation},
+        };
+        for (const auto& a : arms) {
+            Rig r; Rig::two_hop(r); r.tr.hops[A].locations = a.loc;
+            const Walk w = r.walk();
+            if (!refused(w, r, a.why) || r.tr.opens != 1) return false;
+        }
+        return true; }},
+    {"e2e_hostile_metadata_never_becomes_signed_evidence", [] {
+        Rig r; Rig::two_hop(r); r.tr.hops[B].mime = "text/plain\r\nX-Injected: 1";
+        const E2E e = r.e2e();
+        return !e.admitted && e.failure == RedirectFailure::BadObservation && !r.captured.attested &&
+               r.tr.opens == 2 && r.tr.closes == 2; }},
+    {"walk_cancel_raised_at_every_clock_read_never_dials_after_the_signal", [] {
+        unsigned reads = 0; bool set = false;
+        if (!no_dial_after_cancel(0, reads, set) || set || reads < 6) return false;      // baseline: never raised
+        unsigned seen_set = 0;
+        for (unsigned k = 1; k <= reads + 1; ++k) {
+            unsigned t; bool s;
+            if (!no_dial_after_cancel(k, t, s)) return false;
+            if (s) ++seen_set;
+        }
+        return seen_set >= reads; }},
+    {"walk_cancel_raised_by_the_dial_gate_clock_read_blocks_that_dial", [] {
+        // The read just before each dial raises cancel: that dial must not happen.
+        Rig probe; Rig::two_hop(probe);
+        unsigned reads = 0; bool set = false; no_dial_after_cancel(0, reads, set);
+        unsigned blocked = 0;
+        for (unsigned k = 1; k <= reads; ++k) {
+            Rig r; Rig::two_hop(r);
+            RaceClock rc(r.clock, r.cancel, r.tr, k);
+            RedirectingStream s(rc, r.res, r.tr, r.cancel, r.limits);
+            StreamConnected info; const ManifestItem item{7, A, "text/plain", "research", 1024};
+            const bool ok = s.connect(item, info); s.close();
+            if (!ok && s.failure() == RedirectFailure::Cancelled && static_cast<int>(r.tr.opens) == rc.opens_when_set) ++blocked;
+        }
+        return blocked >= 2; }},
+    {"walk_clock_near_uint64_max_does_not_wrap", [] {
+        Rig r; Rig::two_hop(r); r.clock.now = ~std::uint64_t{0} - 100000;
+        r.tr.hops[A].delay_ms = 100; r.tr.hops[B].delay_ms = 100;
+        if (!r.walk().ok) return false;
+        Rig q; Rig::two_hop(q); q.clock.now = ~std::uint64_t{0} - 50; q.tr.hops[A].delay_ms = 100;   // would wrap past 2^64
+        const Walk w = q.walk();
+        return !w.ok && q.tr.opens == q.tr.closes; }},
+    {"walk_clock_regression_at_each_boundary_refused", [] {
+        for (int v = 0; v < 2; ++v) {
+            Rig r; Rig::two_hop(r);
+            if (v == 0) r.tr.hops[A].rewind_ms = 5;                 // rewinds while the first hop connects
+            else r.tr.hops[B].rewind_ms = 5;                        // rewinds while the second hop connects
+            const Walk w = r.walk();
+            if (!refused(w, r, RedirectFailure::ClockFault)) return false;
+        }
+        return true; }},
     {"walk_connect_timeout_per_hop", [] {
         Rig r; Rig::two_hop(r); r.tr.hops[B].delay_ms = r.limits.connect_timeout_ms + 1;
         const Walk w = r.walk();
