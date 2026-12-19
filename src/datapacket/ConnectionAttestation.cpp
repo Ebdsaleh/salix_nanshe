@@ -23,6 +23,10 @@ bool str16(std::vector<std::uint8_t>& o, const std::string& s, std::size_t max) 
     o.insert(o.end(), s.begin(), s.end());
     return true;
 }
+void wipe(std::vector<std::uint8_t>& bytes) noexcept {
+    volatile std::uint8_t* p = bytes.data(); // best effort; not a guarantee
+    for (std::size_t i = 0; i < bytes.size(); ++i) p[i] = 0;
+}
 bool ct_equal(const Digest& a, const Digest& b) noexcept {
     std::uint8_t diff = 0;
     for (std::size_t i = 0; i < a.size(); ++i)
@@ -80,7 +84,10 @@ bool encode_attestation_body(const ConnectionAttestation& a, std::vector<std::ui
     return true;
 }
 
-bool AttestationAuthority::issue(const TransportObservation& observed,
+AttestationSigner::~AttestationSigner() { wipe(key_); }
+HmacAttestationVerifier::~HmacAttestationVerifier() { wipe(key_); }
+
+bool AttestationSigner::issue(const TransportObservation& observed,
                                  const std::vector<std::uint8_t>& content,
                                  ConnectionAttestation& out) {
     out = ConnectionAttestation{};
@@ -97,7 +104,7 @@ bool AttestationAuthority::issue(const TransportObservation& observed,
     return true;
 }
 
-bool AttestationAuthority::verify(const ConnectionAttestation& a) const {
+bool HmacAttestationVerifier::verify(const ConnectionAttestation& a) const {
     if (!valid() || a.nonce == 0) return false;
     std::vector<std::uint8_t> body;
     if (!encode_attestation_body(a, body)) return false;

@@ -470,7 +470,8 @@ else()
 endif()
 foreach(scenario IN ITEMS
     hmac_rfc4231_case1 hmac_rfc4231_case2 hmac_rfc4231_long_key
-    roundtrip short_key_fails_closed default_verifier_rejects wrong_key_rejected
+    isolation_types_unrelated isolation_verifier_has_no_issue isolation_no_downcast_from_verifier
+    isolation_signer_cannot_verify roundtrip short_key_fails_closed default_verifier_rejects wrong_key_rejected
     tamper_connected_ip tamper_dialed_ip tamper_tls_chain tamper_tls_hostname
     tamper_complete tamper_status tamper_nonce tamper_content_hash tamper_content_size
     tamper_item_id tamper_manifest_id tamper_hop_url tamper_resolved_ips tamper_mime

@@ -29,7 +29,7 @@ struct FetchEvidence {
 };
 // A production adapter MUST enforce HTTPS/TLS and pinned DNS peer IPs during
 // the connection, including every redirect, and then obtain a
-// ConnectionAttestation for the exact bytes from its AttestationAuthority.
+// ConnectionAttestation for the exact bytes from its AttestationSigner.
 // Flags or fields a fetcher merely asserts are not authentication. No live
 // network adapter is enabled by this library.
 class IRestrictedFetcher {

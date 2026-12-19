@@ -15,9 +15,13 @@ DataPacketManifest manifest() {
 }
 // Test transport: holds the authority and, like a real transport, signs what it
 // "observed". The legacy claim fields below are the scripted observation.
-AttestationAuthority& authority() {
-    static AttestationAuthority a(std::vector<std::uint8_t>(32,0x5a));
-    return a;
+AttestationSigner& signer() {
+    static AttestationSigner s(std::vector<std::uint8_t>(32,0x5a));
+    return s;
+}
+const HmacAttestationVerifier& verifier() {
+    static HmacAttestationVerifier v(std::vector<std::uint8_t>(32,0x5a));
+    return v;
 }
 struct Fetcher final : IRestrictedFetcher {
     FetchEvidence evidence;
@@ -46,7 +50,7 @@ struct Fetcher final : IRestrictedFetcher {
         }
         o.http_status=evidence.http_status;o.response_mime=evidence.response_mime;
         o.complete=true;
-        result.attested=authority().issue(o,evidence.bytes,result.attestation);
+        result.attested=signer().issue(o,evidence.bytes,result.attestation);
         return true;
     }
 };
@@ -95,7 +99,7 @@ bool run(const std::string& scenario) {
         if(offline.acquire(manifest().items.front(),cancel,old) ||
            !old.bytes.empty() || !old.hops.empty() || old.http_status!=0)
             return false;
-        RetrievalPipeline pipeline(offline,store,scanner,approval,authority());
+        RetrievalPipeline pipeline(offline,store,scanner,approval,verifier());
         const auto result=pipeline.submit(manifest(),cancel).get();
         return result.valid && result.report.finished() &&
                result.admitted.empty() && has_last(result,ItemState::Rejected) &&
@@ -154,7 +158,7 @@ bool run(const std::string& scenario) {
             scenario!="no_execute"&&scenario!="unscanned_cannot_deliver")
         return false;
     if(scenario=="dns_rebind")fetch.evidence.hops[0].connected_ip="8.8.4.4";
-    RetrievalPipeline pipeline(fetch,store,scanner,approval,authority());
+    RetrievalPipeline pipeline(fetch,store,scanner,approval,verifier());
     auto request=manifest();
     if(scenario=="valid_json"||scenario=="invalid_json")
         request.items[0].expected_mime="application/json";

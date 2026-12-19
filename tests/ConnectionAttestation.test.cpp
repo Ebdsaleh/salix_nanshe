@@ -7,9 +7,18 @@
 #include <functional>
 #include <iostream>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 using namespace salix::datapacket;
 namespace {
+template <typename T, typename = void> struct HasIssue : std::false_type {};
+template <typename T> struct HasIssue<T, std::void_t<decltype(std::declval<T&>().issue(
+    std::declval<const TransportObservation&>(), std::declval<const std::vector<std::uint8_t>&>(),
+    std::declval<ConnectionAttestation&>()))>> : std::true_type {};
+template <typename T, typename = void> struct HasVerify : std::false_type {};
+template <typename T> struct HasVerify<T, std::void_t<decltype(std::declval<const T&>().verify(
+    std::declval<const ConnectionAttestation&>()))>> : std::true_type {};
 using Bytes = std::vector<std::uint8_t>;
 const std::string request_url = "https://docs.example.org/research";
 const std::string redirect_url = "https://cdn.example.net/object";
@@ -20,13 +29,21 @@ std::string hex(const Digest& d) {
     for (auto b : d) { o += k[b >> 4]; o += k[b & 15]; }
     return o;
 }
-AttestationAuthority& auth() {
-    static AttestationAuthority a(Bytes(32, 0x11));
-    return a;
+AttestationSigner& signer() {
+    static AttestationSigner s(Bytes(32, 0x11));
+    return s;
 }
-AttestationAuthority& other_auth() {
-    static AttestationAuthority a(Bytes(32, 0x22));
-    return a;
+AttestationSigner& other_signer() {
+    static AttestationSigner s(Bytes(32, 0x22));
+    return s;
+}
+const HmacAttestationVerifier& verifier() {
+    static HmacAttestationVerifier v(Bytes(32, 0x11));
+    return v;
+}
+const HmacAttestationVerifier& other_verifier() {
+    static HmacAttestationVerifier v(Bytes(32, 0x22));
+    return v;
 }
 DataPacketManifest manifest() {
     DataPacketManifest m; m.id = 101; m.correlation_id = 303;
@@ -48,9 +65,9 @@ const Bytes body_bytes = {'h', 'e', 'l', 'l', 'o'};
 // ---- primitive tests --------------------------------------------------------
 bool tamper(const std::function<void(ConnectionAttestation&)>& f) {
     ConnectionAttestation a;
-    if (!auth().issue(good_obs(), body_bytes, a) || !auth().verify(a)) return false;
+    if (!signer().issue(good_obs(), body_bytes, a) || !verifier().verify(a)) return false;
     f(a);
-    return !auth().verify(a);
+    return !verifier().verify(a);
 }
 bool primitive(const std::string& s) {
     if (s == "hmac_rfc4231_case1")
@@ -65,22 +82,50 @@ bool primitive(const std::string& s) {
                "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54";
     if (s == "roundtrip") {
         ConnectionAttestation a;
-        return auth().issue(good_obs(), body_bytes, a) && auth().verify(a) &&
+        return signer().issue(good_obs(), body_bytes, a) && verifier().verify(a) &&
                a.content_size == body_bytes.size() && equal_digest(a.content_sha256, sha256(body_bytes)) &&
                a.nonce != 0;
     }
     if (s == "short_key_fails_closed") {
-        AttestationAuthority weak(Bytes(31, 1)); ConnectionAttestation a;
+        AttestationSigner weak_signer(Bytes(31, 1)); HmacAttestationVerifier weak_verifier(Bytes(31, 1));
+        ConnectionAttestation a;
         a.nonce = 1;
-        return !weak.valid() && !weak.issue(good_obs(), body_bytes, a) && !weak.verify(a);
+        return !weak_signer.valid() && !weak_verifier.valid() &&
+               !weak_signer.issue(good_obs(), body_bytes, a) && !weak_verifier.verify(a);
     }
     if (s == "default_verifier_rejects") {
         ConnectionAttestation a; IAttestationVerifier none;
-        return auth().issue(good_obs(), body_bytes, a) && !none.verify(a);
+        return signer().issue(good_obs(), body_bytes, a) && !none.verify(a);
     }
     if (s == "wrong_key_rejected") {
         ConnectionAttestation a;
-        return other_auth().issue(good_obs(), body_bytes, a) && !auth().verify(a);
+        return other_signer().issue(good_obs(), body_bytes, a) && !verifier().verify(a) &&
+               other_verifier().verify(a);
+    }
+    if (s == "isolation_types_unrelated") {
+        static_assert(!std::is_base_of<IAttestationVerifier, AttestationSigner>::value, "signer must not be a verifier");
+        static_assert(!std::is_base_of<AttestationSigner, HmacAttestationVerifier>::value, "verifier must not be a signer");
+        static_assert(!std::is_convertible<HmacAttestationVerifier*, AttestationSigner*>::value, "no conversion to signer");
+        static_assert(!std::is_convertible<AttestationSigner*, IAttestationVerifier*>::value, "signer is not injectable as verifier");
+        static_assert(!std::is_copy_constructible<AttestationSigner>::value &&
+                      !std::is_copy_constructible<HmacAttestationVerifier>::value, "key holders are not copyable");
+        return true;
+    }
+    if (s == "isolation_verifier_has_no_issue") {
+        static_assert(!HasIssue<HmacAttestationVerifier>::value, "verifier must have no issue()");
+        static_assert(HasIssue<AttestationSigner>::value, "detector self-check");
+        return true;
+    }
+    if (s == "isolation_no_downcast_from_verifier") {
+        const IAttestationVerifier& handed = verifier();
+        const auto* as_signer = dynamic_cast<const AttestationSigner*>(&handed);
+        const auto* as_hmac = dynamic_cast<const HmacAttestationVerifier*>(&handed);
+        return as_signer == nullptr && as_hmac != nullptr; // concrete verifier only, never a signer
+    }
+    if (s == "isolation_signer_cannot_verify") {
+        static_assert(!HasVerify<AttestationSigner>::value, "signer must not verify");
+        static_assert(HasVerify<HmacAttestationVerifier>::value, "detector self-check");
+        return true;
     }
     if (s == "tamper_connected_ip") return tamper([](auto& a) { a.observed.hops[0].connected_ip = "1.1.1.1"; });
     if (s == "tamper_dialed_ip") return tamper([](auto& a) { a.observed.hops[0].dialed_ip = "1.1.1.1"; });
@@ -101,24 +146,24 @@ bool primitive(const std::string& s) {
     if (s == "issue_limits") {
         ConnectionAttestation a; auto o = good_obs();
         o.hops.clear();                                         // no hops
-        if (auth().issue(o, body_bytes, a)) return false;
+        if (signer().issue(o, body_bytes, a)) return false;
         o = good_obs(); o.hops.assign(MaxAttestedHops + 1, o.hops[0]);
-        if (auth().issue(o, body_bytes, a)) return false;           // too many hops
+        if (signer().issue(o, body_bytes, a)) return false;           // too many hops
         o = good_obs(); o.hops[0].url = "https://" + std::string(3000, 'a') + ".org/";
-        if (auth().issue(o, body_bytes, a)) return false;           // oversized field
+        if (signer().issue(o, body_bytes, a)) return false;           // oversized field
         o = good_obs(); o.hops[0].resolved_ips.assign(MaxAttestedAddresses + 1, "8.8.8.8");
-        if (auth().issue(o, body_bytes, a)) return false;
-        return !auth().issue(good_obs(), Bytes(1024 * 1024 + 1, 'x'), a) &&
-               auth().issue(good_obs(), Bytes(1024 * 1024, 'x'), a);
+        if (signer().issue(o, body_bytes, a)) return false;
+        return !signer().issue(good_obs(), Bytes(1024 * 1024 + 1, 'x'), a) &&
+               signer().issue(good_obs(), Bytes(1024 * 1024, 'x'), a);
     }
     if (s == "nonce_unique") {
         ConnectionAttestation a, b;
-        return auth().issue(good_obs(), body_bytes, a) && auth().issue(good_obs(), body_bytes, b) &&
+        return signer().issue(good_obs(), body_bytes, a) && signer().issue(good_obs(), body_bytes, b) &&
                a.nonce != b.nonce && a.tag != b.tag;
     }
     if (s == "body_deterministic") {
         ConnectionAttestation a; Bytes x, y;
-        return auth().issue(good_obs(), body_bytes, a) && encode_attestation_body(a, x) &&
+        return signer().issue(good_obs(), body_bytes, a) && encode_attestation_body(a, x) &&
                encode_attestation_body(a, y) && x == y && x.size() > 60 &&
                x[0] == 'N' && x[1] == 'A' && x[2] == 'T' && x[3] == '1';
     }
@@ -129,7 +174,7 @@ bool primitive(const std::string& s) {
 struct Transport final : IRestrictedFetcher {
     TransportObservation obs = good_obs();
     Bytes body = body_bytes;
-    AttestationAuthority* signer = &auth();
+    AttestationSigner* signer = &::signer();
     bool sign = true;
     bool cache = false; bool have = false; FetchEvidence cached;
     std::function<void(FetchEvidence&)> post;
@@ -173,14 +218,14 @@ Result run(Transport& t, const IAttestationVerifier& v, unsigned times = 1) {
     return r;
 }
 // Refused and nothing reached quarantine.
-bool refused_clean(const std::function<void(Transport&)>& f, const IAttestationVerifier& v = auth()) {
+bool refused_clean(const std::function<void(Transport&)>& f, const IAttestationVerifier& v = verifier()) {
     Transport t; f(t);
     const auto r = run(t, v);
     return r.refused && !r.admitted && !r.staged;
 }
 bool pipeline(const std::string& s) {
     if (s == "pipeline_authentic_admitted") {
-        Transport t; const auto r = run(t, auth());
+        Transport t; const auto r = run(t, verifier());
         return r.admitted && r.staged;
     }
     if (s == "pipeline_missing_attestation") return refused_clean([](Transport& t) { t.sign = false; });
@@ -194,11 +239,11 @@ bool pipeline(const std::string& s) {
             e.hops = {{"http://evil.example/", {"10.0.0.1"}, "127.0.0.1", false, false}};
             e.response_mime = "application/x-bogus"; e.http_status = 500;
         };
-        return run(t, auth()).admitted;
+        return run(t, verifier()).admitted;
     }
     if (s == "pipeline_forged_tag") return refused_clean([](Transport& t) {
         t.post = [](FetchEvidence& e) { e.attestation.tag[0] ^= 1; }; });
-    if (s == "pipeline_wrong_key") return refused_clean([](Transport& t) { t.signer = &other_auth(); });
+    if (s == "pipeline_wrong_key") return refused_clean([](Transport& t) { t.signer = &other_signer(); });
     if (s == "pipeline_swapped_bytes") return refused_clean([](Transport& t) {
         t.post = [](FetchEvidence& e) { e.bytes = {'h', 'e', 'l', 'l', 'X'}; }; });
     if (s == "pipeline_wrong_item") return refused_clean([](Transport& t) { t.obs.item_id = 8; });
@@ -207,7 +252,7 @@ bool pipeline(const std::string& s) {
     if (s == "pipeline_replay_nonce") {
         Transport t; t.cache = true;           // same signed evidence offered twice
         Store store; Scan scan; Yes yes; std::atomic<bool> cancel{false};
-        RetrievalPipeline p(t, store, scan, yes, auth());
+        RetrievalPipeline p(t, store, scan, yes, verifier());
         const auto first = p.submit(manifest(), cancel).get();
         const auto second = p.submit(manifest(), cancel).get();
         return first.valid && !first.admitted.empty() && second.valid && second.admitted.empty();
@@ -240,7 +285,7 @@ bool pipeline(const std::string& s) {
             h.tls_chain_validated = h.tls_hostname_validated = true; t.obs.hops.push_back(h);
         } });
     if (s == "pipeline_invalid_verifier") {
-        AttestationAuthority weak(Bytes(8, 1));
+        HmacAttestationVerifier weak(Bytes(8, 1));
         return refused_clean([](Transport&) {}, weak);
     }
     if (s == "pipeline_default_verifier_rejects") {

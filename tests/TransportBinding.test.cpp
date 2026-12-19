@@ -3,7 +3,7 @@
 // No sockets, DNS, TLS, files, models or real clocks are used. A scripted
 // "ground truth" stands in for what a real transport would have observed.
 // Reference fetchers turn it into FetchEvidence:
-//   * Honest     : an authentic transport. Holds the AttestationAuthority, signs
+//   * Honest     : an authentic transport. Holds the AttestationSigner, signs
 //                  what it truly observed and drives RestrictedFetchBudget.
 //   * Truncating : an authentic transport that stops at the byte ceiling and
 //                  truthfully attests complete=false.
@@ -64,9 +64,13 @@ Script good_script() {
 }
 
 enum class Mode { Honest, Naive, Truncating };
-AttestationAuthority& authority() {
-    static AttestationAuthority a(std::vector<std::uint8_t>(32, 0xA5));
-    return a;
+AttestationSigner& signer() {
+    static AttestationSigner s(std::vector<std::uint8_t>(32, 0xA5));
+    return s;
+}
+const HmacAttestationVerifier& verifier() {
+    static HmacAttestationVerifier v(std::vector<std::uint8_t>(32, 0xA5));
+    return v;
 }
 
 struct Fetcher final : IRestrictedFetcher {
@@ -115,7 +119,7 @@ struct Fetcher final : IRestrictedFetcher {
         }
         obs.complete = script.server_bytes <= item.max_bytes;
         if (mode != Mode::Naive)
-            out.attested = authority().issue(obs, out.bytes, out.attestation);
+            out.attested = signer().issue(obs, out.bytes, out.attestation);
         return true;
     }
 };
@@ -145,7 +149,7 @@ Outcome drive(Script script, Mode mode, bool cancel_in_acquire = false) {
     Store store; Scanner scanner; Approver approver;
     std::atomic<bool> cancel{false};
     if (cancel_in_acquire) fetch.raise_cancel = &cancel;
-    RetrievalPipeline pipeline(fetch, store, scanner, approver, authority());
+    RetrievalPipeline pipeline(fetch, store, scanner, approver, verifier());
     const auto r = pipeline.submit(manifest(), cancel).get();
     Outcome o; o.valid = r.valid; o.admitted = !r.admitted.empty();
     o.staged = store.staged; o.scans = scanner.calls; o.fetches = fetch.calls;

@@ -8,21 +8,26 @@
 #include <vector>
 namespace salix::datapacket {
 // TRUST BOUNDARY (read before changing).
-//  * The TRANSPORT observes the connection. Only transport code may hold an
-//    AttestationAuthority and call issue(). It states what it observed
-//    (peer address, certificate-chain and hostname results, completeness) and
-//    binds that statement to the exact content bytes, the manifest/item and a
-//    unique nonce with HMAC-SHA256.
-//  * The PIPELINE holds only an IAttestationVerifier. It never reads the
-//    legacy NetworkHop booleans, response status or MIME from FetchEvidence;
-//    it independently re-applies URL/IP policy to the signed observation.
-//  * A struct, a private constructor or a bool proves nothing. The MAC key is
-//    the only secret. Code that holds the key (anything in the transport's
-//    trust domain) CAN still lie; this binds claims to a key holder and to the
-//    bytes, it does not make a compromised in-process transport trustworthy.
-//    Process/privilege isolation of the signer, an asymmetric scheme so the
-//    verifier cannot sign, and socket-derived observations in a real adapter
-//    are later gates (see docs/DATAPACKET_V1.md).
+//  * The TRANSPORT observes the connection. Only the composition root creates an
+//    AttestationSigner and hands it to trusted transport code; the pipeline is
+//    given ONLY an IAttestationVerifier. The signer and the HMAC verifier are
+//    unrelated types: a verifier reference cannot be cast, converted or
+//    dynamic_cast back into signing capability, and the verifier has no signing
+//    member (fixed in CP5; CP4 used one class for both, so any holder of the
+//    verifier reference could cast to it and sign arbitrary observations).
+//  * The pipeline never reads the legacy NetworkHop booleans, status or MIME from
+//    FetchEvidence; it independently re-applies URL/IP policy to the signed
+//    observation.
+//  * ESTABLISHED: API-level capability separation, fail-closed defaults, and
+//    (with BoundedFetchDriver) derivation of completeness, size, content hash,
+//    IDs, nonce and timestamp by trusted driver code rather than by the stream.
+//  * NOT ESTABLISHED: confidentiality of the key against other code in the same
+//    process (no memory isolation exists in portable C++; the verifier holds the
+//    same symmetric key), genuine socket/TLS truth, or asymmetric
+//    non-forgeability. Whoever can read this process's memory can sign. Real
+//    isolation needs a separate signer process or an asymmetric key in an OS key
+//    store with a verify-only pipeline; see docs/DATAPACKET_V1.md. Do not describe
+//    this MAC as cryptographic proof of what a socket did.
 inline constexpr std::size_t MaxAttestedHops = 5;
 inline constexpr std::size_t MaxAttestedAddresses = 16;
 inline constexpr std::size_t MinAttestationKeyBytes = 32;
@@ -57,20 +62,39 @@ public:
     virtual bool verify(const ConnectionAttestation&) const { return false; }
 };
 
-// Holder of the MAC key. Keep it on the transport side; hand the pipeline only
-// the IAttestationVerifier view. The key must come from an OS CSPRNG when a
-// real adapter exists (not implemented here); it is never serialised.
-class AttestationAuthority final : public IAttestationVerifier {
+// Verify-only view of the key. This is what the pipeline receives. No member
+// can create an attestation, and it is not related to AttestationSigner.
+class HmacAttestationVerifier final : public IAttestationVerifier {
 public:
-    explicit AttestationAuthority(std::vector<std::uint8_t> key)
+    explicit HmacAttestationVerifier(std::vector<std::uint8_t> key)
         : key_(std::move(key)) {}
+    HmacAttestationVerifier(const HmacAttestationVerifier&) = delete;
+    HmacAttestationVerifier& operator=(const HmacAttestationVerifier&) = delete;
+    ~HmacAttestationVerifier();
     bool valid() const noexcept { return key_.size() >= MinAttestationKeyBytes; }
-    // Signs a faithful statement about `content`; refuses malformed or
-    // oversized input and never signs with an invalid key. Does not apply
-    // security policy: the verifying pipeline does.
+    bool verify(const ConnectionAttestation&) const override;
+private:
+    std::vector<std::uint8_t> key_;
+};
+
+// Signing capability. Hand it only to trusted transport code (BoundedFetchDriver
+// or a vetted adapter). The key must come from an OS CSPRNG when a real adapter
+// exists (not implemented here); it is never serialised. issue() signs whatever
+// observation its caller supplies, so every holder is trusted; keep the holder set
+// to the driver. Destruction wipes the key best-effort only (the compiler, swap or
+// core dumps may keep copies).
+class AttestationSigner final {
+public:
+    explicit AttestationSigner(std::vector<std::uint8_t> key)
+        : key_(std::move(key)) {}
+    AttestationSigner(const AttestationSigner&) = delete;
+    AttestationSigner& operator=(const AttestationSigner&) = delete;
+    ~AttestationSigner();
+    bool valid() const noexcept { return key_.size() >= MinAttestationKeyBytes; }
+    // Refuses malformed or oversized input and never signs with an invalid key.
+    // Applies no security policy: the verifying pipeline does.
     bool issue(const TransportObservation&, const std::vector<std::uint8_t>& content,
                ConnectionAttestation& out);
-    bool verify(const ConnectionAttestation&) const override;
 private:
     std::vector<std::uint8_t> key_;
     std::atomic<std::uint64_t> nonce_{1};

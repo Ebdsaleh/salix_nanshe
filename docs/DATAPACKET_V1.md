@@ -167,8 +167,9 @@ only with a `ConnectionAttestation` for the exact bytes, verified by an injected
 `IAttestationVerifier` (mandatory constructor argument; the default verifier and
 an invalid key both reject everything; absent attestation fails closed).
 
-Trust boundary: transport code owns an `AttestationAuthority` (HMAC-SHA256 key,
-at least 32 bytes) and signs what it observed: per hop the URL, validated DNS
+Trust boundary: transport code owns an `AttestationSigner` and the pipeline gets
+only an unrelated `HmacAttestationVerifier` (HMAC-SHA256, key of at least 32
+bytes). The signer signs what it observed: per hop the URL, validated DNS
 answers, the address it chose to dial, the socket peer, certificate-chain and
 hostname results, plus HTTP status, MIME, a `complete` flag, the content SHA-256
 and size, manifest/correlation/item IDs and a unique nonce. The pipeline checks
@@ -191,3 +192,25 @@ state machines remain CP5-CP7.
 lists each requirement as Closed (enforced), Open (tripwire) or Deferred
 (owner checkpoint, no scenario yet), and `expect=` arguments in CMake make the
 binary fail if names and registry drift.
+
+## Signer isolation (CP5 Phase A1): what is and is not established
+
+Finding F-A1-1 (against the CP4 design): one class both signed and verified, so
+the verifier reference handed to the pipeline could be cast back to the signer
+and used to sign an arbitrary, never-observed observation. CP5 splits the types:
+`AttestationSigner` (issue only) and `HmacAttestationVerifier` (verify only,
+unrelated types, neither copyable, no downcast path; compile-time and runtime
+tests). Key buffers are wiped best-effort on destruction.
+
+Established: API-level capability separation, fail-closed defaults, and, with
+`BoundedFetchDriver`, derivation of completeness, size, hash, IDs, nonce and
+issue time by driver code instead of by the connection stream.
+
+Not established: protection of the key from other code in the same process (no
+portable memory isolation exists; the verifier holds the same symmetric key), real
+socket/TLS truth, or asymmetric non-forgeability. Proposed hardening needing an
+owner decision and Windows-specific work, not implemented: a separate signer
+process (restricted token, ACL-protected named pipe, receives only driver-derived
+transfer records, never arbitrary observations) and/or an asymmetric signature
+(for example ECDSA P-256 via CNG with a non-exportable key) so the pipeline holds a
+public key only.
