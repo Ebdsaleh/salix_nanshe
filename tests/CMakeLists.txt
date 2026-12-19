@@ -474,7 +474,7 @@ foreach(scenario IN ITEMS
     isolation_types_unrelated isolation_verifier_has_no_issue isolation_no_downcast_from_verifier
     isolation_signer_cannot_verify roundtrip short_key_fails_closed default_verifier_rejects wrong_key_rejected
     tamper_connected_ip tamper_dialed_ip tamper_tls_chain tamper_tls_hostname
-    tamper_complete tamper_status tamper_nonce tamper_issued_at tamper_content_hash tamper_content_size
+    tamper_complete tamper_status tamper_nonce tamper_issued_at tamper_hop_resolved_at tamper_hop_dialed_at tamper_content_hash tamper_content_size
     tamper_item_id tamper_manifest_id tamper_hop_url tamper_resolved_ips tamper_mime
     tamper_tag tamper_extra_hop issue_limits nonce_unique body_deterministic
     pipeline_authentic_admitted pipeline_missing_attestation pipeline_legacy_claims_ignored
@@ -538,4 +538,36 @@ foreach(scenario IN ITEMS
         COMMAND nanshe_bounded_fetch_driver_test "${scenario}")
     set_tests_properties("nanshe.datapacket.bounded_fetch.${scenario}"
         PROPERTIES TIMEOUT 10 LABELS "datapacket;bounded_fetch")
+endforeach()
+
+# Checkpoint 6: offline DNS resolution and IP pinning (scripted resolvers/transports only).
+add_executable(nanshe_dns_pinning_test DnsPinning.test.cpp)
+target_link_libraries(nanshe_dns_pinning_test PRIVATE salix_datapacket)
+if(MSVC)
+    target_compile_options(nanshe_dns_pinning_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_dns_pinning_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    pin_selects_first_answer pin_single_answer pin_mixed_public_private_rejected
+    pin_private_ranges_rejected pin_ipv6_and_malformed_rejected pin_empty_answer_rejected
+    pin_too_many_answers pin_duplicate_answers_rejected pin_default_resolver_fails_closed
+    pin_not_found_and_failure pin_invalid_url_never_resolves pin_invalid_policy
+    pin_clock_regression revalidate_unchanged revalidate_rebind_to_private
+    revalidate_changed_public_requires_repin revalidate_reordered_or_extended_is_changed revalidate_resolver_failure_and_invalid_pin
+    fresh_boundary_and_stale fresh_policy_stricter_than_maximum fresh_clock_regression_and_invalid_pin
+    peer_must_equal_pin validate_answers_is_pure_policy pipeline_pinned_admitted
+    pipeline_dialed_not_first_answer pipeline_first_of_many_admitted pipeline_mixed_answers_refused
+    pipeline_duplicate_answers_refused pipeline_too_many_answers_refused pipeline_peer_differs_from_pin_refused
+    pipeline_peer_private_refused pipeline_resolution_age_boundary pipeline_stale_resolution_refused
+    pipeline_dialed_before_resolved_refused pipeline_dialed_after_issue_refused pipeline_missing_timestamps_refused
+    pipeline_dial_long_before_issue_refused pipeline_redirect_fresh_resolution_admitted pipeline_redirect_reuses_resolution_refused
+    pipeline_redirect_rebind_to_private_refused e2e_pinned_transport_admitted e2e_rebinding_resolver_cannot_redirect_dial
+    e2e_naive_reresolve_refused e2e_peer_mismatch_stops_transport e2e_naive_peer_mismatch_refused
+    e2e_stale_pin_stops_transport e2e_default_resolver_fails_closed e2e_each_redirect_hop_resolves_again
+    e2e_reused_resolution_across_hops_refused e2e_redirect_hop_resolves_private_stops)
+    add_test(NAME "nanshe.datapacket.dns_pinning.${scenario}"
+        COMMAND nanshe_dns_pinning_test "${scenario}")
+    set_tests_properties("nanshe.datapacket.dns_pinning.${scenario}"
+        PROPERTIES TIMEOUT 10 LABELS "datapacket;dns_pinning")
 endforeach()

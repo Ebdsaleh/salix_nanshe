@@ -60,7 +60,7 @@ bool encode_attestation_body(const ConnectionAttestation& a, std::vector<std::ui
     if (o.hops.empty() || o.hops.size() > MaxAttestedHops || a.content_size > MaxContentBytes)
         return false;
     out.insert(out.end(), {'N', 'A', 'T', '1'});
-    u16(out, 2); // body version (2 adds issued_at_ms)
+    u16(out, 3); // body version (2 added issued_at_ms; 3 adds per-hop resolved/dialed times)
     u16(out, static_cast<std::uint16_t>(o.hops.size()));
     u64(out, o.manifest_id); u64(out, o.correlation_id); u64(out, o.item_id);
     u64(out, a.nonce);
@@ -81,6 +81,8 @@ bool encode_attestation_body(const ConnectionAttestation& a, std::vector<std::ui
             return false;
         u8(out, static_cast<std::uint8_t>((h.tls_chain_validated ? 1 : 0) |
                                           (h.tls_hostname_validated ? 2 : 0)));
+        u64(out, h.resolved_at_ms);
+        u64(out, h.dialed_at_ms);
     }
     return true;
 }

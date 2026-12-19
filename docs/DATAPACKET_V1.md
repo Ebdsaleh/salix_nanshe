@@ -246,3 +246,34 @@ correlation IDs; since CP6 it takes a pipeline-built
 `FetchRequest` (manifest ID, correlation ID, item). Fetchers and the driver pass these
 through unchanged and never originate identifiers; the pipeline still re-checks them
 against the signed observation. There is no compatibility overload.
+
+## Offline DNS resolution and IP pinning (CP6)
+
+`DnsPinning.h` defines `IResolver` (default fails closed; the core never resolves),
+`validate_answers`, `AddressPin` and `AddressPinner`. Rules (IPv4 only, as in v1):
+
+* The whole answer set must be non-empty, at most 8 addresses, free of duplicates, and
+  every address public. One disallowed address rejects the set, whatever its position
+  (a public-first mixed answer does not rescue it).
+* The pinned address is the FIRST answer in resolver order. There is no fallback to a
+  later answer; a failed dial fails the fetch and a retry must resolve and validate again.
+* The connected peer must equal the pinned address.
+* A resolution may be dialed only within 10 s (`MaxResolutionAgeMs`) of resolving.
+  `revalidate()` re-resolves and returns Pinned only for an identical validated set;
+  any other validated set is `Changed` and must be pinned again, never adopted silently.
+* Every redirect hop resolves again after the previous hop dialed.
+
+Evidence: each `AttestedHop` carries `resolved_at_ms` and `dialed_at_ms` in the signer's
+clock domain (attestation body version 3). The pipeline re-applies the rules itself:
+whole-set validity, dialed == first answer, connected == dialed, resolved <= dialed,
+dialed - resolved <= 10 s, dialed <= issued_at, issued_at - dialed <= 120 s
+(`MaxDialToIssueMs`, which also rejects unfilled zero timestamps on a running clock), and
+per hop resolved >= previous dialed. Millisecond granularity means equal timestamps are
+not provably reuse; sub-millisecond reuse across hops cannot be detected here.
+
+Limits: the resolver, the clocks and the "socket" are scripted. Passing tests show how the
+contract treats simulated evidence; they do not show a real socket was pinned. That needs
+the Windows (or other) platform adapter and native integration validation (still Deferred
+under `socket_derived_observations`). The attestation body version is internal, not a
+stable compatibility surface (see CP5 review). Per-hop connect timing and redirect state
+machine ownership remain CP7.

@@ -52,6 +52,7 @@ add_library(salix_datapacket STATIC
     src/datapacket/JsonSyntax.cpp
     src/datapacket/Manifest.cpp
     src/datapacket/Consignment.cpp
+    src/datapacket/DnsPinning.cpp
     src/datapacket/ReplayLedger.cpp
     src/datapacket/BoundedFetchDriver.cpp
     src/datapacket/ConnectionAttestation.cpp

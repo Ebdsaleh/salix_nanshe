@@ -40,6 +40,12 @@ struct AttestedHop {
     std::string connected_ip;              // peer of the established socket
     bool tls_chain_validated = false;
     bool tls_hostname_validated = false;
+    // Transport's monotonic clock (same domain as the signer): when the answer set was
+    // resolved and when the dial happened. The pipeline requires resolved <= dialed,
+    // dialed - resolved <= MaxResolutionAgeMs, dialed <= issued_at_ms, and (per hop)
+    // resolved >= previous hop's dialed, which forces a fresh resolution per hop.
+    std::uint64_t resolved_at_ms = 0;
+    std::uint64_t dialed_at_ms = 0;
 };
 struct TransportObservation {
     std::uint64_t manifest_id = 0, correlation_id = 0, item_id = 0;

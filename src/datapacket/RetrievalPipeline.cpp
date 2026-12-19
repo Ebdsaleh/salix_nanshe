@@ -1,3 +1,4 @@
+#include <datapacket/DnsPinning.h>
 #include <datapacket/RetrievalPipeline.h>
 #include <datapacket/NetworkPolicy.h>
 #include <datapacket/JsonSyntax.h>
@@ -56,9 +57,16 @@ bool attested_evidence(const DataPacketManifest& m,const ManifestItem& item,
         if(!parse_https_url(hop.url,domain)||!hop.tls_chain_validated||
            !hop.tls_hostname_validated||hop.connected_ip!=hop.dialed_ip||
            !approved_endpoint(hop.resolved_ips,hop.connected_ip))return false;
-        bool chosen_from_answers=false;
-        for(const auto& ip:hop.resolved_ips)if(ip==hop.dialed_ip)chosen_from_answers=true;
-        if(!chosen_from_answers)return false;
+        // DNS pinning contract (CP6): the whole answer set is valid and the transport
+        // dialed exactly the first answer; the connected peer equals the dialed address
+        // (checked above). Resolution evidence must be fresh and ordered per hop.
+        if(validate_answers(hop.resolved_ips)!=PinVerdict::Pinned||
+           hop.dialed_ip!=hop.resolved_ips.front())return false;
+        if(hop.resolved_at_ms>hop.dialed_at_ms||
+           hop.dialed_at_ms-hop.resolved_at_ms>MaxResolutionAgeMs||
+           hop.dialed_at_ms>a.issued_at_ms||
+           a.issued_at_ms-hop.dialed_at_ms>MaxDialToIssueMs)return false;
+        if(i>0&&hop.resolved_at_ms<o.hops[i-1].dialed_at_ms)return false; // re-resolve per hop
         if(i==0)p.requested_domain=domain;
         else p.redirect_chain.push_back(hop.url);
         p.final_domain=domain;

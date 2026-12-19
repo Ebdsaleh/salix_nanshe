@@ -143,6 +143,8 @@ bool primitive(const std::string& s) {
     if (s == "tamper_tls_hostname") return tamper([](auto& a) { a.observed.hops[0].tls_hostname_validated = false; });
     if (s == "tamper_complete") return tamper([](auto& a) { a.observed.complete = false; });
     if (s == "tamper_status") return tamper([](auto& a) { a.observed.http_status = 302; });
+    if (s == "tamper_hop_resolved_at") return tamper([](auto& a) { a.observed.hops[0].resolved_at_ms += 1; });
+    if (s == "tamper_hop_dialed_at") return tamper([](auto& a) { a.observed.hops[0].dialed_at_ms += 1; });
     if (s == "tamper_issued_at") return tamper([](auto& a) { a.issued_at_ms += 1; });
     if (s == "tamper_nonce") return tamper([](auto& a) { a.nonce += 1; });
     if (s == "tamper_content_hash") return tamper([](auto& a) { a.content_sha256[0] ^= 1; });
