@@ -1,34 +1,444 @@
-# salix_nanshe/CMakeLists.txt <project_root>
 cmake_minimum_required(VERSION 3.15)
 project(salix_nanshe LANGUAGES C CXX)
 
-# Strict Mode: Treat warnings as errors
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# Keep warnings local: do not turn third-party llama.cpp warnings into app errors.
+add_library(nanshe_core STATIC
+    src/core/PromptRequestProcessor.cpp
+    src/core/ConversationHistory.cpp
+    src/core/ConversationCheckpoint.cpp
+    src/core/ConversationSessions.h
+    src/core/InferenceDispatchQueue.cpp
+    src/core/InferenceWorker.cpp
+    src/transport/FrameProtocol.cpp
+)
+target_include_directories(nanshe_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+target_compile_features(nanshe_core PUBLIC cxx_std_17)
 
+# Portable std::mutex, condition_variable and future worker contracts.
+find_package(Threads REQUIRED)
+target_link_libraries(nanshe_core PUBLIC Threads::Threads)
+
+# Pure formatting contract is vendor-independent and available in both builds.
+add_library(nanshe_granite_text_chat STATIC
+    src/engine/llama/Granite33TextChat.cpp)
+target_include_directories(nanshe_granite_text_chat PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_features(nanshe_granite_text_chat PUBLIC cxx_std_17)
 if(MSVC)
-    add_compile_options(/W4 /WX)
+    target_compile_options(nanshe_granite_text_chat PRIVATE /W4 /WX)
 else()
-    add_compile_options(-Wall -Wextra -Wpedantic -Werror)
+    target_compile_options(nanshe_granite_text_chat PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 
+if(MSVC)
+    target_compile_options(nanshe_core PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_core PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
+# Portable Salix DataPacket v1. No inference, CUDA, OS, scanner, or
+# network implementation dependencies; candidate for later extraction.
+add_library(salix_datapacket STATIC
+    src/datapacket/Sha256.cpp
+    src/datapacket/DataPacket.cpp
+    src/datapacket/NetworkPolicy.cpp
+    src/datapacket/JsonSyntax.cpp
+    src/datapacket/Manifest.cpp
+    src/datapacket/Consignment.cpp
+    src/datapacket/DnsPinning.cpp
+    src/datapacket/ReplayLedger.cpp
+    src/datapacket/BoundedFetchDriver.cpp
+    src/datapacket/ConnectionAttestation.cpp
+    src/datapacket/RedirectPolicy.cpp
+    src/datapacket/RedirectingStream.cpp
+    src/datapacket/RetrievalPipeline.cpp)
+target_include_directories(salix_datapacket PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_features(salix_datapacket PUBLIC cxx_std_17)
+target_link_libraries(salix_datapacket PUBLIC Threads::Threads)
+if(MSVC)
+    target_compile_options(salix_datapacket PRIVATE /W4 /WX)
+else()
+    target_compile_options(salix_datapacket PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
+# Win32 quarantine/AMSI is a separately linked optional implementation.
+# This library does NOT install services or enable network downloads.
+if(WIN32)
+    add_library(salix_datapacket_wininspect STATIC
+        src/datapacket/windows/WindowsInspection.cpp)
+    target_link_libraries(salix_datapacket_wininspect PUBLIC
+        salix_datapacket PRIVATE amsi bcrypt)
+    if(MSVC)
+        target_compile_options(salix_datapacket_wininspect PRIVATE /W4 /WX)
+    endif()
+endif()
+
+# The named-pipe transport is a Windows-only library, not a production daemon.
+# Explicit current-user ACL and local-only pipe restrictions are part of the code.
+if(WIN32)
+    add_library(nanshe_windows_pipe STATIC
+        src/platform/windows/WindowsNamedPipeTransport.cpp
+    )
+    target_link_libraries(nanshe_windows_pipe PUBLIC nanshe_core PRIVATE advapi32)
+    target_include_directories(nanshe_windows_pipe PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_features(nanshe_windows_pipe PUBLIC cxx_std_17)
+    if(MSVC)
+        target_compile_options(nanshe_windows_pipe PRIVATE /W4 /WX)
+    endif()
+endif()
+
+if(WIN32)
+    # Explicit operator-allowlisted local text reader, no model or tool broker.
+    add_library(nanshe_local_read_core STATIC
+        src/platform/windows/NansheLocalReadCore.cpp
+        src/platform/windows/NansheRepoSearch.cpp)
+    target_include_directories(nanshe_local_read_core PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_features(nanshe_local_read_core PUBLIC cxx_std_17)
+    add_executable(nanshe-local-read
+        src/platform/windows/NansheLocalReadMain.cpp)
+    target_link_libraries(nanshe-local-read PRIVATE nanshe_local_read_core)
+    add_executable(nanshe-repo-search
+        src/platform/windows/NansheRepoSearchMain.cpp)
+    target_link_libraries(nanshe-repo-search PRIVATE nanshe_local_read_core)
+    if(MSVC)
+        target_compile_options(nanshe_local_read_core PRIVATE /W4 /WX)
+        target_compile_options(nanshe-local-read PRIVATE /W4 /WX)
+        target_compile_options(nanshe-repo-search PRIVATE /W4 /WX)
+    endif()
+endif()
+
+if(WIN32)
+    # Explicit operator-controlled private session save/resume; no autosave.
+    add_library(nanshe_checkpoint_store STATIC
+        src/platform/windows/NansheCheckpointStore.cpp)
+    target_include_directories(nanshe_checkpoint_store PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(nanshe_checkpoint_store PUBLIC nanshe_core)
+    target_compile_features(nanshe_checkpoint_store PUBLIC cxx_std_17)
+    add_executable(nanshe-checkpoint-store-test
+        tests/CheckpointStore.test.cpp)
+    target_link_libraries(nanshe-checkpoint-store-test PRIVATE
+        nanshe_checkpoint_store)
+
+    if(MSVC)
+        target_compile_options(nanshe_checkpoint_store PRIVATE /W4 /WX)
+        target_compile_options(nanshe-checkpoint-store-test PRIVATE /W4 /WX)
+    endif()
+endif()
+
+if(WIN32)
+    # Public GitHub HTTPS-only exact-commit read; no model or credentials.
+    add_library(nanshe_github_read_core STATIC
+        src/platform/windows/NansheGithubRead.cpp)
+    target_include_directories(nanshe_github_read_core PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(nanshe_github_read_core PRIVATE winhttp)
+    target_compile_features(nanshe_github_read_core PUBLIC cxx_std_17)
+    add_executable(nanshe-github-read
+        src/platform/windows/NansheGithubReadMain.cpp)
+    target_link_libraries(nanshe-github-read PRIVATE nanshe_github_read_core)
+    if(MSVC)
+        target_compile_options(nanshe_github_read_core PRIVATE /W4 /WX)
+        target_compile_options(nanshe-github-read PRIVATE /W4 /WX)
+    endif()
+    if(BUILD_TESTING)
+        add_test(NAME nanshe.github_read.offline_contract
+            COMMAND nanshe-github-read --self-test)
+        set_tests_properties(nanshe.github_read.offline_contract
+            PROPERTIES TIMEOUT 10)
+    endif()
+endif()
+
+if(WIN32)
+    # Live fixed-host Wikipedia search/fetch; no paid keys or arbitrary URL.
+    add_library(nanshe_web_research_core STATIC
+        src/platform/windows/NansheWebResearch.cpp)
+    target_include_directories(nanshe_web_research_core PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(nanshe_web_research_core PRIVATE winhttp)
+    target_compile_features(nanshe_web_research_core PUBLIC cxx_std_17)
+    add_executable(nanshe-web-research
+        src/platform/windows/NansheWebResearchMain.cpp)
+    target_link_libraries(nanshe-web-research PRIVATE
+        nanshe_web_research_core)
+    if(MSVC)
+        target_compile_options(nanshe_web_research_core PRIVATE /W4 /WX)
+        target_compile_options(nanshe-web-research PRIVATE /W4 /WX)
+    endif()
+    if(BUILD_TESTING)
+        add_test(NAME nanshe.web_research.offline_contract
+            COMMAND nanshe-web-research --self-test)
+        set_tests_properties(nanshe.web_research.offline_contract
+            PROPERTIES TIMEOUT 10)
+    endif()
+endif()
+
+if(WIN32)
+    # Development-only process lifecycle: explicitly no model or agent execution.
+    add_executable(nanshe-dev-server src/platform/windows/NansheDevServerMain.cpp)
+    target_link_libraries(nanshe-dev-server PRIVATE nanshe_windows_pipe)
+    add_executable(nanshe-win-client src/platform/windows/NansheWinClientMain.cpp)
+    target_link_libraries(nanshe-win-client PRIVATE nanshe_windows_pipe)
+    # Real model proof uses the same production NSH1 client with a longer
+    # bounded inference wait; no GPU/model dependency in this executable.
+    add_executable(nanshe-model-acceptance-client
+        src/platform/windows/NansheModelAcceptanceClient.cpp)
+    target_link_libraries(nanshe-model-acceptance-client PRIVATE nanshe_windows_pipe)
+    if(MSVC)
+        target_compile_options(nanshe-dev-server PRIVATE /W4 /WX)
+        target_compile_options(nanshe-win-client PRIVATE /W4 /WX)
+        target_compile_options(nanshe-model-acceptance-client PRIVATE /W4 /WX)
+    endif()
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+endif()
+
+# The current production daemon and CLI are OpenBSD-specific. Windows builds
+# intentionally compile the portable core and real CTests, not a fake daemon.
+# Runtime support must be enabled after a genuine Windows transport exists.
+set(_nanshe_runtime_default OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "OpenBSD")
+    set(_nanshe_runtime_default ON)
+endif()
+option(NANSHE_BUILD_RUNTIME "Build the existing OpenBSD daemon and CLI" ${_nanshe_runtime_default})
+
+# Portable offload policy is built/tested in BOTH CPU and CUDA configurations.
+# No GGUF, GPU, CUDA headers or Windows SDK are needed for these tests.
+add_library(nanshe_gpu_policy STATIC src/engine/llama/GpuOffloadPolicy.cpp)
+target_include_directories(nanshe_gpu_policy PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_features(nanshe_gpu_policy PUBLIC cxx_std_17)
+if(MSVC)
+    target_compile_options(nanshe_gpu_policy PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_gpu_policy PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+if(BUILD_TESTING)
+    add_executable(nanshe_gpu_policy_test tests/GpuOffloadPolicy.test.cpp)
+    target_link_libraries(nanshe_gpu_policy_test PRIVATE nanshe_gpu_policy)
+    foreach(scenario IN ITEMS
+        cpu_zero one_layer max_layers leading_zero over_max four_digits
+        negative plus empty spaces junk cpu_policy cpu_fallback_reject
+        gpu_strict gpu_fallback invalid_negative_policy invalid_oversize_policy)
+        add_test(NAME "nanshe.gpu_policy.${scenario}"
+            COMMAND nanshe_gpu_policy_test "${scenario}")
+    endforeach()
+endif()
+
+# Explicitly opt in to the substantial llama.cpp build on Windows.
+# CPU (existing) and CUDA (new) are separate build directories and cache policies.
+option(NANSHE_ENABLE_LLAMA "Build optional local GGUF probe" OFF)
+option(NANSHE_CUDA_BUILD "Explicit CUDA toolkit + SM75 model build" OFF)
+if(NANSHE_CUDA_BUILD)
+    if(NOT WIN32 OR NOT NANSHE_ENABLE_LLAMA OR NOT GGML_CUDA)
+        message(FATAL_ERROR "NANSHE_CUDA_BUILD requires Windows, NANSHE_ENABLE_LLAMA=ON and GGML_CUDA=ON")
+    endif()
+    if(NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "75")
+        message(FATAL_ERROR "Nanshe CUDA ERIDU build requires CMAKE_CUDA_ARCHITECTURES=75")
+    endif()
+    if(NOT DEFINED CUDAToolkit_ROOT OR NOT EXISTS "${CUDAToolkit_ROOT}/bin/nvcc.exe")
+        message(FATAL_ERROR "Explicit valid CUDAToolkit_ROOT/bin/nvcc.exe required")
+    endif()
+    # The pinned ggml optional CCCL download must stay disabled (offline builds).
+    set(GGML_CUDA_CUB_3DOT2 OFF CACHE BOOL "Disable optional external CCCL fetch" FORCE)
+endif()
+
+if(NANSHE_BUILD_RUNTIME AND NOT CMAKE_SYSTEM_NAME STREQUAL "OpenBSD")
+    message(FATAL_ERROR
+        "NANSHE_BUILD_RUNTIME currently supports OpenBSD only. "
+        "Use NANSHE_ENABLE_LLAMA=ON for the optional Windows model probe.")
+endif()
+
+if(NANSHE_BUILD_RUNTIME OR NANSHE_ENABLE_LLAMA)
+    # Minimal, pinned source build. Do not inherit third-party fatal warnings.
+    set(BUILD_SHARED_LIBS OFF)
+    set(LLAMA_BUILD_TESTS OFF)
+    set(LLAMA_BUILD_TOOLS OFF)
+    set(LLAMA_BUILD_EXAMPLES OFF)
+    set(LLAMA_BUILD_SERVER OFF)
+    set(LLAMA_BUILD_COMMON OFF)
+    set(LLAMA_TOOLS_INSTALL OFF)
+    set(LLAMA_OPENSSL OFF)
+    set(LLAMA_FATAL_WARNINGS OFF)
+    set(GGML_FATAL_WARNINGS OFF)
+    add_subdirectory(vendor/llama-cpp EXCLUDE_FROM_ALL)
+endif()
+
+if(NANSHE_BUILD_RUNTIME)
+    add_subdirectory(src/daemon)
+    add_subdirectory(src/client)
+endif()
+
+if(NANSHE_ENABLE_LLAMA)
+    add_library(nanshe_llama_engine STATIC src/engine/llama/Llama_Engine.cpp)
+    target_include_directories(nanshe_llama_engine PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_features(nanshe_llama_engine PUBLIC cxx_std_17)
+    target_link_libraries(nanshe_llama_engine PUBLIC nanshe_core
+        PRIVATE llama nanshe_granite_text_chat nanshe_gpu_policy)
+    if(NANSHE_CUDA_BUILD)
+        target_compile_definitions(nanshe_llama_engine PUBLIC NANSHE_WITH_CUDA=1)
+    else()
+        target_compile_definitions(nanshe_llama_engine PUBLIC NANSHE_WITH_CUDA=0)
+    endif()
+    if(MSVC)
+        target_compile_options(nanshe_llama_engine PRIVATE /W4 /WX)
+    endif()
+
+    if(WIN32)
+        # One foreground, CPU-only interactive Granite conversation.
+        add_executable(nanshe-model-conversation
+            src/platform/windows/NansheModelConversationMain.cpp
+            src/engine/llama/GraniteConversationEngine.cpp)
+        target_link_libraries(nanshe-model-conversation PRIVATE
+            nanshe_llama_engine nanshe_core nanshe_local_read_core
+            nanshe_github_read_core nanshe_web_research_core
+            nanshe_checkpoint_store)
+        target_compile_options(nanshe-model-conversation PRIVATE /W4 /WX)
+        if(BUILD_TESTING)
+            add_test(NAME nanshe.granite_conversation.unavailable_model
+                COMMAND nanshe-model-conversation --self-test-no-model)
+            set_tests_properties(nanshe.granite_conversation.unavailable_model
+                PROPERTIES TIMEOUT 10)
+            add_test(NAME nanshe.granite_conversation.replay_parser
+                COMMAND nanshe-model-conversation --self-test-replay-parser)
+            set_tests_properties(nanshe.granite_conversation.replay_parser
+                PROPERTIES TIMEOUT 10)
+            add_test(NAME nanshe.granite_conversation.smoke_fixture
+                COMMAND nanshe-model-conversation --self-test-smoke-fixture)
+            set_tests_properties(nanshe.granite_conversation.smoke_fixture
+                PROPERTIES TIMEOUT 10)
+            add_test(NAME nanshe.granite_conversation.recall_scoring
+                COMMAND nanshe-model-conversation --self-test-recall-scoring)
+            set_tests_properties(nanshe.granite_conversation.recall_scoring
+                PROPERTIES TIMEOUT 10)
+            add_test(NAME nanshe.granite_conversation.grounded_prompt
+                COMMAND nanshe-model-conversation --self-test-grounded-prompt)
+            set_tests_properties(nanshe.granite_conversation.grounded_prompt
+                PROPERTIES TIMEOUT 10)
+            add_test(NAME nanshe.granite_conversation.tool_command_parser
+                COMMAND nanshe-model-conversation --self-test-tool-commands)
+            set_tests_properties(nanshe.granite_conversation.tool_command_parser
+                PROPERTIES TIMEOUT 10)
+        endif()
+
+        # Supervised, model-backed binary stdin/stdout contract for future VCCC.
+        # It inherits parent pipes; no named pipe listener or service is opened.
+        add_executable(nanshe-model-stdio
+            src/platform/windows/NansheModelStdioMain.cpp
+            src/engine/llama/GraniteConversationEngine.cpp)
+        target_link_libraries(nanshe-model-stdio PRIVATE
+            nanshe_llama_engine nanshe_core)
+        target_compile_options(nanshe-model-stdio PRIVATE /W4 /WX)
+        if(BUILD_TESTING)
+            add_test(NAME nanshe.model_stdio.offline_frame
+                COMMAND nanshe-model-stdio --self-test)
+            set_tests_properties(nanshe.model_stdio.offline_frame
+                PROPERTIES TIMEOUT 10)
+        endif()
 
 
-# Global Includes -
-# We tell CMake that 'src' is a root for headers
-include_directories("${CMAKE_CURRENT_SOURCE_DIR}/src")
+        # Explicitly launched real-model same-user NSH1 pipe endpoint for
+        # VCCC; GUI never owns the model or an inference worker.
+        add_executable(nanshe-model-pipe
+            src/platform/windows/NansheModelPipeMain.cpp
+            src/engine/llama/GraniteConversationEngine.cpp)
+        target_link_libraries(nanshe-model-pipe PRIVATE
+            nanshe_llama_engine nanshe_core nanshe_windows_pipe
+            nanshe_local_read_core nanshe_github_read_core
+            nanshe_web_research_core)
+        target_compile_options(nanshe-model-pipe PRIVATE /W4 /WX)
+        if(BUILD_TESTING)
+            add_test(NAME nanshe.model_pipe.cpu_profile_contract
+                COMMAND nanshe-model-pipe --self-test-profile)
+            add_test(NAME nanshe.model_pipe.gpu_policy_contract
+                COMMAND nanshe-model-pipe --self-test-gpu-policy)
+            set_tests_properties(nanshe.model_pipe.gpu_policy_contract
+                PROPERTIES TIMEOUT 10)
+            set_tests_properties(nanshe.model_pipe.cpu_profile_contract
+                PROPERTIES TIMEOUT 10)
+            add_test(NAME nanshe.model_pipe.synthetic_worker_contract
+                COMMAND nanshe-model-pipe --self-test)
+            set_tests_properties(nanshe.model_pipe.synthetic_worker_contract
+                PROPERTIES TIMEOUT 15)
+            add_test(NAME nanshe.model_pipe.rooted_router_contract
+                COMMAND "${CMAKE_COMMAND}"
+                  "-DNANSHE_MODEL_PIPE:FILEPATH=$<TARGET_FILE:nanshe-model-pipe>"
+                  "-DNANSHE_TEST_ROOT:PATH=${CMAKE_CURRENT_BINARY_DIR}"
+                  -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/ModelPipeRouterContract.cmake")
+            set_tests_properties(nanshe.model_pipe.rooted_router_contract
+                PROPERTIES TIMEOUT 20)
 
-# Vendor paths
-set(LLAMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/llama-cpp")
-set(LLAMA_BUILD_DIR "${LLAMA_DIR}/build")
-include_directories("${LLAMA_DIR}/include")
-include_directories("${LLAMA_DIR}/ggml/include")  # Add this line
-include_directories("${LLAMA_DIR}/common")
+        endif()
 
-# Descend into the source tree
-add_subdirectory(src/daemon)
-add_subdirectory(src/client)
-# add_subdirectory(src/engine) # Uncomment when ready to build the engine bridge
+        add_executable(nanshe-model-probe
+            src/platform/windows/NansheModelProbeMain.cpp)
+        # The probe directly includes llama.h for the offline template test;
+        # link the pinned llama target explicitly to inherit its PUBLIC includes.
+        target_link_libraries(nanshe-model-probe PRIVATE nanshe_llama_engine llama)
+        target_compile_options(nanshe-model-probe PRIVATE /W4 /WX)
 
+        # One process creates a real local pipe on a separate thread, then
+        # sends one Granite request. Never installed as a Windows service.
+        add_executable(nanshe-model-loopback
+            src/platform/windows/NansheModelLoopbackMain.cpp)
+        target_link_libraries(nanshe-model-loopback PRIVATE
+            nanshe_llama_engine nanshe_windows_pipe)
+        target_compile_options(nanshe-model-loopback PRIVATE /W4 /WX)
+        if(BUILD_TESTING)
+            add_test(NAME nanshe.llama.unavailable_model
+                COMMAND nanshe-model-probe --self-test-no-model)
+            add_test(NAME nanshe.llama.granite_template_conformance
+                COMMAND nanshe-model-probe --self-test-granite-template)
+            add_test(NAME nanshe.llama.granite_history_template
+                COMMAND nanshe-model-probe --self-test-granite-history-template)
+            add_test(NAME nanshe.windows_model_loopback.unavailable_model
+                COMMAND nanshe-model-loopback --self-test-no-model)
+        endif()
+    endif()
+endif()
+
+# Direct CTest and nested CMake router tests need the configured CUDA runtime DLLs.
+# Do not depend on a user-wide PATH or deploy vendor DLL copies into the repo.
+if(NANSHE_CUDA_BUILD AND WIN32)
+    if(CMAKE_VERSION VERSION_LESS "3.22")
+        message(FATAL_ERROR "CUDA CTest runtime isolation requires CMake >= 3.22")
+    endif()
+    if(NOT EXISTS "${CUDAToolkit_ROOT}/bin/cudart64_12.dll")
+        message(FATAL_ERROR "Configured CUDA toolkit bin/cudart64_12.dll missing")
+    endif()
+    set(_nanshe_cuda_runtime_tests
+        nanshe.granite_conversation.unavailable_model
+        nanshe.granite_conversation.replay_parser
+        nanshe.granite_conversation.smoke_fixture
+        nanshe.granite_conversation.recall_scoring
+        nanshe.granite_conversation.grounded_prompt
+        nanshe.granite_conversation.tool_command_parser
+        nanshe.model_stdio.offline_frame
+        nanshe.model_pipe.cpu_profile_contract
+        nanshe.model_pipe.gpu_policy_contract
+        nanshe.model_pipe.synthetic_worker_contract
+        nanshe.model_pipe.rooted_router_contract
+        nanshe.llama.unavailable_model
+        nanshe.llama.granite_template_conformance
+        nanshe.llama.granite_history_template
+        nanshe.windows_model_loopback.unavailable_model)
+    set_tests_properties(${_nanshe_cuda_runtime_tests} PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${CUDAToolkit_ROOT}/bin")
+endif()
+
+message(STATUS "Nanshe runtime enabled: ${NANSHE_BUILD_RUNTIME}")
+message(STATUS "Nanshe CTest enabled: ${BUILD_TESTING}")
+message(STATUS "Nanshe optional llama.cpp probe: ${NANSHE_ENABLE_LLAMA}")
+message(STATUS "Nanshe explicit CUDA model build: ${NANSHE_CUDA_BUILD}")

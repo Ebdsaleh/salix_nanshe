@@ -1,0 +1,752 @@
+# Tests compile real portable production code; no model, GPU, or socket needed.
+add_executable(nanshe_core_contract_test
+    PromptRequestProcessor.test.cpp
+)
+target_link_libraries(nanshe_core_contract_test PRIVATE nanshe_core)
+
+if(MSVC)
+    target_compile_options(nanshe_core_contract_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_core_contract_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
+foreach(scenario IN ITEMS
+    forward
+    empty_prompt
+    exact_limit
+    over_limit
+    multibyte_limit
+    backend_failure
+    zero_limit
+    empty_response
+)
+    add_test(NAME "nanshe.core.${scenario}"
+        COMMAND nanshe_core_contract_test "${scenario}")
+endforeach()
+
+# SDP1 and DPM1 isolated portable contracts. Neither target contains
+# inference, CUDA, Windows APIs or any live network adapter.
+add_executable(nanshe_datapacket_codec_test DataPacketCodec.test.cpp)
+target_link_libraries(nanshe_datapacket_codec_test PRIVATE salix_datapacket)
+add_executable(nanshe_datapacket_pipeline_test DataPacketPipeline.test.cpp)
+target_link_libraries(nanshe_datapacket_pipeline_test PRIVATE salix_datapacket)
+if(MSVC)
+    target_compile_options(nanshe_datapacket_codec_test PRIVATE /W4 /WX)
+    target_compile_options(nanshe_datapacket_pipeline_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_datapacket_codec_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_compile_options(nanshe_datapacket_pipeline_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    sha_empty sha_abc sha_million
+    packet_roundtrip packet_hash packet_header packet_length packet_flags
+    packet_version packet_type packet_trailing packet_reserved packet_mime
+    packet_atomic packet_oversize
+    manifest_roundtrip manifest_corrupt manifest_trailing manifest_bad_reserved
+    manifest_truncated manifest_atomic manifest_duplicate_id manifest_duplicate_url
+    manifest_budget manifest_zero manifest_http manifest_overlong
+    url_https url_userinfo url_loopback url_private url_ipv6 url_bad_dns url_special_use url_redirect
+    state_invalid state_scan_gate state_reject state_path
+    report_immutable report_deterministic reputation_reversible)
+    add_test(NAME "nanshe.datapacket.codec.${scenario}"
+        COMMAND nanshe_datapacket_codec_test "${scenario}")
+endforeach()
+foreach(scenario IN ITEMS
+    admitted roundtrip no_execute no_scan scan_error malware no_operator
+    tampered_quarantine lost_quarantine fetch_failure offline_default
+    private_ip loopback_ip metadata_ip dns_rebind dns_public_private_mix
+    dns_special_use excess_dns_addresses tls_missing unpinned redirect_to_private
+    redirect_to_http redirect_tls_missing redirect_peer_mismatch
+    redirect_over_limit status_302 status_65535 status_65536 mime_mismatch header_lie oversized
+    unsupported_content invalid_json valid_json cancelled
+    unscanned_cannot_deliver)
+    add_test(NAME "nanshe.datapacket.pipeline.${scenario}"
+        COMMAND nanshe_datapacket_pipeline_test "${scenario}")
+endforeach()
+
+# Actual Win32 quarantine file and AMSI adapter API smoke (no network).
+if(WIN32)
+    add_executable(nanshe_datapacket_win_test DataPacketWindows.test.cpp)
+    target_link_libraries(nanshe_datapacket_win_test PRIVATE salix_datapacket_wininspect)
+    if(MSVC)
+        target_compile_options(nanshe_datapacket_win_test PRIVATE /W4 /WX)
+    endif()
+    add_test(NAME nanshe.datapacket.windows_quarantine
+        COMMAND nanshe_datapacket_win_test)
+    set_tests_properties(nanshe.datapacket.windows_quarantine PROPERTIES TIMEOUT 15)
+endif()
+
+# Pure framing contracts: independent of Windows, sockets and the model.
+add_executable(nanshe_frame_contract_test FrameProtocol.test.cpp)
+target_link_libraries(nanshe_frame_contract_test PRIVATE nanshe_core)
+if(MSVC)
+    target_compile_options(nanshe_frame_contract_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_frame_contract_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    round_trip
+    wire_layout
+    unknown_type
+    oversized_request
+    oversized_reply
+    boundary_request
+    boundary_reply
+    version_mismatch
+    magic_mismatch
+    type_mismatch
+    zero_length
+    output_unchanged_on_error
+)
+    add_test(NAME "nanshe.frame.${scenario}"
+        COMMAND nanshe_frame_contract_test "${scenario}")
+endforeach()
+
+if(WIN32)
+    add_executable(nanshe_windows_pipe_test WindowsNamedPipeTransport.test.cpp)
+    target_link_libraries(nanshe_windows_pipe_test PRIVATE nanshe_windows_pipe)
+    if(MSVC)
+        target_compile_options(nanshe_windows_pipe_test PRIVATE /W4 /WX)
+    endif()
+    foreach(scenario IN ITEMS
+        forward
+        exact_limit
+        empty_prompt
+        backend_failure
+        response_too_large
+        reject_remote_name
+        oversize_client
+        two_requests
+        invalid_timeout
+        slow_response_custom
+        short_response_timeout
+    )
+        add_test(NAME "nanshe.windows_pipe.${scenario}"
+            COMMAND nanshe_windows_pipe_test "${scenario}")
+    endforeach()
+endif()
+
+# Each smoke test launches two ACTUAL Windows executables in separate processes.
+# Server --once and client --prompt are bounded, non-AI development modes.
+if(WIN32)
+    add_executable(nanshe_windows_process_test WindowsDevProcess.test.cpp)
+    add_dependencies(nanshe_windows_process_test nanshe-dev-server nanshe-win-client)
+    if(MSVC)
+        target_compile_options(nanshe_windows_process_test PRIVATE /W4 /WX)
+    endif()
+    foreach(scenario IN ITEMS echo empty unicode)
+        add_test(NAME "nanshe.windows_process.${scenario}"
+            COMMAND nanshe_windows_process_test
+                "$<TARGET_FILE:nanshe-dev-server>"
+                "$<TARGET_FILE:nanshe-win-client>"
+                "${scenario}")
+        set_tests_properties("nanshe.windows_process.${scenario}"
+            PROPERTIES TIMEOUT 30)
+    endforeach()
+endif()
+
+# Source-independent Granite 3.3 restricted text-chat contract.
+add_executable(nanshe_granite_format_test Granite33TextChat.test.cpp)
+target_link_libraries(nanshe_granite_format_test PRIVATE nanshe_granite_text_chat)
+if(MSVC)
+    target_compile_options(nanshe_granite_format_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_granite_format_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    simple
+    multiline
+    utf8
+    user_empty
+    user_oversize
+    user_boundary
+    control_injection
+    system_injection
+    wrong_model
+    template_guard
+    system_context_scope
+    history_two_turns
+    history_bad_order
+    history_control_injection
+    history_oversize
+    history_utf8
+    angle_brackets_code
+    history_angle_brackets
+    token_prefix_guard
+    inference_prompt_history_limit
+    inference_prompt_raw_limit
+)
+    add_test(NAME "nanshe.granite_format.${scenario}"
+        COMMAND nanshe_granite_format_test "${scenario}")
+endforeach()
+
+# Portable bounded conversation history contracts. No GGUF or OS listener.
+add_executable(nanshe_history_contract_test ConversationHistory.test.cpp)
+target_link_libraries(nanshe_history_contract_test PRIVATE nanshe_core)
+if(MSVC)
+    target_compile_options(nanshe_history_contract_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_history_contract_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    first_pair
+    three_turns
+    pending_reject
+    assistant_without_user
+    discard_pending
+    pair_eviction
+    byte_eviction
+    failure_atomic
+    utf8_valid
+    utf8_invalid
+    reset_isolation
+    bad_limits
+)
+    add_test(NAME "nanshe.history.${scenario}"
+        COMMAND nanshe_history_contract_test "${scenario}")
+endforeach()
+
+# Portable inference-admission queue; never instantiates llama.cpp or a listener.
+add_executable(nanshe_dispatch_contract_test InferenceDispatchQueue.test.cpp)
+target_link_libraries(nanshe_dispatch_contract_test PRIVATE nanshe_core)
+if(MSVC)
+    target_compile_options(nanshe_dispatch_contract_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_dispatch_contract_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    one_job
+    fifo
+    capacity
+    timeout
+    invalid_prompt
+    stop_drain
+    stop_discard
+    stop_escalate
+    cancel_pending
+    single_inflight
+    wrong_completion
+    wake_on_submit
+    wake_on_stop
+    inflight_survives_stop
+    wait_idle
+    concurrent_submit
+    invalid_limits
+)
+    add_test(NAME "nanshe.dispatch.${scenario}"
+        COMMAND nanshe_dispatch_contract_test "${scenario}")
+    set_tests_properties("nanshe.dispatch.${scenario}" PROPERTIES TIMEOUT 10)
+endforeach()
+
+# One uniquely owned model-free IEngine, single worker thread, bounded queue.
+# Shutdown is safe for engine lifetime but cannot interrupt active model decode.
+add_executable(nanshe_worker_contract_test InferenceWorker.test.cpp)
+target_link_libraries(nanshe_worker_contract_test PRIVATE nanshe_core)
+if(MSVC)
+    target_compile_options(nanshe_worker_contract_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_worker_contract_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    null_engine
+    one_job
+    fifo
+    backend_failure
+    typed_failure_sanitized
+    invalid_prompt
+    full_pending
+    cancel_queued
+    stop_discard
+    stop_drain
+    lifetime
+    stop_empty
+    inflight_finish_before_engine_destroy
+    failed_then_next
+    future_outlives_worker
+    queued_cancel_on_destruct
+    invalid_limits
+)
+    add_test(NAME "nanshe.worker.${scenario}"
+        COMMAND nanshe_worker_contract_test "${scenario}")
+    set_tests_properties("nanshe.worker.${scenario}" PROPERTIES TIMEOUT 10)
+endforeach()
+
+# Pure CMake ZIP/manifest/legacy organization contracts, no GGUF or network.
+add_test(NAME nanshe.evidence.archive_contract
+    COMMAND "${CMAKE_COMMAND}"
+        "-DNANSHE_SOURCE_DIR:PATH=${CMAKE_SOURCE_DIR}"
+        -P "${CMAKE_SOURCE_DIR}/tests/EvidenceArchiveContract.cmake")
+set_tests_properties(nanshe.evidence.archive_contract PROPERTIES TIMEOUT 30)
+
+# Bounded per-session history isolation; no listener or model required.
+add_executable(nanshe_sessions_contract_test ConversationSessions.test.cpp)
+target_link_libraries(nanshe_sessions_contract_test PRIVATE nanshe_core)
+if(MSVC)
+    target_compile_options(nanshe_sessions_contract_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_sessions_contract_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    create isolation pending capacity close_stale id_nonreuse reclaim
+    eviction reset unknown_atomic invalid_limits invalid_utf8
+)
+    add_test(NAME "nanshe.sessions.${scenario}"
+        COMMAND nanshe_sessions_contract_test "${scenario}")
+endforeach()
+
+# Actual Windows HANDLE-constrained read-only file boundary fixture.
+if(WIN32)
+    add_test(NAME nanshe.local_read.contract
+        COMMAND "${CMAKE_COMMAND}"
+            "-DNANSHE_READER:FILEPATH=$<TARGET_FILE:nanshe-local-read>"
+            "-DNANSHE_TEST_ROOT:PATH=${CMAKE_CURRENT_BINARY_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/LocalReadContract.cmake")
+    set_tests_properties(nanshe.local_read.contract PROPERTIES TIMEOUT 20)
+endif()
+
+# Bounded actual filesystem repository scan: real Windows HANDLE reader.
+if(WIN32)
+    add_test(NAME nanshe.repo_search.contract
+        COMMAND "${CMAKE_COMMAND}"
+          "-DNANSHE_REPO_SEARCH:FILEPATH=$<TARGET_FILE:nanshe-repo-search>"
+          "-DNANSHE_TEST_ROOT:PATH=${CMAKE_CURRENT_BINARY_DIR}"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/RepoSearchContract.cmake")
+    set_tests_properties(nanshe.repo_search.contract PROPERTIES TIMEOUT 35)
+endif()
+
+# Portable bounded checkpoint framing (NO IO, model, network or secrets).
+add_executable(nanshe_checkpoint_test ConversationCheckpoint.test.cpp)
+target_link_libraries(nanshe_checkpoint_test PRIVATE nanshe_core)
+if(MSVC)
+    target_compile_options(nanshe_checkpoint_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_checkpoint_test PRIVATE
+        -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS roundtrip tampered truncated wrong_magic limits atomic empty)
+    add_test(NAME "nanshe.checkpoint.${scenario}"
+        COMMAND nanshe_checkpoint_test "${scenario}")
+endforeach()
+
+# Actual Windows file API contract with isolated synthetic test directories.
+if(WIN32)
+    add_test(NAME nanshe.checkpoint.windows_storage
+        COMMAND "${CMAKE_COMMAND}"
+            "-DNANSHE_CHECKPOINT_EXE:FILEPATH=$<TARGET_FILE:nanshe-checkpoint-store-test>"
+            "-DNANSHE_TEST_ROOT:PATH=${CMAKE_CURRENT_BINARY_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckpointStoreContract.cmake")
+    set_tests_properties(nanshe.checkpoint.windows_storage PROPERTIES TIMEOUT 25)
+endif()
+
+# New private model-profile batch dispatch and immutable evidence contract.
+# No GGUF, CUDA toolkit or network connection required.
+add_test(NAME nanshe.model_profiles.cmd_contract
+    COMMAND "${CMAKE_COMMAND}"
+        "-DNANSHE_SOURCE_DIR:PATH=${CMAKE_SOURCE_DIR}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/ModelProfileRunnerContract.cmake")
+set_tests_properties(nanshe.model_profiles.cmd_contract PROPERTIES TIMEOUT 10)
+
+# Source-contract regression for batch labels and isolated CUDA/CPU outputs.
+add_test(NAME nanshe.cuda.runner_contract
+    COMMAND "${CMAKE_COMMAND}"
+        "-DNANSHE_SOURCE_DIR:PATH=${CMAKE_SOURCE_DIR}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/CudaRunnerContract.cmake")
+set_tests_properties(nanshe.cuda.runner_contract PROPERTIES TIMEOUT 10)
+
+# CMake fail-closed negative tests: do not compile CUDA or load a GGUF.
+add_test(NAME nanshe.cuda.configure_rejection_contract
+    COMMAND "${CMAKE_COMMAND}"
+        "-DNANSHE_SOURCE_DIR:PATH=${CMAKE_SOURCE_DIR}"
+        "-DNANSHE_TEST_ROOT:PATH=${CMAKE_CURRENT_BINARY_DIR}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/CudaConfigureContract.cmake")
+set_tests_properties(nanshe.cuda.configure_rejection_contract PROPERTIES TIMEOUT 60)
+
+# Model-free real process kill/partial-output fixture; no GGUF or network.
+# Only register if the system Python launcher exists (ERIDU provides py -3).
+if(WIN32)
+    find_program(NANSHE_PYTHON_LAUNCHER NAMES py)
+    if(NANSHE_PYTHON_LAUNCHER)
+        add_test(NAME nanshe.chat_tools.partial_stdout_watchdog
+            COMMAND "${NANSHE_PYTHON_LAUNCHER}" -3
+                "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/windows/nanshe_chat_tools_probe.py"
+                --self-test-watchdog)
+        set_tests_properties(nanshe.chat_tools.partial_stdout_watchdog
+            PROPERTIES TIMEOUT 15)
+        # Private settings tests create only disposable synthetic GGUF
+        # metadata and never read an actual owner's model or VCCC settings.
+        add_test(NAME nanshe.model_profiles.private_config_contract
+            COMMAND "${NANSHE_PYTHON_LAUNCHER}" -3
+                "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/windows/nanshe_model_profiles_tests.py")
+        set_tests_properties(nanshe.model_profiles.private_config_contract
+            PROPERTIES TIMEOUT 30)
+        # Real GPU inference belongs to the operator acceptance packet, not CTest.
+        # These deterministic fixtures test only private config and log parsing.
+        add_test(NAME nanshe.cuda.private_config_contract
+            COMMAND "${NANSHE_PYTHON_LAUNCHER}" -3
+                "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/windows/nanshe_cuda_root.py"
+                --self-test)
+        add_test(NAME nanshe.cuda.smoke_parser_contract
+            COMMAND "${NANSHE_PYTHON_LAUNCHER}" -3
+                "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/windows/nanshe_cuda_smoke.py"
+                --self-test)
+        set_tests_properties(nanshe.cuda.private_config_contract
+            nanshe.cuda.smoke_parser_contract PROPERTIES TIMEOUT 20)
+    endif()
+endif()
+
+# Portable monotonic transfer-budget gate: all synthetic, zero sockets/model/IO.
+add_executable(nanshe_restricted_fetch_budget_test RestrictedFetchBudget.test.cpp)
+target_link_libraries(nanshe_restricted_fetch_budget_test PRIVATE salix_datapacket)
+if(MSVC)
+    target_compile_options(nanshe_restricted_fetch_budget_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_restricted_fetch_budget_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    happy invalid_zero invalid_large invalid_limits invalid_timeout invalid_redirect_limit
+    before_connect connect_timeout total_timeout clock_backwards chunk_over_declared chunk_overflow
+    zero_chunk empty_finish cancelled redirect_limit redirect_unconnected redirect_with_body
+    redirect_connect_timeout sticky_failure duplicate_begin post_finish configured_cap zero_redirects)
+    add_test(NAME "nanshe.datapacket.fetch_budget.${scenario}"
+        COMMAND nanshe_restricted_fetch_budget_test "${scenario}")
+    set_tests_properties("nanshe.datapacket.fetch_budget.${scenario}"
+        PROPERTIES TIMEOUT 10)
+endforeach()
+
+# Checkpoints 3-4: model-free transport-binding harness and contract registry
+# (no sockets/DNS/TLS/IO). The registry in TransportBinding.test.cpp is the single
+# source of truth: Closed contracts are enforced, Open ones (none currently) are
+# tripwires, Deferred ones have no scenario and are listed by the status report.
+# expect=<status> makes the binary fail (exit 4) if this file and the registry drift.
+add_executable(nanshe_transport_binding_test TransportBinding.test.cpp)
+target_link_libraries(nanshe_transport_binding_test PRIVATE salix_datapacket)
+if(MSVC)
+    target_compile_options(nanshe_transport_binding_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_transport_binding_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    honest_baseline honest_two_hop_redirect_admitted honest_connected_outside_dns_set
+    honest_cert_hostname_mismatch honest_untrusted_chain honest_redirect_rebinds_private
+    honest_stream_overrun_rejected honest_cancel_mid_stream_stops_transport
+    pipeline_cancel_mid_stream budget_stream_ceiling budget_cancel_mid_stream
+    budget_slow_trickle_total_timeout)
+    add_test(NAME "nanshe.datapacket.transport_binding.guard.${scenario}"
+        COMMAND nanshe_transport_binding_test "${scenario}")
+    set_tests_properties("nanshe.datapacket.transport_binding.guard.${scenario}"
+        PROPERTIES TIMEOUT 10 LABELS "datapacket;transport_binding;guard")
+endforeach()
+# Contract classification (CP6): PASS / FAIL / XFAIL / XPASS / DEFERRED.
+#  closed   -> enforced: exit 0 = PASS, exit 1 = FAIL
+#  open     -> known failing: exit 77 = XFAIL (CTest Skipped, never a pass); exit 3 = XPASS
+#              (CTest failure that forces human review before promotion)
+#  deferred -> not run: exit 77 (CTest Skipped), listed by contract_report
+# Skipped therefore means "unresolved requirement", not "passed". The machine-readable
+# report (contract_report.json in the build tree) separates XFAIL from DEFERRED.
+foreach(scenario IN ITEMS
+    forged_peer_pin_dialed_ip_mismatch forged_tls_hostname_mismatch
+    forged_tls_untrusted_chain forged_redirect_dns_rebind
+    redirect_loop_revisits_url stream_overrun_truncated_as_complete
+    stream_overrun_attested_incomplete
+    stream_ceiling_enforced_before_buffering cancel_stops_reads_after_signal
+    dns_validate_then_dial_validated_ip fetcher_interface_carries_manifest_context
+    per_hop_redirect_revalidation_in_transport)
+    add_test(NAME "nanshe.datapacket.transport_binding.contract_closed.${scenario}"
+        COMMAND nanshe_transport_binding_test "${scenario}" expect=closed)
+    set_tests_properties("nanshe.datapacket.transport_binding.contract_closed.${scenario}"
+        PROPERTIES TIMEOUT 10 LABELS "datapacket;transport_binding;contract;closed")
+endforeach()
+set(NANSHE_TRANSPORT_OPEN_CONTRACTS "") # add ids here only with a matching Open registry row
+foreach(scenario IN LISTS NANSHE_TRANSPORT_OPEN_CONTRACTS)
+    add_test(NAME "nanshe.datapacket.transport_binding.contract_xfail.${scenario}"
+        COMMAND nanshe_transport_binding_test "${scenario}" expect=open)
+    set_tests_properties("nanshe.datapacket.transport_binding.contract_xfail.${scenario}"
+        PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77 LABELS "datapacket;transport_binding;contract;xfail")
+endforeach()
+foreach(scenario IN ITEMS
+    socket_derived_observations signer_isolation_and_asymmetric_scheme)
+    add_test(NAME "nanshe.datapacket.transport_binding.contract_deferred.${scenario}"
+        COMMAND nanshe_transport_binding_test "${scenario}" expect=deferred)
+    set_tests_properties("nanshe.datapacket.transport_binding.contract_deferred.${scenario}"
+        PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77 LABELS "datapacket;transport_binding;contract;deferred")
+endforeach()
+add_test(NAME nanshe.datapacket.transport_binding.contract_classification_selftest
+    COMMAND nanshe_transport_binding_test --selftest)
+set_tests_properties(nanshe.datapacket.transport_binding.contract_classification_selftest
+    PROPERTIES TIMEOUT 10 LABELS "datapacket;transport_binding;contract;selftest")
+# Runs every row and writes the machine-readable report. Counts double as drift
+# detection: a registry row not registered above (or a changed class) changes them.
+add_test(NAME nanshe.datapacket.transport_binding.contract_report
+    COMMAND nanshe_transport_binding_test --report "${CMAKE_CURRENT_BINARY_DIR}/contract_report.json")
+set_tests_properties(nanshe.datapacket.transport_binding.contract_report
+    PROPERTIES TIMEOUT 20 LABELS "datapacket;transport_binding;contract_report"
+    PASS_REGULAR_EXPRESSION "CONTRACT_COUNTS pass=12 fail=0 xfail=0 xpass=0 deferred=2")
+# Always-visible plain listing (ctest -V -R contract_status_report). Reports; does not gate.
+add_test(NAME nanshe.datapacket.transport_binding.contract_status_report
+    COMMAND nanshe_transport_binding_test --status)
+set_tests_properties(nanshe.datapacket.transport_binding.contract_status_report
+    PROPERTIES TIMEOUT 10 LABELS "datapacket;transport_binding;status_report"
+    PASS_REGULAR_EXPRESSION "CONTRACT_SUMMARY closed=12 open=0 deferred=2")
+
+# Checkpoint 4: attestation primitives and pipeline trust-boundary tests.
+add_executable(nanshe_connection_attestation_test ConnectionAttestation.test.cpp)
+target_link_libraries(nanshe_connection_attestation_test PRIVATE salix_datapacket)
+if(MSVC)
+    target_compile_options(nanshe_connection_attestation_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_connection_attestation_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    hmac_rfc4231_case1 hmac_rfc4231_case2 hmac_rfc4231_long_key
+    isolation_types_unrelated isolation_verifier_has_no_issue isolation_no_downcast_from_verifier
+    isolation_signer_cannot_verify roundtrip short_key_fails_closed default_verifier_rejects wrong_key_rejected
+    tamper_connected_ip tamper_dialed_ip tamper_tls_chain tamper_tls_hostname
+    tamper_complete tamper_status tamper_nonce tamper_issued_at tamper_hop_resolved_at tamper_hop_dialed_at tamper_hop_redirect_status tamper_hop_location tamper_content_hash tamper_content_size
+    tamper_item_id tamper_manifest_id tamper_hop_url tamper_resolved_ips tamper_mime
+    tamper_tag tamper_extra_hop issue_limits nonce_unique body_deterministic
+    pipeline_authentic_admitted pipeline_missing_attestation pipeline_legacy_claims_ignored
+    pipeline_legacy_claims_not_needed pipeline_forged_tag pipeline_wrong_key
+    pipeline_swapped_bytes pipeline_wrong_item pipeline_wrong_manifest
+    pipeline_wrong_correlation pipeline_replay_nonce pipeline_tls_chain_false
+    pipeline_tls_hostname_false pipeline_dialed_not_in_answers pipeline_connected_ne_dialed
+    pipeline_private_peer pipeline_incomplete pipeline_status_302 pipeline_hop0_url_mismatch
+    pipeline_redirect_loop pipeline_too_many_hops pipeline_invalid_verifier
+    pipeline_default_verifier_rejects pipeline_replay_across_pipelines pipeline_expired_attestation
+    pipeline_future_timestamp pipeline_ledger_full_refused pipeline_invalid_ledger_refused
+    pipeline_clock_regression_refused pipeline_policy_failure_does_not_consume_nonce)
+    add_test(NAME "nanshe.datapacket.attestation.${scenario}"
+        COMMAND nanshe_connection_attestation_test "${scenario}")
+    set_tests_properties("nanshe.datapacket.attestation.${scenario}"
+        PROPERTIES TIMEOUT 10 LABELS "datapacket;attestation")
+endforeach()
+
+# Checkpoint 5 Phase A2: bounded replay ledger.
+add_executable(nanshe_replay_ledger_test ReplayLedger.test.cpp)
+target_link_libraries(nanshe_replay_ledger_test PRIVATE salix_datapacket)
+if(MSVC)
+    target_compile_options(nanshe_replay_ledger_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_replay_ledger_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    accepts_then_rejects_duplicate distinct_nonces_accepted zero_nonce_rejected
+    expiry_boundary_inclusive expired_attestation_rejected replay_rejected_within_whole_lifetime
+    future_timestamp_rejected clock_regression_fails_closed_without_mutation
+    capacity_exhaustion_fails_closed no_eviction_within_lifetime recovery_after_expiry
+    memory_bound_holds_under_flood invalid_configuration_rejects_everything
+    concurrent_same_nonce_accepted_once concurrent_capacity_exact steady_clock_is_monotonic)
+    add_test(NAME "nanshe.datapacket.replay.${scenario}"
+        COMMAND nanshe_replay_ledger_test "${scenario}")
+    set_tests_properties("nanshe.datapacket.replay.${scenario}"
+        PROPERTIES TIMEOUT 20 LABELS "datapacket;replay")
+endforeach()
+
+# Checkpoint 5 Phase B: BoundedFetchDriver (scripted streams only; no sockets).
+add_executable(nanshe_bounded_fetch_driver_test BoundedFetchDriver.test.cpp)
+target_link_libraries(nanshe_bounded_fetch_driver_test PRIVATE salix_datapacket)
+if(MSVC)
+    target_compile_options(nanshe_bounded_fetch_driver_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_bounded_fetch_driver_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    happy_path_admitted_by_real_pipeline exact_cap_ok cap_plus_one_oversized
+    oversized_never_buffered declared_length_over_cap declared_length_short
+    declared_length_long empty_body_incomplete mid_stream_failure
+    connect_failure default_stream_fails_closed connect_timeout total_timeout_mid_stream
+    clock_regression_before_read clock_regression_during_read cancel_before_connect
+    cancel_before_first_read cancel_mid_stream_no_further_reads cancel_at_end_of_stream
+    read_overrun_rejected zero_length_data_rejected close_called_once_every_path
+    invalid_limits_rejected invalid_item_rejected invalid_signer_rejected
+    too_many_hops_rejected attestation_binds_content driver_sets_ids_and_complete
+    partial_transfer_leaves_no_evidence replayed_driver_output_refused
+    pipeline_supplies_request_context wrong_request_ids_refused_by_pipeline)
+    add_test(NAME "nanshe.datapacket.bounded_fetch.${scenario}"
+        COMMAND nanshe_bounded_fetch_driver_test "${scenario}")
+    set_tests_properties("nanshe.datapacket.bounded_fetch.${scenario}"
+        PROPERTIES TIMEOUT 10 LABELS "datapacket;bounded_fetch")
+endforeach()
+
+# Checkpoint 6: offline DNS resolution and IP pinning (scripted resolvers/transports only).
+add_executable(nanshe_dns_pinning_test DnsPinning.test.cpp)
+target_link_libraries(nanshe_dns_pinning_test PRIVATE salix_datapacket)
+if(MSVC)
+    target_compile_options(nanshe_dns_pinning_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_dns_pinning_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    pin_selects_first_answer pin_single_answer pin_mixed_public_private_rejected
+    pin_private_ranges_rejected pin_ipv6_and_malformed_rejected pin_empty_answer_rejected
+    pin_too_many_answers pin_duplicate_answers_rejected pin_default_resolver_fails_closed
+    pin_not_found_and_failure pin_invalid_url_never_resolves pin_invalid_policy
+    pin_clock_regression revalidate_unchanged revalidate_rebind_to_private
+    revalidate_changed_public_requires_repin revalidate_reordered_or_extended_is_changed revalidate_resolver_failure_and_invalid_pin
+    fresh_boundary_and_stale fresh_policy_stricter_than_maximum fresh_clock_regression_and_invalid_pin
+    peer_must_equal_pin validate_answers_is_pure_policy pipeline_pinned_admitted
+    pipeline_dialed_not_first_answer pipeline_first_of_many_admitted pipeline_mixed_answers_refused
+    pipeline_duplicate_answers_refused pipeline_too_many_answers_refused pipeline_peer_differs_from_pin_refused
+    pipeline_peer_private_refused pipeline_resolution_age_boundary pipeline_stale_resolution_refused
+    pipeline_dialed_before_resolved_refused pipeline_dialed_after_issue_refused pipeline_missing_timestamps_refused
+    pipeline_dial_long_before_issue_refused pipeline_redirect_fresh_resolution_admitted pipeline_redirect_reuses_resolution_refused
+    pipeline_redirect_rebind_to_private_refused e2e_pinned_transport_admitted e2e_rebinding_resolver_cannot_redirect_dial
+    e2e_naive_reresolve_refused e2e_peer_mismatch_stops_transport e2e_naive_peer_mismatch_refused
+    e2e_stale_pin_stops_transport e2e_default_resolver_fails_closed e2e_each_redirect_hop_resolves_again
+    e2e_reused_resolution_across_hops_refused e2e_redirect_hop_resolves_private_stops)
+    add_test(NAME "nanshe.datapacket.dns_pinning.${scenario}"
+        COMMAND nanshe_dns_pinning_test "${scenario}")
+    set_tests_properties("nanshe.datapacket.dns_pinning.${scenario}"
+        PROPERTIES TIMEOUT 10 LABELS "datapacket;dns_pinning")
+endforeach()
+
+# Container self-aliasing lint (native RED at 92795c1: MSVC Debug STL assertion in
+# ConnectionAttestation.test.cpp issue_limits). The first test proves the lint detects the
+# original defect pattern; the others prove the fixed pattern and the whole tree are clean.
+add_test(NAME nanshe.lint.container_aliasing.detects_original_defect
+    COMMAND ${CMAKE_COMMAND} -DMODE=expect_flag
+        -DFILE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/container_aliasing_defect.txt
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/check_container_aliasing.cmake)
+add_test(NAME nanshe.lint.container_aliasing.safe_patterns_not_flagged
+    COMMAND ${CMAKE_COMMAND} -DMODE=expect_clean
+        -DFILE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/container_aliasing_safe.txt
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/check_container_aliasing.cmake)
+add_test(NAME nanshe.lint.container_aliasing.tree_clean
+    COMMAND ${CMAKE_COMMAND} -DMODE=scan_tree -DROOT=${PROJECT_SOURCE_DIR}
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/check_container_aliasing.cmake)
+set_tests_properties(nanshe.lint.container_aliasing.detects_original_defect
+    nanshe.lint.container_aliasing.safe_patterns_not_flagged
+    nanshe.lint.container_aliasing.tree_clean PROPERTIES TIMEOUT 30 LABELS "lint;container_aliasing")
+
+# CP7: offline per-hop redirect revalidation (scripted transport/resolver/clock only; no
+# sockets, DNS, TLS or files). Scenario names below must match the binary's --list; the
+# registered_scenarios_complete test fails on any drift in either direction.
+add_executable(nanshe_redirect_revalidation_test RedirectRevalidation.test.cpp)
+target_link_libraries(nanshe_redirect_revalidation_test PRIVATE salix_datapacket)
+if(MSVC)
+    target_compile_options(nanshe_redirect_revalidation_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_redirect_revalidation_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+set(NANSHE_REDIRECT_SCENARIOS
+    policy_redirect_status_set
+    policy_canon_host_scheme_case
+    policy_canon_empty_path
+    policy_canon_query_only_gets_root_path
+    policy_canon_dot_segments
+    policy_canon_percent_normalised
+    policy_canon_query_preserved
+    policy_canon_idempotent
+    policy_canon_rejects_hostile_forms
+    policy_loc_absolute_ok
+    policy_loc_absolute_case_normalised
+    policy_loc_path_absolute_ok
+    policy_loc_path_absolute_dot_segments
+    policy_loc_http_is_downgrade
+    policy_loc_other_schemes
+    policy_loc_unsupported_references
+    policy_loc_empty_and_oversized
+    policy_loc_bad_characters
+    policy_loc_malformed_targets
+    walk_single_hop_ok
+    walk_two_hop_cross_host_ok
+    walk_each_redirect_status_accepted
+    walk_same_host_path_redirect_ok
+    walk_max_redirects_ok
+    walk_one_past_max_redirects_refused
+    walk_configured_redirect_limit
+    walk_zero_redirects_allowed_refuses_first_redirect
+    walk_fresh_resolution_every_hop
+    walk_dials_only_the_pinned_first_answer
+    walk_same_host_dns_change_repins
+    walk_same_host_dns_change_to_private_refused
+    walk_private_answer_first_hop_never_dials
+    walk_private_ranges_refused_on_redirect_hop
+    walk_ipv6_answer_refused
+    walk_mixed_public_private_answers_refused
+    walk_duplicate_and_excess_answers_refused
+    walk_resolver_failure_not_found_and_empty
+    walk_default_resolver_fails_closed
+    walk_default_transport_fails_closed
+    walk_peer_substitution_first_hop
+    walk_peer_substitution_second_hop
+    walk_peer_substitution_to_private_or_garbage
+    walk_peer_in_answer_set_but_not_pinned_refused
+    walk_tls_chain_untrusted_each_hop
+    walk_certificate_hostname_flag_false
+    walk_certificate_name_for_other_host
+    walk_certificate_name_missing
+    walk_downgrade_to_http_refused_before_next_resolution
+    walk_other_scheme_refused
+    walk_unsupported_location_forms_refused
+    walk_location_malformed_forms_refused
+    walk_missing_empty_multiple_location
+    walk_oversized_or_control_location
+    walk_location_on_final_response_refused
+    walk_non_redirect_statuses_refused
+    walk_loop_direct_self_redirect
+    walk_loop_two_cycle_stops_before_third_dial
+    walk_loop_canonical_equivalents
+    walk_similar_but_distinct_url_is_not_a_loop
+    walk_loop_with_non_canonical_manifest_url
+    walk_invalid_request_url_never_resolves
+    walk_cancel_before_start
+    walk_cancel_during_first_connection_stops_chain
+    walk_cancel_during_final_connection_refused
+    walk_hop_cap_holds_even_if_redirect_limit_is_raised
+    walk_connect_timeout_per_hop
+    walk_slow_resolution_makes_pin_stale
+    walk_resolution_age_boundary_ok
+    walk_connect_timeout_exact_boundary_ok
+    walk_total_timeout_across_hops
+    walk_clock_regression_fails_closed
+    walk_connection_refused_on_redirect_hop_closes
+    walk_every_open_is_closed_exactly_once
+    walk_declared_length_passes_through_from_final_hop_only
+    walk_read_only_after_success
+    walk_reconnect_resets_state
+    e2e_cross_host_redirect_admitted
+    e2e_same_host_redirect_admitted
+    e2e_three_hop_chain_admitted
+    e2e_maximum_chain_admitted
+    e2e_chain_over_limit_refused_no_evidence
+    e2e_attestation_records_linkage_and_original_request
+    e2e_relative_location_preserved_verbatim_in_attestation
+    e2e_peer_substitution_mid_chain_refused
+    e2e_private_rebind_on_redirect_stops_before_dial
+    e2e_downgrade_and_loop_refused
+    e2e_tls_evidence_failure_on_redirect_refused
+    e2e_cancel_mid_chain_leaves_no_evidence
+    e2e_slow_but_legal_chain_admitted
+    e2e_slow_chain_times_out_with_no_evidence
+    e2e_replayed_chain_evidence_refused
+    e2e_evidence_for_other_request_refused
+    e2e_tampered_location_breaks_attestation
+    e2e_tampered_redirect_status_breaks_attestation
+    e2e_default_stack_fails_closed
+    pipe_linked_chain_admitted
+    pipe_path_absolute_location_linked_admitted
+    pipe_unlinked_next_hop_refused
+    pipe_non_redirect_status_on_intermediate_refused
+    pipe_final_hop_must_not_redirect
+    pipe_single_hop_with_redirect_fields_refused
+    pipe_location_downgrade_refused
+    pipe_location_that_resolves_elsewhere_refused
+    pipe_empty_or_unsupported_location_refused
+    pipe_non_canonical_later_hop_refused
+    pipe_canonical_equivalent_revisit_refused
+    pipe_exact_revisit_refused
+    pipe_first_hop_must_equal_manifest_url
+    pipe_redirect_hop_policy_still_applies
+    pipe_redirect_hop_resolution_must_be_fresh
+    pipe_hop_count_over_limit_cannot_even_be_signed
+    contract_per_hop_revalidation)
+foreach(scenario IN LISTS NANSHE_REDIRECT_SCENARIOS)
+    add_test(NAME "nanshe.datapacket.redirect.${scenario}"
+        COMMAND nanshe_redirect_revalidation_test "${scenario}")
+    set_tests_properties("nanshe.datapacket.redirect.${scenario}"
+        PROPERTIES TIMEOUT 10 LABELS "datapacket;redirect")
+endforeach()
+add_test(NAME nanshe.datapacket.redirect.registered_scenarios_complete
+    COMMAND nanshe_redirect_revalidation_test --expect-list ${NANSHE_REDIRECT_SCENARIOS})
+set_tests_properties(nanshe.datapacket.redirect.registered_scenarios_complete
+    PROPERTIES TIMEOUT 10 LABELS "datapacket;redirect;registry")
