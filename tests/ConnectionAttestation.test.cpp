@@ -3,6 +3,7 @@
 // Scenario names starting "tamper_" mutate one field AFTER signing; each must
 // fail verification. "pipeline_" scenarios run the real RetrievalPipeline.
 #include <datapacket/ConnectionAttestation.h>
+#include <datapacket/RedirectPolicy.h>
 #include <datapacket/RetrievalPipeline.h>
 #include "TestClock.h"
 #include <functional>
@@ -145,6 +146,8 @@ bool primitive(const std::string& s) {
     if (s == "tamper_status") return tamper([](auto& a) { a.observed.http_status = 302; });
     if (s == "tamper_hop_resolved_at") return tamper([](auto& a) { a.observed.hops[0].resolved_at_ms += 1; });
     if (s == "tamper_hop_dialed_at") return tamper([](auto& a) { a.observed.hops[0].dialed_at_ms += 1; });
+    if (s == "tamper_hop_redirect_status") return tamper([](auto& a) { a.observed.hops[0].redirect_status = 302; });
+    if (s == "tamper_hop_location") return tamper([](auto& a) { a.observed.hops[0].location = "/forged"; });
     if (s == "tamper_issued_at") return tamper([](auto& a) { a.issued_at_ms += 1; });
     if (s == "tamper_nonce") return tamper([](auto& a) { a.nonce += 1; });
     if (s == "tamper_content_hash") return tamper([](auto& a) { a.content_sha256[0] ^= 1; });
@@ -171,6 +174,10 @@ bool primitive(const std::string& s) {
         if (signer().issue(o, body_bytes, a)) return false;           // oversized field
         o = good_obs(); o.hops[0].resolved_ips.assign(MaxAttestedAddresses + 1, "8.8.8.8");
         if (signer().issue(o, body_bytes, a)) return false;
+        o = good_obs(); o.hops[0].location.assign(MaxLocationBytes, 'a');
+        if (!signer().issue(o, body_bytes, a)) return false;          // exactly the Location limit is signable
+        o = good_obs(); o.hops[0].location.assign(MaxLocationBytes + 1, 'a');
+        if (signer().issue(o, body_bytes, a)) return false;           // one past it is not
         return !signer().issue(good_obs(), Bytes(1024 * 1024 + 1, 'x'), a) &&
                signer().issue(good_obs(), Bytes(1024 * 1024, 'x'), a);
     }

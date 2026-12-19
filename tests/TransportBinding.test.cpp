@@ -25,6 +25,7 @@
 #include <datapacket/RestrictedFetchBudget.h>
 #include <datapacket/RetrievalPipeline.h>
 #include "ScriptedPinning.h"
+#include "ScriptedRedirect.h"
 #include "TestClock.h"
 #include <algorithm>
 #include <atomic>
@@ -274,8 +275,8 @@ const Row registry[] = {
      "BoundedFetchDriver issues zero reads after cancel is observed; scripted stream, not a socket"},
     {"dns_validate_then_dial_validated_ip", Status::Closed, "CP6",
      "pipeline requires whole-set validation, dial of first answer, fresh ordered resolution; scripted transports, not sockets"},
-    {"per_hop_redirect_revalidation_in_transport", Status::Deferred, "CP7",
-     "transport-side redirect state machine; pipeline only re-checks the result"},
+    {"per_hop_redirect_revalidation_in_transport", Status::Closed, "CP7",
+     "RedirectingStream revalidates every hop (fresh offline resolve, pin, peer, TLS evidence, status, Location, loop, limits) before the next dial; pipeline re-derives the chain from the signed hops; scripted offline transport, not sockets"},
     {"fetcher_interface_carries_manifest_context", Status::Closed, "CP6",
      "acquire() takes a pipeline-built FetchRequest; no compatibility overload"},
     {"socket_derived_observations", Status::Deferred, "post-CP10 (owner-gated)",
@@ -387,6 +388,7 @@ bool contract(const std::string& s) {
         return honest.admitted && honest.resolutions == 1 && !naive.admitted;
     }
     if (s == "fetcher_interface_carries_manifest_context") return request_context_contract();
+    if (s == "per_hop_redirect_revalidation_in_transport") return redirect_harness::redirect_contract();
     if (s == "stream_ceiling_enforced_before_buffering" ||
         s == "cancel_stops_reads_after_signal") return driver_contract(s);
     Script g = good_script();

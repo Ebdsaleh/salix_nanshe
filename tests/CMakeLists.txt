@@ -449,7 +449,8 @@ foreach(scenario IN ITEMS
     redirect_loop_revisits_url stream_overrun_truncated_as_complete
     stream_overrun_attested_incomplete
     stream_ceiling_enforced_before_buffering cancel_stops_reads_after_signal
-    dns_validate_then_dial_validated_ip fetcher_interface_carries_manifest_context)
+    dns_validate_then_dial_validated_ip fetcher_interface_carries_manifest_context
+    per_hop_redirect_revalidation_in_transport)
     add_test(NAME "nanshe.datapacket.transport_binding.contract_closed.${scenario}"
         COMMAND nanshe_transport_binding_test "${scenario}" expect=closed)
     set_tests_properties("nanshe.datapacket.transport_binding.contract_closed.${scenario}"
@@ -463,8 +464,7 @@ foreach(scenario IN LISTS NANSHE_TRANSPORT_OPEN_CONTRACTS)
         PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77 LABELS "datapacket;transport_binding;contract;xfail")
 endforeach()
 foreach(scenario IN ITEMS
-    per_hop_redirect_revalidation_in_transport socket_derived_observations
-    signer_isolation_and_asymmetric_scheme)
+    socket_derived_observations signer_isolation_and_asymmetric_scheme)
     add_test(NAME "nanshe.datapacket.transport_binding.contract_deferred.${scenario}"
         COMMAND nanshe_transport_binding_test "${scenario}" expect=deferred)
     set_tests_properties("nanshe.datapacket.transport_binding.contract_deferred.${scenario}"
@@ -480,13 +480,13 @@ add_test(NAME nanshe.datapacket.transport_binding.contract_report
     COMMAND nanshe_transport_binding_test --report "${CMAKE_CURRENT_BINARY_DIR}/contract_report.json")
 set_tests_properties(nanshe.datapacket.transport_binding.contract_report
     PROPERTIES TIMEOUT 20 LABELS "datapacket;transport_binding;contract_report"
-    PASS_REGULAR_EXPRESSION "CONTRACT_COUNTS pass=11 fail=0 xfail=0 xpass=0 deferred=3")
+    PASS_REGULAR_EXPRESSION "CONTRACT_COUNTS pass=12 fail=0 xfail=0 xpass=0 deferred=2")
 # Always-visible plain listing (ctest -V -R contract_status_report). Reports; does not gate.
 add_test(NAME nanshe.datapacket.transport_binding.contract_status_report
     COMMAND nanshe_transport_binding_test --status)
 set_tests_properties(nanshe.datapacket.transport_binding.contract_status_report
     PROPERTIES TIMEOUT 10 LABELS "datapacket;transport_binding;status_report"
-    PASS_REGULAR_EXPRESSION "CONTRACT_SUMMARY closed=11 open=0 deferred=3")
+    PASS_REGULAR_EXPRESSION "CONTRACT_SUMMARY closed=12 open=0 deferred=2")
 
 # Checkpoint 4: attestation primitives and pipeline trust-boundary tests.
 add_executable(nanshe_connection_attestation_test ConnectionAttestation.test.cpp)
@@ -501,7 +501,7 @@ foreach(scenario IN ITEMS
     isolation_types_unrelated isolation_verifier_has_no_issue isolation_no_downcast_from_verifier
     isolation_signer_cannot_verify roundtrip short_key_fails_closed default_verifier_rejects wrong_key_rejected
     tamper_connected_ip tamper_dialed_ip tamper_tls_chain tamper_tls_hostname
-    tamper_complete tamper_status tamper_nonce tamper_issued_at tamper_hop_resolved_at tamper_hop_dialed_at tamper_content_hash tamper_content_size
+    tamper_complete tamper_status tamper_nonce tamper_issued_at tamper_hop_resolved_at tamper_hop_dialed_at tamper_hop_redirect_status tamper_hop_location tamper_content_hash tamper_content_size
     tamper_item_id tamper_manifest_id tamper_hop_url tamper_resolved_ips tamper_mime
     tamper_tag tamper_extra_hop issue_limits nonce_unique body_deterministic
     pipeline_authentic_admitted pipeline_missing_attestation pipeline_legacy_claims_ignored
@@ -616,3 +616,137 @@ add_test(NAME nanshe.lint.container_aliasing.tree_clean
 set_tests_properties(nanshe.lint.container_aliasing.detects_original_defect
     nanshe.lint.container_aliasing.safe_patterns_not_flagged
     nanshe.lint.container_aliasing.tree_clean PROPERTIES TIMEOUT 30 LABELS "lint;container_aliasing")
+
+# CP7: offline per-hop redirect revalidation (scripted transport/resolver/clock only; no
+# sockets, DNS, TLS or files). Scenario names below must match the binary's --list; the
+# registered_scenarios_complete test fails on any drift in either direction.
+add_executable(nanshe_redirect_revalidation_test RedirectRevalidation.test.cpp)
+target_link_libraries(nanshe_redirect_revalidation_test PRIVATE salix_datapacket)
+if(MSVC)
+    target_compile_options(nanshe_redirect_revalidation_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_redirect_revalidation_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+set(NANSHE_REDIRECT_SCENARIOS
+    policy_redirect_status_set
+    policy_canon_host_scheme_case
+    policy_canon_empty_path
+    policy_canon_query_only_gets_root_path
+    policy_canon_dot_segments
+    policy_canon_percent_normalised
+    policy_canon_query_preserved
+    policy_canon_idempotent
+    policy_canon_rejects_hostile_forms
+    policy_loc_absolute_ok
+    policy_loc_absolute_case_normalised
+    policy_loc_path_absolute_ok
+    policy_loc_path_absolute_dot_segments
+    policy_loc_http_is_downgrade
+    policy_loc_other_schemes
+    policy_loc_unsupported_references
+    policy_loc_empty_and_oversized
+    policy_loc_bad_characters
+    policy_loc_malformed_targets
+    walk_single_hop_ok
+    walk_two_hop_cross_host_ok
+    walk_each_redirect_status_accepted
+    walk_same_host_path_redirect_ok
+    walk_max_redirects_ok
+    walk_one_past_max_redirects_refused
+    walk_configured_redirect_limit
+    walk_zero_redirects_allowed_refuses_first_redirect
+    walk_fresh_resolution_every_hop
+    walk_dials_only_the_pinned_first_answer
+    walk_same_host_dns_change_repins
+    walk_same_host_dns_change_to_private_refused
+    walk_private_answer_first_hop_never_dials
+    walk_private_ranges_refused_on_redirect_hop
+    walk_ipv6_answer_refused
+    walk_mixed_public_private_answers_refused
+    walk_duplicate_and_excess_answers_refused
+    walk_resolver_failure_not_found_and_empty
+    walk_default_resolver_fails_closed
+    walk_default_transport_fails_closed
+    walk_peer_substitution_first_hop
+    walk_peer_substitution_second_hop
+    walk_peer_substitution_to_private_or_garbage
+    walk_peer_in_answer_set_but_not_pinned_refused
+    walk_tls_chain_untrusted_each_hop
+    walk_certificate_hostname_flag_false
+    walk_certificate_name_for_other_host
+    walk_certificate_name_missing
+    walk_downgrade_to_http_refused_before_next_resolution
+    walk_other_scheme_refused
+    walk_unsupported_location_forms_refused
+    walk_location_malformed_forms_refused
+    walk_missing_empty_multiple_location
+    walk_oversized_or_control_location
+    walk_location_on_final_response_refused
+    walk_non_redirect_statuses_refused
+    walk_loop_direct_self_redirect
+    walk_loop_two_cycle_stops_before_third_dial
+    walk_loop_canonical_equivalents
+    walk_similar_but_distinct_url_is_not_a_loop
+    walk_loop_with_non_canonical_manifest_url
+    walk_invalid_request_url_never_resolves
+    walk_cancel_before_start
+    walk_cancel_during_first_connection_stops_chain
+    walk_cancel_during_final_connection_refused
+    walk_hop_cap_holds_even_if_redirect_limit_is_raised
+    walk_connect_timeout_per_hop
+    walk_slow_resolution_makes_pin_stale
+    walk_resolution_age_boundary_ok
+    walk_connect_timeout_exact_boundary_ok
+    walk_total_timeout_across_hops
+    walk_clock_regression_fails_closed
+    walk_connection_refused_on_redirect_hop_closes
+    walk_every_open_is_closed_exactly_once
+    walk_declared_length_passes_through_from_final_hop_only
+    walk_read_only_after_success
+    walk_reconnect_resets_state
+    e2e_cross_host_redirect_admitted
+    e2e_same_host_redirect_admitted
+    e2e_three_hop_chain_admitted
+    e2e_maximum_chain_admitted
+    e2e_chain_over_limit_refused_no_evidence
+    e2e_attestation_records_linkage_and_original_request
+    e2e_relative_location_preserved_verbatim_in_attestation
+    e2e_peer_substitution_mid_chain_refused
+    e2e_private_rebind_on_redirect_stops_before_dial
+    e2e_downgrade_and_loop_refused
+    e2e_tls_evidence_failure_on_redirect_refused
+    e2e_cancel_mid_chain_leaves_no_evidence
+    e2e_slow_but_legal_chain_admitted
+    e2e_slow_chain_times_out_with_no_evidence
+    e2e_replayed_chain_evidence_refused
+    e2e_evidence_for_other_request_refused
+    e2e_tampered_location_breaks_attestation
+    e2e_tampered_redirect_status_breaks_attestation
+    e2e_default_stack_fails_closed
+    pipe_linked_chain_admitted
+    pipe_path_absolute_location_linked_admitted
+    pipe_unlinked_next_hop_refused
+    pipe_non_redirect_status_on_intermediate_refused
+    pipe_final_hop_must_not_redirect
+    pipe_single_hop_with_redirect_fields_refused
+    pipe_location_downgrade_refused
+    pipe_location_that_resolves_elsewhere_refused
+    pipe_empty_or_unsupported_location_refused
+    pipe_non_canonical_later_hop_refused
+    pipe_canonical_equivalent_revisit_refused
+    pipe_exact_revisit_refused
+    pipe_first_hop_must_equal_manifest_url
+    pipe_redirect_hop_policy_still_applies
+    pipe_redirect_hop_resolution_must_be_fresh
+    pipe_hop_count_over_limit_cannot_even_be_signed
+    contract_per_hop_revalidation)
+foreach(scenario IN LISTS NANSHE_REDIRECT_SCENARIOS)
+    add_test(NAME "nanshe.datapacket.redirect.${scenario}"
+        COMMAND nanshe_redirect_revalidation_test "${scenario}")
+    set_tests_properties("nanshe.datapacket.redirect.${scenario}"
+        PROPERTIES TIMEOUT 10 LABELS "datapacket;redirect")
+endforeach()
+add_test(NAME nanshe.datapacket.redirect.registered_scenarios_complete
+    COMMAND nanshe_redirect_revalidation_test --expect-list ${NANSHE_REDIRECT_SCENARIOS})
+set_tests_properties(nanshe.datapacket.redirect.registered_scenarios_complete
+    PROPERTIES TIMEOUT 10 LABELS "datapacket;redirect;registry")

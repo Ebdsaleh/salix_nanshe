@@ -275,8 +275,7 @@ Limits: the resolver, the clocks and the "socket" are scripted. Passing tests sh
 contract treats simulated evidence; they do not show a real socket was pinned. That needs
 the Windows (or other) platform adapter and native integration validation (still Deferred
 under `socket_derived_observations`). The attestation body version is internal, not a
-stable compatibility surface (see CP5 review). Per-hop connect timing and redirect state
-machine ownership remain CP7.
+stable compatibility surface (see CP5 review). Per-hop redirect revalidation is CP7 (below).
 
 ## Security-contract reporting (CP6)
 
@@ -303,3 +302,23 @@ verified on a scratch copy with synthetic Open rows (not committed). No Open row
 Proposed, not applied: the Windows acceptance script does not archive
 `contract_report.json`. Collecting it would need a `nanshe.bat`/packaging change that
 requires maintainer approval.
+
+## Offline per-hop redirect revalidation (CP7)
+
+`RedirectingStream` (an `IConnectionStream`) owns the redirect state machine over an injected
+`IResolver` and an `IHopTransport` port. Before each hop is dialed it checks cancel, clock,
+hop and redirect limits, canonical-URL loops, then resolves afresh and pins the address. After
+the dial it checks that the peer equals the pin, the TLS chain and hostname flags plus the
+server name, the status (200 final, or 301/302/303/307/308), exactly one `Location`, and that
+the Location is absolute https or path-absolute. It closes each hop before authorising the next.
+`http`, other schemes, `//host`, relative forms, fragments, userinfo, ports, control or
+non-ASCII bytes and over-long values are refused (`RedirectPolicy`).
+
+Attestation body v4 signs each hop's `redirect_status` and `Location`. `RetrievalPipeline`
+re-derives the chain from the signed hops (canonical, no canonical-equivalent revisit,
+each Location resolving to the next hop, final hop without redirect) rather than trusting
+transport headers. `BoundedFetchDriver` now grants one connect window per hop.
+
+Limits: everything here is exercised against scripted offline resolvers and transports. It is
+simulated evidence, not real DNS, socket or TLS verification, which stays Deferred
+(`socket_derived_observations`, `signer_isolation_and_asymmetric_scheme`).
