@@ -412,3 +412,45 @@ foreach(scenario IN ITEMS
     set_tests_properties("nanshe.datapacket.fetch_budget.${scenario}"
         PROPERTIES TIMEOUT 10)
 endforeach()
+
+# Checkpoint 3: model-free transport-binding negative harness (no sockets/DNS/TLS/IO).
+# guard scenarios must pass. Contract scenarios are INTENTIONAL RED: the default
+# "tripwire" registration passes only while the production gap is confirmed (it fails
+# with exit 3 once the gap closes). Opt in to the real contract (fails RED today) with
+# -DNANSHE_DATAPACKET_ENFORCE_TRANSPORT_CONTRACT=ON.
+option(NANSHE_DATAPACKET_ENFORCE_TRANSPORT_CONTRACT
+    "Register transport-binding contract scenarios as enforced (RED until the secure transport exists)" OFF)
+add_executable(nanshe_transport_binding_test TransportBinding.test.cpp)
+target_link_libraries(nanshe_transport_binding_test PRIVATE salix_datapacket)
+if(MSVC)
+    target_compile_options(nanshe_transport_binding_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_transport_binding_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    honest_baseline honest_two_hop_redirect_admitted honest_connected_outside_dns_set
+    honest_cert_hostname_mismatch
+    honest_untrusted_chain honest_redirect_rebinds_private honest_stream_overrun_rejected
+    pipeline_cancel_mid_stream budget_stream_ceiling budget_cancel_mid_stream
+    budget_slow_trickle_total_timeout)
+    add_test(NAME "nanshe.datapacket.transport_binding.guard.${scenario}"
+        COMMAND nanshe_transport_binding_test "${scenario}")
+    set_tests_properties("nanshe.datapacket.transport_binding.guard.${scenario}"
+        PROPERTIES TIMEOUT 10 LABELS "datapacket;transport_binding;guard")
+endforeach()
+foreach(scenario IN ITEMS
+    forged_peer_pin_dialed_ip_mismatch forged_tls_hostname_mismatch
+    forged_tls_untrusted_chain forged_redirect_dns_rebind
+    redirect_loop_revisits_url stream_overrun_truncated_as_complete)
+    if(NANSHE_DATAPACKET_ENFORCE_TRANSPORT_CONTRACT)
+        add_test(NAME "nanshe.datapacket.transport_binding.contract.${scenario}"
+            COMMAND nanshe_transport_binding_test "${scenario}" enforce)
+        set_tests_properties("nanshe.datapacket.transport_binding.contract.${scenario}"
+            PROPERTIES TIMEOUT 10 LABELS "datapacket;transport_binding;contract;intentional_red")
+    else()
+        add_test(NAME "nanshe.datapacket.transport_binding.red_tripwire.${scenario}"
+            COMMAND nanshe_transport_binding_test "${scenario}")
+        set_tests_properties("nanshe.datapacket.transport_binding.red_tripwire.${scenario}"
+            PROPERTIES TIMEOUT 10 LABELS "datapacket;transport_binding;red_tripwire;intentional_red")
+    endif()
+endforeach()
