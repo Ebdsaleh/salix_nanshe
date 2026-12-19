@@ -243,6 +243,13 @@ inline bool redirect_contract() {
     return true;
 }
 
+// Returns 1000 until read k, then a regressed value; counts reads (EV1 check-order evidence).
+struct RewindClock final : IMonotonicClock {
+    unsigned k; mutable unsigned reads = 0;
+    explicit RewindClock(unsigned at) : k(at) {}
+    std::uint64_t now_ms() const override { ++reads; return (k && reads >= k) ? 999 : 1000; }
+};
+
 // Drives the real BoundedFetchDriver directly against a caller-built stream.
 inline FetchOutcome fetch_direct(Rig& r, BoundedFetchDriver& driver, IConnectionStream& stream, FetchEvidence& ev,
                                  const std::string& url = A) {

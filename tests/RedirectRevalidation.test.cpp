@@ -566,6 +566,61 @@ std::vector<Case> walk_cases() { return {
             if (!refused(w, r, RedirectFailure::ClockFault)) return false;
         }
         return true; }},
+    {"policy_resolved_target_is_canonical_fixed_point_bounded_exhaustive", [] {
+        // Bounded-model proof obligation behind the loop checks: every accepted redirect target is
+        // already canonical, so canonicalising it again changes nothing. Every path suffix of up to
+        // 5 symbols over {a A . % 2 4 1 e E /} after a path-absolute or absolute-https prefix.
+        static const char sym[] = {'a', 'A', '.', '%', '2', '4', '1', 'e', 'E', '/'};
+        const std::string base = "https://docs.example.org/dir/page";
+        const std::string prefixes[] = {"/", "https://DOCS.example.org/"};
+        unsigned long accepted = 0, total = 0;
+        for (const std::string& pre : prefixes) {
+            std::string s;
+            for (unsigned len = 0; len <= 5; ++len) {
+                std::size_t n = 1; for (unsigned i = 0; i < len; ++i) n *= sizeof(sym);
+                for (std::size_t code = 0; code < n; ++code) {
+                    s.assign(len, 'a'); std::size_t c = code;
+                    for (unsigned i = 0; i < len; ++i) { s[i] = sym[c % sizeof(sym)]; c /= sizeof(sym); }
+                    std::string next, again;
+                    ++total;
+                    if (resolve_redirect_target(base, pre + s, next) != LocationVerdict::Ok) continue;
+                    ++accepted;
+                    if (!canonicalise_https_url(next, again) || again != next) return false;
+                }
+            }
+        }
+        return accepted > 10000 && total > 200000; }},
+    {"walk_cancel_is_observed_before_the_clock_at_the_top_of_a_hop", [] {
+        // Pins diagnostic precedence: with cancel already raised the walker reports Cancelled after exactly
+        // one clock read (the start), even when the next read would show a regression. Neither order dials.
+        for (unsigned k : {2u, 3u}) {
+            Rig r; Rig::two_hop(r); r.cancel.store(true);
+            RewindClock rc(k);
+            RedirectingStream s(rc, r.res, r.tr, r.cancel, r.limits);
+            StreamConnected info; const ManifestItem item{7, A, "text/plain", "research", 1024};
+            const bool ok = s.connect(item, info); s.close();
+            if (ok || s.failure() != RedirectFailure::Cancelled || rc.reads != 1 || r.tr.opens != 0 || !r.res.asked.empty()) return false;
+        }
+        Rig q; Rig::two_hop(q); RewindClock rq(2);                         // without cancel the regression is what refuses
+        RedirectingStream s2(rq, q.res, q.tr, q.cancel, q.limits);
+        StreamConnected info2; const ManifestItem item2{7, A, "text/plain", "research", 1024};
+        const bool ok2 = s2.connect(item2, info2); s2.close();
+        return !ok2 && s2.failure() == RedirectFailure::ClockFault && q.tr.opens == 0; }},
+    {"walk_dial_count_is_exactly_redirect_limit_plus_one", [] {
+        // For every valid limit, a long straight chain is dialed exactly limit+1 times, never more.
+        for (unsigned mr = 0; mr <= MaxRedirectsCeiling; ++mr) {
+            Rig r; Rig::two_hop(r); r.tr.hops.clear(); r.limits.max_redirects = mr;
+            for (unsigned i = 0; i < 7; ++i) {
+                const std::string u = "https://docs.example.org/p" + std::to_string(i);
+                if (i == 6) r.final(u); else r.redirect(u, "/p" + std::to_string(i + 1));
+            }
+            RedirectingStream s(r.clock, r.res, r.tr, r.cancel, r.limits);
+            StreamConnected info; const ManifestItem item{7, "https://docs.example.org/p0", "text/plain", "research", 1024};
+            const bool ok = s.connect(item, info); s.close();
+            if (ok || s.failure() != RedirectFailure::TooManyHops || r.tr.opens != mr + 1 || r.tr.opens != r.tr.closes ||
+                s.hops_dialed() != mr + 1) return false;
+        }
+        return MaxAttestedHops == MaxRedirectsCeiling + 1; }},
     {"walk_connect_timeout_per_hop", [] {
         Rig r; Rig::two_hop(r); r.tr.hops[B].delay_ms = r.limits.connect_timeout_ms + 1;
         const Walk w = r.walk();

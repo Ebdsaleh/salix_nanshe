@@ -713,6 +713,9 @@ set(NANSHE_REDIRECT_SCENARIOS
     walk_cancel_raised_by_the_dial_gate_clock_read_blocks_that_dial
     walk_clock_near_uint64_max_does_not_wrap
     walk_clock_regression_at_each_boundary_refused
+    policy_resolved_target_is_canonical_fixed_point_bounded_exhaustive
+    walk_cancel_is_observed_before_the_clock_at_the_top_of_a_hop
+    walk_dial_count_is_exactly_redirect_limit_plus_one
     walk_connect_timeout_per_hop
     walk_slow_resolution_makes_pin_stale
     walk_resolution_age_boundary_ok
