@@ -65,6 +65,7 @@ struct ScriptedHopTransport final : IHopTransport {
     std::vector<HopDial> dials;
     unsigned opens = 0, closes = 0, reads = 0;
     std::size_t payload = 64, served = 0;
+    std::uint64_t close_delay_ms = 0;           // clock advance while a hop is closed
     explicit ScriptedHopTransport(ManualClock& c) : clock(c) {}
     bool open(const HopDial& d, HopResponse& r) override {
         ++opens; dials.push_back(d);
@@ -90,7 +91,7 @@ struct ScriptedHopTransport final : IHopTransport {
         served += n;
         return {StreamState::Data, n};
     }
-    void close() override { ++closes; }
+    void close() override { ++closes; clock.now += close_delay_ms; }
 };
 
 struct Store final : IQuarantineStore {

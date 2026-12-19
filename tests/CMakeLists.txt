@@ -693,6 +693,11 @@ set(NANSHE_REDIRECT_SCENARIOS
     walk_cancel_during_first_connection_stops_chain
     walk_cancel_during_final_connection_refused
     walk_hop_cap_holds_even_if_redirect_limit_is_raised
+    walk_deadline_expired_during_first_resolution_never_dials
+    walk_deadline_expired_during_later_resolution_never_dials
+    walk_connect_window_spent_in_resolution_never_dials
+    walk_deadline_expired_while_closing_hop_stops_before_next_resolution
+    walk_deadline_boundary_exact_total_is_legal
     walk_connect_timeout_per_hop
     walk_slow_resolution_makes_pin_stale
     walk_resolution_age_boundary_ok

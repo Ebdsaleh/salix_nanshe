@@ -337,6 +337,36 @@ std::vector<Case> walk_cases() { return {
         r.redirect(A, B); r.redirect(B, C); r.redirect(C, D); r.redirect(D, E5); r.redirect(E5, F); r.final(F);
         const Walk w = r.walk();
         return refused(w, r, RedirectFailure::TooManyHops) && r.tr.opens == MaxAttestedHops; }},
+    {"walk_deadline_expired_during_first_resolution_never_dials", [] {
+        Rig r; Rig::two_hop(r);
+        r.limits.connect_timeout_ms = 1000; r.limits.total_timeout_ms = 1000;
+        r.res.delay_ms["docs.example.org"] = 1500;                       // resolver is slow but the pin is still fresh
+        const Walk w = r.walk();
+        return refused(w, r, RedirectFailure::TimedOut) && r.tr.opens == 0; }},
+    {"walk_deadline_expired_during_later_resolution_never_dials", [] {
+        Rig r; Rig::two_hop(r);
+        r.limits.connect_timeout_ms = 10000; r.limits.total_timeout_ms = 12000;
+        r.tr.hops[A].delay_ms = 9000;                                    // hop 0 legal: 9 s of 10 s
+        r.res.delay_ms["cdn.example.net"] = 4000;                        // 13 s elapsed > 12 s total before hop 1 dials
+        const Walk w = r.walk();
+        return refused(w, r, RedirectFailure::TimedOut) && r.tr.opens == 1; }},
+    {"walk_connect_window_spent_in_resolution_never_dials", [] {
+        Rig r; Rig::two_hop(r);
+        r.limits.connect_timeout_ms = 5000;
+        r.res.delay_ms["cdn.example.net"] = 5001;           // fresh (under the age limit) but over the hop window
+        const Walk w = r.walk();
+        return refused(w, r, RedirectFailure::TimedOut) && r.tr.opens == 1; }},
+    {"walk_deadline_expired_while_closing_hop_stops_before_next_resolution", [] {
+        Rig r; Rig::two_hop(r);
+        r.limits.connect_timeout_ms = 10000; r.limits.total_timeout_ms = 10000;
+        r.tr.hops[A].delay_ms = 5000; r.tr.close_delay_ms = 5001;       // deadline passes between the hop check and the next iteration
+        const Walk w = r.walk();
+        return refused(w, r, RedirectFailure::TimedOut) && r.res.asked.size() == 1 && r.tr.opens == 1; }},
+    {"walk_deadline_boundary_exact_total_is_legal", [] {
+        Rig r; Rig::two_hop(r);
+        r.limits.connect_timeout_ms = 10000; r.limits.total_timeout_ms = 12000;
+        r.tr.hops[A].delay_ms = 6000; r.tr.hops[B].delay_ms = 6000;     // exactly 12 s in total
+        return r.walk().ok; }},
     {"walk_connect_timeout_per_hop", [] {
         Rig r; Rig::two_hop(r); r.tr.hops[B].delay_ms = r.limits.connect_timeout_ms + 1;
         const Walk w = r.walk();

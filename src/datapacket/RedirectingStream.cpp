@@ -58,6 +58,9 @@ bool RedirectingStream::run(const ManifestItem& item, StreamConnected& info) {
         pin_verdict_ = pinner_.check_fresh(pin);
         if (pin_verdict_ != PinVerdict::Pinned) return fail(RedirectFailure::PinFailed);
         if (!tick()) return fail(RedirectFailure::ClockFault);
+        // The deadline and the hop window include resolution time; nothing is dialed once either has passed.
+        if (now - start > limits_.total_timeout_ms ||
+            now - hop_start > limits_.connect_timeout_ms) return fail(RedirectFailure::TimedOut);
         const std::uint64_t dialed_at = now;
 
         HopResponse r;
