@@ -52,6 +52,7 @@ add_library(salix_datapacket STATIC
     src/datapacket/JsonSyntax.cpp
     src/datapacket/Manifest.cpp
     src/datapacket/Consignment.cpp
+    src/datapacket/ConnectionAttestation.cpp
     src/datapacket/RetrievalPipeline.cpp)
 target_include_directories(salix_datapacket PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_features(salix_datapacket PUBLIC cxx_std_17)

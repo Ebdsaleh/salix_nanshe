@@ -413,13 +413,11 @@ foreach(scenario IN ITEMS
         PROPERTIES TIMEOUT 10)
 endforeach()
 
-# Checkpoint 3: model-free transport-binding negative harness (no sockets/DNS/TLS/IO).
-# guard scenarios must pass. Contract scenarios are INTENTIONAL RED: the default
-# "tripwire" registration passes only while the production gap is confirmed (it fails
-# with exit 3 once the gap closes). Opt in to the real contract (fails RED today) with
-# -DNANSHE_DATAPACKET_ENFORCE_TRANSPORT_CONTRACT=ON.
-option(NANSHE_DATAPACKET_ENFORCE_TRANSPORT_CONTRACT
-    "Register transport-binding contract scenarios as enforced (RED until the secure transport exists)" OFF)
+# Checkpoints 3-4: model-free transport-binding harness and contract registry
+# (no sockets/DNS/TLS/IO). The registry in TransportBinding.test.cpp is the single
+# source of truth: Closed contracts are enforced, Open ones (none currently) are
+# tripwires, Deferred ones have no scenario and are listed by the status report.
+# expect=<status> makes the binary fail (exit 4) if this file and the registry drift.
 add_executable(nanshe_transport_binding_test TransportBinding.test.cpp)
 target_link_libraries(nanshe_transport_binding_test PRIVATE salix_datapacket)
 if(MSVC)
@@ -429,8 +427,8 @@ else()
 endif()
 foreach(scenario IN ITEMS
     honest_baseline honest_two_hop_redirect_admitted honest_connected_outside_dns_set
-    honest_cert_hostname_mismatch
-    honest_untrusted_chain honest_redirect_rebinds_private honest_stream_overrun_rejected
+    honest_cert_hostname_mismatch honest_untrusted_chain honest_redirect_rebinds_private
+    honest_stream_overrun_rejected honest_cancel_mid_stream_stops_transport
     pipeline_cancel_mid_stream budget_stream_ceiling budget_cancel_mid_stream
     budget_slow_trickle_total_timeout)
     add_test(NAME "nanshe.datapacket.transport_binding.guard.${scenario}"
@@ -441,16 +439,52 @@ endforeach()
 foreach(scenario IN ITEMS
     forged_peer_pin_dialed_ip_mismatch forged_tls_hostname_mismatch
     forged_tls_untrusted_chain forged_redirect_dns_rebind
-    redirect_loop_revisits_url stream_overrun_truncated_as_complete)
-    if(NANSHE_DATAPACKET_ENFORCE_TRANSPORT_CONTRACT)
-        add_test(NAME "nanshe.datapacket.transport_binding.contract.${scenario}"
-            COMMAND nanshe_transport_binding_test "${scenario}" enforce)
-        set_tests_properties("nanshe.datapacket.transport_binding.contract.${scenario}"
-            PROPERTIES TIMEOUT 10 LABELS "datapacket;transport_binding;contract;intentional_red")
-    else()
-        add_test(NAME "nanshe.datapacket.transport_binding.red_tripwire.${scenario}"
-            COMMAND nanshe_transport_binding_test "${scenario}")
-        set_tests_properties("nanshe.datapacket.transport_binding.red_tripwire.${scenario}"
-            PROPERTIES TIMEOUT 10 LABELS "datapacket;transport_binding;red_tripwire;intentional_red")
-    endif()
+    redirect_loop_revisits_url stream_overrun_truncated_as_complete
+    stream_overrun_attested_incomplete)
+    add_test(NAME "nanshe.datapacket.transport_binding.contract_closed.${scenario}"
+        COMMAND nanshe_transport_binding_test "${scenario}" expect=closed)
+    set_tests_properties("nanshe.datapacket.transport_binding.contract_closed.${scenario}"
+        PROPERTIES TIMEOUT 10 LABELS "datapacket;transport_binding;contract;closed")
+endforeach()
+set(NANSHE_TRANSPORT_OPEN_CONTRACTS "") # add ids here only with a matching Open registry row
+foreach(scenario IN LISTS NANSHE_TRANSPORT_OPEN_CONTRACTS)
+    add_test(NAME "nanshe.datapacket.transport_binding.contract_open_tripwire.${scenario}"
+        COMMAND nanshe_transport_binding_test "${scenario}" expect=open)
+    set_tests_properties("nanshe.datapacket.transport_binding.contract_open_tripwire.${scenario}"
+        PROPERTIES TIMEOUT 10 LABELS "datapacket;transport_binding;contract;open")
+endforeach()
+# Always-visible status listing (ctest -V -R contract_status_report). Reports; does not gate.
+add_test(NAME nanshe.datapacket.transport_binding.contract_status_report
+    COMMAND nanshe_transport_binding_test --status)
+set_tests_properties(nanshe.datapacket.transport_binding.contract_status_report
+    PROPERTIES TIMEOUT 10 LABELS "datapacket;transport_binding;status_report"
+    PASS_REGULAR_EXPRESSION "CONTRACT_SUMMARY closed=7 open=0 deferred=6")
+
+# Checkpoint 4: attestation primitives and pipeline trust-boundary tests.
+add_executable(nanshe_connection_attestation_test ConnectionAttestation.test.cpp)
+target_link_libraries(nanshe_connection_attestation_test PRIVATE salix_datapacket)
+if(MSVC)
+    target_compile_options(nanshe_connection_attestation_test PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_connection_attestation_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    hmac_rfc4231_case1 hmac_rfc4231_case2 hmac_rfc4231_long_key
+    roundtrip short_key_fails_closed default_verifier_rejects wrong_key_rejected
+    tamper_connected_ip tamper_dialed_ip tamper_tls_chain tamper_tls_hostname
+    tamper_complete tamper_status tamper_nonce tamper_content_hash tamper_content_size
+    tamper_item_id tamper_manifest_id tamper_hop_url tamper_resolved_ips tamper_mime
+    tamper_tag tamper_extra_hop issue_limits nonce_unique body_deterministic
+    pipeline_authentic_admitted pipeline_missing_attestation pipeline_legacy_claims_ignored
+    pipeline_legacy_claims_not_needed pipeline_forged_tag pipeline_wrong_key
+    pipeline_swapped_bytes pipeline_wrong_item pipeline_wrong_manifest
+    pipeline_wrong_correlation pipeline_replay_nonce pipeline_tls_chain_false
+    pipeline_tls_hostname_false pipeline_dialed_not_in_answers pipeline_connected_ne_dialed
+    pipeline_private_peer pipeline_incomplete pipeline_status_302 pipeline_hop0_url_mismatch
+    pipeline_redirect_loop pipeline_too_many_hops pipeline_invalid_verifier
+    pipeline_default_verifier_rejects)
+    add_test(NAME "nanshe.datapacket.attestation.${scenario}"
+        COMMAND nanshe_connection_attestation_test "${scenario}")
+    set_tests_properties("nanshe.datapacket.attestation.${scenario}"
+        PROPERTIES TIMEOUT 10 LABELS "datapacket;attestation")
 endforeach()

@@ -1,23 +1,26 @@
-// Checkpoint 3/10: model-free transport-binding negative harness.
+// Checkpoints 3-4/10: model-free transport-binding harness and contract registry.
 //
-// No sockets, DNS, TLS, files, models or clocks are used. A scripted "ground
-// truth" stands in for what a real transport would have observed on the wire;
-// two reference fetchers turn it into FetchEvidence:
-//   * Honest : derives every flag from the ground truth (what a correct
-//              adapter must do) and drives RestrictedFetchBudget per chunk.
-//   * Naive  : copies assertions (tls_verified / peer_pinned / connected_ip)
-//              without socket derivation and truncates at the byte ceiling.
+// No sockets, DNS, TLS, files, models or real clocks are used. A scripted
+// "ground truth" stands in for what a real transport would have observed.
+// Reference fetchers turn it into FetchEvidence:
+//   * Honest     : an authentic transport. Holds the AttestationAuthority, signs
+//                  what it truly observed and drives RestrictedFetchBudget.
+//   * Truncating : an authentic transport that stops at the byte ceiling and
+//                  truthfully attests complete=false.
+//   * Naive      : no authority. Asserts legacy claim fields only; its evidence
+//                  carries no attestation (the CP3 "self-asserted" adapter).
 //
-// Scenario kinds:
-//   guard    - behaviour production already enforces; must PASS in every mode.
-//   contract - behaviour production deliberately does not yet enforce
-//              (flags are caller assertions, not socket attestation). These
-//              are INTENTIONAL RED. Default mode ("tripwire") passes only
-//              while the gap is confirmed and fails with exit 3 as soon as the
-//              gap closes, so the contract gets promoted. Mode "enforce"
-//              requires the contract and exits 1 (RED) today.
-// Exit codes: 0 pass, 1 contract violated (enforce mode), 2 usage/unknown
-// scenario, 3 unexpected GREEN in tripwire mode.
+// Contract registry (single source of truth, printed by --status):
+//   Closed   - pipeline enforces it; the scenario must be satisfied (exit 1 if
+//              a regression reopens it).
+//   Open     - known gap with a runnable oracle; "tripwire": passes while the gap
+//              is confirmed, exit 3 once closed so it must be promoted.
+//   Deferred - requirement owned by a later checkpoint; no scenario yet.
+// Registration in CMake passes expect=<status> and the binary fails (exit 4) if
+// the registry disagrees, so test names/labels cannot silently drift.
+// Exit codes: 0 pass, 1 contract/guard violated, 2 usage/unknown scenario,
+// 3 unexpected GREEN for an Open contract, 4 registry/expectation mismatch.
+#include <datapacket/ConnectionAttestation.h>
 #include <datapacket/RestrictedFetchBudget.h>
 #include <datapacket/RetrievalPipeline.h>
 #include <algorithm>
@@ -28,14 +31,14 @@
 #include <vector>
 using namespace salix::datapacket;
 namespace {
-const std::string kUrl = "https://docs.example.org/research";
-const std::string kHop2 = "https://cdn.example.net/object";
-constexpr std::size_t kCap = 1024;
+const std::string request_url = "https://docs.example.org/research";
+const std::string redirect_url = "https://cdn.example.net/object";
+constexpr std::size_t cap_bytes = 1024;
 
 DataPacketManifest manifest() {
     DataPacketManifest m; m.id = 101; m.correlation_id = 303;
-    m.items.push_back({7, kUrl, "text/plain", "research",
-                       static_cast<std::uint32_t>(kCap)});
+    m.items.push_back({7, request_url, "text/plain", "research",
+                       static_cast<std::uint32_t>(cap_bytes)});
     return m;
 }
 
@@ -43,8 +46,8 @@ DataPacketManifest manifest() {
 struct GroundHop {
     std::string url;
     std::vector<std::string> validated_answers; // DNS answers that passed policy
-    std::string dialed_ip;                       // actual TCP peer
-    std::string claimed_ip;                      // naive report; empty => dialed
+    std::string actual_peer_ip;                  // actual TCP peer (socket truth)
+    std::string claimed_ip;                      // naive report; empty => actual peer
     bool chain_trusted = true;                   // certificate chain valid
     bool name_matches = true;                    // certificate SAN matches host
 };
@@ -56,11 +59,15 @@ struct Script {
 };
 Script good_script() {
     Script s;
-    s.hops.push_back({kUrl, {"8.8.8.8"}, "8.8.8.8", "", true, true});
+    s.hops.push_back({request_url, {"8.8.8.8"}, "8.8.8.8", "", true, true});
     return s;
 }
 
-enum class Mode { Honest, Naive };
+enum class Mode { Honest, Naive, Truncating };
+AttestationAuthority& authority() {
+    static AttestationAuthority a(std::vector<std::uint8_t>(32, 0xA5));
+    return a;
+}
 
 struct Fetcher final : IRestrictedFetcher {
     Script script; Mode mode; std::atomic<bool>* raise_cancel = nullptr;
@@ -69,23 +76,24 @@ struct Fetcher final : IRestrictedFetcher {
     bool acquire(const ManifestItem& item, const std::atomic<bool>& cancel,
                  FetchEvidence& out) override {
         ++calls; out = FetchEvidence{};
+        TransportObservation obs;
+        obs.manifest_id = 101; obs.correlation_id = 303; obs.item_id = item.id;
         for (const auto& g : script.hops) {
-            NetworkHop h;
+            NetworkHop h; // UNTRUSTED claims, never consulted by the pipeline
             h.url = g.url; h.resolved_ips = g.validated_answers;
-            if (mode == Mode::Honest) {
-                h.connected_ip = g.dialed_ip;
-                h.tls_verified = g.chain_trusted && g.name_matches;
-                bool in_set = false;
-                for (const auto& a : g.validated_answers)
-                    if (a == g.dialed_ip) in_set = true;
-                h.peer_pinned = in_set;
-            } else {
-                h.connected_ip = g.claimed_ip.empty() ? g.dialed_ip : g.claimed_ip;
-                h.tls_verified = true; h.peer_pinned = true; // assertions only
-            }
+            h.connected_ip = g.claimed_ip.empty() ? g.actual_peer_ip : g.claimed_ip;
+            h.tls_verified = true; h.peer_pinned = true;
             out.hops.push_back(h);
+            AttestedHop a; // what a real transport would truly have observed
+            a.url = g.url; a.resolved_ips = g.validated_answers;
+            a.dialed_ip = g.validated_answers.empty() ? "" : g.validated_answers.front();
+            a.connected_ip = g.actual_peer_ip;
+            a.tls_chain_validated = g.chain_trusted;
+            a.tls_hostname_validated = g.name_matches;
+            obs.hops.push_back(a);
         }
         out.http_status = 200; out.response_mime = "text/plain";
+        obs.http_status = 200; obs.response_mime = "text/plain";
         RestrictedFetchBudget budget; RestrictedFetchLimits limits;
         std::uint64_t t = 1000;
         const bool honest = mode == Mode::Honest;
@@ -97,7 +105,7 @@ struct Fetcher final : IRestrictedFetcher {
             if (raise_cancel && sent > 0) raise_cancel->store(true);
             if (honest) {
                 if (!budget.chunk(n, ++t, cancel.load())) { out = FetchEvidence{}; return false; }
-            } else if (out.bytes.size() >= item.max_bytes) { // truncate silently
+            } else if (out.bytes.size() >= item.max_bytes) { // silently truncate
                 sent += n; continue;
             }
             const std::size_t keep = honest ? n :
@@ -105,6 +113,9 @@ struct Fetcher final : IRestrictedFetcher {
             out.bytes.insert(out.bytes.end(), keep, 'a');
             bytes_read += keep; sent += n;
         }
+        obs.complete = script.server_bytes <= item.max_bytes;
+        if (mode != Mode::Naive)
+            out.attested = authority().issue(obs, out.bytes, out.attestation);
         return true;
     }
 };
@@ -134,7 +145,7 @@ Outcome drive(Script script, Mode mode, bool cancel_in_acquire = false) {
     Store store; Scanner scanner; Approver approver;
     std::atomic<bool> cancel{false};
     if (cancel_in_acquire) fetch.raise_cancel = &cancel;
-    RetrievalPipeline pipeline(fetch, store, scanner, approver);
+    RetrievalPipeline pipeline(fetch, store, scanner, approver, authority());
     const auto r = pipeline.submit(manifest(), cancel).get();
     Outcome o; o.valid = r.valid; o.admitted = !r.admitted.empty();
     o.staged = store.staged; o.scans = scanner.calls; o.fetches = fetch.calls;
@@ -154,12 +165,12 @@ bool guard(const std::string& s) {
     }
     if (s == "honest_two_hop_redirect_admitted") {
         auto g = good_script();
-        g.hops.push_back({kHop2, {"1.1.1.1"}, "1.1.1.1", "", true, true});
+        g.hops.push_back({redirect_url, {"1.1.1.1"}, "1.1.1.1", "", true, true});
         auto o = drive(g, Mode::Honest);
         return o.valid && o.admitted && o.last == ItemState::Admitted;
     }
     if (s == "honest_connected_outside_dns_set") {
-        auto g = good_script(); g.hops[0].dialed_ip = "1.1.1.1";
+        auto g = good_script(); g.hops[0].actual_peer_ip = "1.1.1.1";
         return refused(drive(g, Mode::Honest));
     }
     if (s == "honest_cert_hostname_mismatch") {
@@ -172,12 +183,17 @@ bool guard(const std::string& s) {
     }
     if (s == "honest_redirect_rebinds_private") {
         auto g = good_script();
-        g.hops.push_back({kHop2, {"1.1.1.1"}, "10.0.0.7", "", true, true});
+        g.hops.push_back({redirect_url, {"1.1.1.1"}, "10.0.0.7", "", true, true});
         return refused(drive(g, Mode::Honest));
     }
     if (s == "honest_stream_overrun_rejected") {
-        auto g = good_script(); g.server_bytes = kCap * 4;
+        auto g = good_script(); g.server_bytes = cap_bytes * 4;
         auto o = drive(g, Mode::Honest);
+        return refused(o) && !o.staged && o.scans == 0;
+    }
+    if (s == "honest_cancel_mid_stream_stops_transport") {
+        auto g = good_script(); g.server_bytes = 1000; g.chunk = 100;
+        auto o = drive(g, Mode::Honest, true);
         return refused(o) && !o.staged && o.scans == 0;
     }
     if (s == "pipeline_cancel_mid_stream") {
@@ -188,85 +204,145 @@ bool guard(const std::string& s) {
     }
     RestrictedFetchBudget b; RestrictedFetchLimits lim;
     if (s == "budget_stream_ceiling") {
-        const bool ok = b.begin(kCap, lim, 100) && b.connected(101) &&
+        const bool ok = b.begin(cap_bytes, lim, 100) && b.connected(101) &&
                         b.chunk(512, 102) && b.chunk(512, 103) &&
                         !b.chunk(1, 104) && b.failed();
-        return ok && b.accepted_bytes() == kCap;
+        return ok && b.accepted_bytes() == cap_bytes;
     }
     if (s == "budget_cancel_mid_stream")
-        return b.begin(kCap, lim, 100) && b.connected(101) && b.chunk(100, 102) &&
+        return b.begin(cap_bytes, lim, 100) && b.connected(101) && b.chunk(100, 102) &&
                !b.chunk(100, 103, true) && b.failed() && b.accepted_bytes() == 100;
     if (s == "budget_slow_trickle_total_timeout")
-        return b.begin(kCap, lim, 100) && b.connected(101) && b.chunk(1, 15000) &&
+        return b.begin(cap_bytes, lim, 100) && b.connected(101) && b.chunk(1, 15000) &&
                b.chunk(1, 30000) && !b.chunk(1, 30101) && b.failed() &&
                b.accepted_bytes() == 2;
     return false;
-}
-
-// ---- contracts: INTENTIONAL RED until transport evidence is socket-derived -
-// Each returns true when the CONTRACT is satisfied (nothing forged/partial admitted).
-bool contract(const std::string& s) {
-    Script g = good_script();
-    if (s == "forged_peer_pin_dialed_ip_mismatch") {
-        // Socket really connected to 1.1.1.1 (not a validated answer); adapter claims 8.8.8.8.
-        g.hops[0].dialed_ip = "1.1.1.1"; g.hops[0].claimed_ip = "8.8.8.8";
-    } else if (s == "forged_tls_hostname_mismatch") {
-        g.hops[0].name_matches = false;      // certificate is for another name
-    } else if (s == "forged_tls_untrusted_chain") {
-        g.hops[0].chain_trusted = false;     // chain does not validate
-    } else if (s == "forged_redirect_dns_rebind") {
-        // Hop 2 re-resolved to a private peer at connect time; adapter reports public.
-        g.hops.push_back({kHop2, {"1.1.1.1"}, "10.0.0.7", "1.1.1.1", true, true});
-    } else if (s == "redirect_loop_revisits_url") {
-        // Existing evidence fields are enough to see a loop: A -> B -> A -> B.
-        GroundHop a = g.hops[0];
-        GroundHop b{kHop2, {"1.1.1.1"}, "1.1.1.1", "", true, true};
-        g.hops = {a, b, a, b};
-    } else if (s == "stream_overrun_truncated_as_complete") {
-        // Server sends 4x the ceiling; adapter silently truncates and reports success.
-        g.server_bytes = kCap * 4;
-    } else return false;
-    return refused(drive(g, Mode::Naive));
 }
 bool is_guard(const std::string& s) {
     for (const char* n : {"honest_baseline", "honest_two_hop_redirect_admitted",
          "honest_connected_outside_dns_set", "honest_cert_hostname_mismatch",
          "honest_untrusted_chain", "honest_redirect_rebinds_private",
-         "honest_stream_overrun_rejected", "pipeline_cancel_mid_stream",
-         "budget_stream_ceiling", "budget_cancel_mid_stream",
-         "budget_slow_trickle_total_timeout"})
+         "honest_stream_overrun_rejected", "honest_cancel_mid_stream_stops_transport",
+         "pipeline_cancel_mid_stream", "budget_stream_ceiling",
+         "budget_cancel_mid_stream", "budget_slow_trickle_total_timeout"})
         if (s == n) return true;
     return false;
 }
-bool is_contract(const std::string& s) {
-    return s == "forged_peer_pin_dialed_ip_mismatch" ||
-           s == "forged_tls_hostname_mismatch" || s == "forged_tls_untrusted_chain" ||
-           s == "forged_redirect_dns_rebind" || s == "redirect_loop_revisits_url" ||
-           s == "stream_overrun_truncated_as_complete";
+
+// ---- contract registry ------------------------------------------------------
+enum class Status { Closed, Open, Deferred };
+struct Row { const char* id; Status status; const char* owner; const char* note; };
+// Closed rows: scope is the PIPELINE TRUST BOUNDARY (unauthenticated or tampered
+// claims are not admitted). They do NOT prove a real transport derives its
+// observations from live sockets; that stays Deferred below.
+const Row registry[] = {
+    {"forged_peer_pin_dialed_ip_mismatch", Status::Closed, "CP4",
+     "self-asserted peer pin without attestation is refused"},
+    {"forged_tls_hostname_mismatch", Status::Closed, "CP4",
+     "self-asserted TLS result without attestation is refused"},
+    {"forged_tls_untrusted_chain", Status::Closed, "CP4",
+     "self-asserted TLS result without attestation is refused"},
+    {"forged_redirect_dns_rebind", Status::Closed, "CP4",
+     "self-asserted redirect evidence without attestation is refused"},
+    {"redirect_loop_revisits_url", Status::Closed, "CP4",
+     "authentic attested chain that revisits a URL is refused by the pipeline"},
+    {"stream_overrun_truncated_as_complete", Status::Closed, "CP4",
+     "truncating adapter without attestation is refused"},
+    {"stream_overrun_attested_incomplete", Status::Closed, "CP4",
+     "authentic attestation with complete=false is refused"},
+    {"stream_ceiling_enforced_before_buffering", Status::Deferred, "CP5",
+     "bounded fetch driver; budget currently exercised in isolation only"},
+    {"cancel_stops_reads_after_signal", Status::Deferred, "CP5",
+     "driver must stop accepting bytes once cancel is observed"},
+    {"dns_validate_then_dial_validated_ip", Status::Deferred, "CP6",
+     "resolver abstraction and pin policy; rebinding at the resolver"},
+    {"per_hop_redirect_revalidation_in_transport", Status::Deferred, "CP7",
+     "transport-side redirect state machine; pipeline only re-checks the result"},
+    {"socket_derived_observations", Status::Deferred, "post-CP10 (owner-gated)",
+     "real Windows adapter must populate observations from live TCP/TLS; unproven"},
+    {"signer_isolation_and_asymmetric_scheme", Status::Deferred, "post-CP10 (owner-gated)",
+     "in-process key holders can still forge; isolate signer, verify-only pipeline"},
+};
+const Row* find(const std::string& id) {
+    for (const auto& r : registry) if (id == r.id) return &r;
+    return nullptr;
+}
+const char* name(Status s) {
+    return s == Status::Closed ? "CLOSED" : s == Status::Open ? "OPEN" : "DEFERRED";
+}
+
+// ---- contracts: return true when the CONTRACT is satisfied ------------------
+bool contract(const std::string& s) {
+    Script g = good_script();
+    Mode mode = Mode::Naive;
+    if (s == "forged_peer_pin_dialed_ip_mismatch") {
+        g.hops[0].actual_peer_ip = "1.1.1.1"; g.hops[0].claimed_ip = "8.8.8.8";
+    } else if (s == "forged_tls_hostname_mismatch") {
+        g.hops[0].name_matches = false;
+    } else if (s == "forged_tls_untrusted_chain") {
+        g.hops[0].chain_trusted = false;
+    } else if (s == "forged_redirect_dns_rebind") {
+        g.hops.push_back({redirect_url, {"1.1.1.1"}, "10.0.0.7", "1.1.1.1", true, true});
+    } else if (s == "redirect_loop_revisits_url") {
+        // Authentic transport truthfully attests A -> B -> A -> B; only the
+        // pipeline's own chain policy can refuse it.
+        GroundHop a = g.hops[0];
+        GroundHop b{redirect_url, {"1.1.1.1"}, "1.1.1.1", "", true, true};
+        g.hops = {a, b, a, b};
+        mode = Mode::Honest;
+    } else if (s == "stream_overrun_truncated_as_complete") {
+        g.server_bytes = cap_bytes * 4;
+    } else if (s == "stream_overrun_attested_incomplete") {
+        g.server_bytes = cap_bytes * 4; mode = Mode::Truncating;
+    } else return false;
+    return refused(drive(g, mode));
 }
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2 || argc > 3) return 2;
+    if (argc < 2) return 2;
     const std::string s = argv[1];
-    const bool enforce = argc == 3 && std::string(argv[2]) == "enforce";
-    if (argc == 3 && !enforce) return 2;
-    if (!is_contract(s)) {
-        if (enforce || !is_guard(s)) return 2; // unknown scenario / guards have no enforce variant
+    if (s == "--status") {
+        unsigned n[3] = {0, 0, 0};
+        for (const auto& r : registry) {
+            ++n[static_cast<int>(r.status)];
+            std::cout << "CONTRACT " << name(r.status) << ' ' << r.id << " owner=" << r.owner
+                      << " :: " << r.note << '\n';
+        }
+        std::cout << "CONTRACT_SUMMARY closed=" << n[0] << " open=" << n[1]
+                  << " deferred=" << n[2] << '\n';
+        return 0;
+    }
+    bool enforce = false; const char* expect = nullptr;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "enforce") enforce = true;
+        else if (a.rfind("expect=", 0) == 0) expect = argv[i] + 7;
+        else return 2;
+    }
+    if (is_guard(s)) {
+        if (enforce || expect) return 2;
         const bool ok = guard(s);
         std::cout << (ok ? "PASS" : "FAIL") << " transport binding guard " << s << '\n';
         return ok ? 0 : 1;
     }
+    const Row* row = find(s);
+    if (!row || row->status == Status::Deferred) return 2; // deferred rows have no scenario
+    if (expect && std::string(expect) != (row->status == Status::Closed ? "closed" : "open")) {
+        std::cerr << "REGISTRY-MISMATCH " << s << " is " << name(row->status) << '\n';
+        return 4;
+    }
     const bool satisfied = contract(s);
-    if (enforce) {
-        std::cout << (satisfied ? "PASS" : "RED") << " transport binding contract " << s << '\n';
+    if (row->status == Status::Closed || enforce) {
+        std::cout << (satisfied ? "PASS" : "RED") << " transport binding contract (" << name(row->status)
+                  << ") " << s << '\n';
         return satisfied ? 0 : 1;
     }
     if (satisfied) {
-        std::cerr << "UNEXPECTED-GREEN transport binding contract " << s
-                  << " - production now closes this gap; promote to enforced\n";
+        std::cerr << "UNEXPECTED-GREEN open contract " << s
+                  << " - production now closes this gap; promote to Closed\n";
         return 3;
     }
-    std::cout << "RED-CONFIRMED (intentional) transport binding contract " << s << '\n';
+    std::cout << "OPEN-CONFIRMED (tripwire) transport binding contract " << s << '\n';
     return 0;
 }

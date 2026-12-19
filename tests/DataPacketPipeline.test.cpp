@@ -13,6 +13,12 @@ DataPacketManifest manifest() {
     DataPacketManifest m;m.id=101;m.correlation_id=303;
     m.items.push_back({7,url,"text/plain","research",1024});return m;
 }
+// Test transport: holds the authority and, like a real transport, signs what it
+// "observed". The legacy claim fields below are the scripted observation.
+AttestationAuthority& authority() {
+    static AttestationAuthority a(std::vector<std::uint8_t>(32,0x5a));
+    return a;
+}
 struct Fetcher final : IRestrictedFetcher {
     FetchEvidence evidence;
     bool success=true;
@@ -23,10 +29,25 @@ struct Fetcher final : IRestrictedFetcher {
         evidence.bytes={'h','e','l','l','o'};
         evidence.hops={{url,{"8.8.8.8"},"8.8.8.8",true,true}};
     }
-    bool acquire(const ManifestItem&,const std::atomic<bool>&,FetchEvidence& result) override {
+    bool acquire(const ManifestItem& item,const std::atomic<bool>&,FetchEvidence& result) override {
         ++calls;
         if(!success)return false;
-        result=evidence;return true;
+        result=evidence;
+        TransportObservation o;
+        o.manifest_id=101;o.correlation_id=303;o.item_id=item.id;
+        for(const auto& h:evidence.hops) {
+            AttestedHop a;
+            a.url=h.url;a.resolved_ips=h.resolved_ips;a.connected_ip=h.connected_ip;
+            // Legacy scripts: peer_pinned=false models a socket peer that differs
+            // from the address the transport chose to dial.
+            a.dialed_ip=h.peer_pinned?h.connected_ip:"1.1.1.1";
+            a.tls_chain_validated=a.tls_hostname_validated=h.tls_verified;
+            o.hops.push_back(a);
+        }
+        o.http_status=evidence.http_status;o.response_mime=evidence.response_mime;
+        o.complete=true;
+        result.attested=authority().issue(o,evidence.bytes,result.attestation);
+        return true;
     }
 };
 struct Store final : IQuarantineStore {
@@ -74,7 +95,7 @@ bool run(const std::string& scenario) {
         if(offline.acquire(manifest().items.front(),cancel,old) ||
            !old.bytes.empty() || !old.hops.empty() || old.http_status!=0)
             return false;
-        RetrievalPipeline pipeline(offline,store,scanner,approval);
+        RetrievalPipeline pipeline(offline,store,scanner,approval,authority());
         const auto result=pipeline.submit(manifest(),cancel).get();
         return result.valid && result.report.finished() &&
                result.admitted.empty() && has_last(result,ItemState::Rejected) &&
@@ -133,7 +154,7 @@ bool run(const std::string& scenario) {
             scenario!="no_execute"&&scenario!="unscanned_cannot_deliver")
         return false;
     if(scenario=="dns_rebind")fetch.evidence.hops[0].connected_ip="8.8.4.4";
-    RetrievalPipeline pipeline(fetch,store,scanner,approval);
+    RetrievalPipeline pipeline(fetch,store,scanner,approval,authority());
     auto request=manifest();
     if(scenario=="valid_json"||scenario=="invalid_json")
         request.items[0].expected_mime="application/json";

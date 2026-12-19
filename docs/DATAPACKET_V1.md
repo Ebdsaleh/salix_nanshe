@@ -158,3 +158,36 @@ connection/stream budgeting scenarios. The stricter v1 IP policy deliberately
 rejects the entire `192.0.0.0/24` special-use block, including global
 exceptions, pending explicit owner-reviewed transport policy.
 No live network, downloads, VCCC consumer or release/merge is enabled.
+
+## Transport attestation checkpoint (CP4): evidence is signed, not asserted
+
+`FetchEvidence` booleans, status and MIME written by a fetcher are now
+**untrusted claims that the pipeline never reads**. A consignment is admitted
+only with a `ConnectionAttestation` for the exact bytes, verified by an injected
+`IAttestationVerifier` (mandatory constructor argument; the default verifier and
+an invalid key both reject everything; absent attestation fails closed).
+
+Trust boundary: transport code owns an `AttestationAuthority` (HMAC-SHA256 key,
+at least 32 bytes) and signs what it observed: per hop the URL, validated DNS
+answers, the address it chose to dial, the socket peer, certificate-chain and
+hostname results, plus HTTP status, MIME, a `complete` flag, the content SHA-256
+and size, manifest/correlation/item IDs and a unique nonce. The pipeline checks
+the MAC and then re-applies its own policy (HTTPS URL rules, public-IP policy,
+dialed address chosen from the answers and equal to the socket peer, both TLS
+results, status 200, complete, hash and size equal to the bytes, ID binding,
+no revisited URL in a redirect chain, at most five hops, nonce not reused).
+
+Limits, stated plainly: a struct, a constructor or a bool cannot prove
+anything. The key is the only secret, so code holding it (anything in the
+transport's trust domain) can still sign falsehoods, and the verifier holds the
+same key. This stops unauthenticated, tampered, swapped, replayed and
+re-targeted evidence; it does not make a compromised in-process transport
+honest, and no real socket-derived transport exists. Signer isolation, an
+asymmetric scheme, OS-CSPRNG key provisioning and socket-derived observations
+are later gates. Streaming budgets, cancellation, DNS pinning and redirect
+state machines remain CP5-CP7.
+
+`tests/TransportBinding.test.cpp` holds a contract registry (`--status`) that
+lists each requirement as Closed (enforced), Open (tripwire) or Deferred
+(owner checkpoint, no scenario yet), and `expect=` arguments in CMake make the
+binary fail if names and registry drift.

@@ -32,16 +32,33 @@ bool utf8(const std::vector<std::uint8_t>& v) noexcept {
     }
     return true;
 }
-bool network_proven(const ManifestItem& item,const FetchEvidence& e,
-                    Provenance& p) {
-    if(e.hops.empty()||e.hops.size()>5||e.http_status!=200)return false;
-    if(e.hops.front().url!=item.requested_url)return false;
-    for(std::size_t i=0;i<e.hops.size();++i) {
-        const auto& hop=e.hops[i];
+// Re-applies policy to the VERIFIED, signed observation. Legacy claim fields of
+// FetchEvidence are deliberately never read.
+bool attested_evidence(const DataPacketManifest& m,const ManifestItem& item,
+                       const FetchEvidence& e,const IAttestationVerifier& verifier,
+                       const std::set<std::uint64_t>& seen,Provenance& p) {
+    if(!e.attested)return false;
+    const auto& a=e.attestation;
+    const auto& o=a.observed;
+    if(!verifier.verify(a))return false;
+    if(o.manifest_id!=m.id||o.correlation_id!=m.correlation_id||
+       o.item_id!=item.id||seen.count(a.nonce)!=0)return false;
+    if(o.hops.empty()||o.hops.size()>MaxAttestedHops||o.http_status!=200||
+       !o.complete)return false;
+    if(o.hops.front().url!=item.requested_url)return false;
+    if(a.content_size!=e.bytes.size()||
+       !equal_digest(a.content_sha256,sha256(e.bytes)))return false;
+    for(std::size_t i=0;i<o.hops.size();++i) {
+        const auto& hop=o.hops[i];
+        for(std::size_t j=0;j<i;++j)
+            if(o.hops[j].url==hop.url)return false; // redirect loop / revisit
         std::string domain;
-        if(!parse_https_url(hop.url,domain)||!hop.tls_verified||
-           !hop.peer_pinned||
+        if(!parse_https_url(hop.url,domain)||!hop.tls_chain_validated||
+           !hop.tls_hostname_validated||hop.connected_ip!=hop.dialed_ip||
            !approved_endpoint(hop.resolved_ips,hop.connected_ip))return false;
+        bool chosen_from_answers=false;
+        for(const auto& ip:hop.resolved_ips)if(ip==hop.dialed_ip)chosen_from_answers=true;
+        if(!chosen_from_answers)return false;
         if(i==0)p.requested_domain=domain;
         else p.redirect_chain.push_back(hop.url);
         p.final_domain=domain;
@@ -51,7 +68,7 @@ bool network_proven(const ManifestItem& item,const FetchEvidence& e,
         p.connected_ip=hop.connected_ip;
     }
     if(p.resolved_ips.size()>8)return false;
-    p.final_url=e.hops.back().url;
+    p.final_url=o.hops.back().url;
     return true;
 }
 }
@@ -125,12 +142,15 @@ PipelineOutcome RetrievalPipeline::execute(
         }
         if(cancelled.load()){step(ItemState::Held,Decision::Cancelled);continue;}
         if(e.bytes.empty()||e.bytes.size()>item.max_bytes||
-           e.bytes.size()>MaxItemBytes||!network_proven(item,e,p)) {
+           e.bytes.size()>MaxItemBytes||
+           !attested_evidence(m,item,e,verifier_,seen_nonces_,p)) {
             step(ItemState::Rejected,Decision::Policy);continue;
         }
+        seen_nonces_.insert(e.attestation.nonce); // consumed only after full verification
         p.content_bytes=static_cast<std::uint32_t>(e.bytes.size());
         p.digest=sha256(e.bytes);
-        if(!canonical_mime(e.response_mime)||e.response_mime!=item.expected_mime ||
+        if(!canonical_mime(e.attestation.observed.response_mime)||
+           e.attestation.observed.response_mime!=item.expected_mime ||
            !detect_passive_mime(e.bytes,p.detected_mime)||
            p.detected_mime!=item.expected_mime) {
             step(ItemState::Rejected,Decision::MimeMismatch);continue;

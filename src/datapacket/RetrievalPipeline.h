@@ -1,11 +1,16 @@
 #pragma once
 #include <datapacket/Consignment.h>
+#include <datapacket/ConnectionAttestation.h>
 #include <datapacket/DataPacket.h>
 #include <atomic>
 #include <future>
+#include <set>
 #include <string>
 #include <vector>
 namespace salix::datapacket {
+// UNTRUSTED CLAIMS. NetworkHop and the claim fields of FetchEvidence are kept only
+// as inert diagnostics for existing callers. The pipeline never consults them for
+// any decision; trust comes solely from a verified ConnectionAttestation.
 struct NetworkHop {
     std::string url;
     std::vector<std::string> resolved_ips;
@@ -14,14 +19,19 @@ struct NetworkHop {
     bool peer_pinned=false;
 };
 struct FetchEvidence {
-    std::vector<NetworkHop> hops;
-    std::string response_mime;
+    std::vector<NetworkHop> hops;   // UNTRUSTED claim, ignored by the pipeline
+    std::string response_mime;      // UNTRUSTED claim, ignored by the pipeline
     std::vector<std::uint8_t> bytes;
-    unsigned http_status=0;
+    unsigned http_status=0;         // UNTRUSTED claim, ignored by the pipeline
+    // Transport-produced evidence. Absent (attested=false) => fail closed.
+    bool attested=false;
+    ConnectionAttestation attestation;
 };
 // A production adapter MUST enforce HTTPS/TLS and pinned DNS peer IPs during
-// the connection, including every redirect. An after-the-fact claim is not
-// authentication. No live network adapter is enabled by this library.
+// the connection, including every redirect, and then obtain a
+// ConnectionAttestation for the exact bytes from its AttestationAuthority.
+// Flags or fields a fetcher merely asserts are not authentication. No live
+// network adapter is enabled by this library.
 class IRestrictedFetcher {
 public:
     virtual ~IRestrictedFetcher()=default;
@@ -70,10 +80,13 @@ struct PipelineOutcome {
 };
 class RetrievalPipeline {
 public:
+    // The verifier is mandatory: there is no default trust path. A verifier that
+    // is invalid or absent rejects every consignment.
     RetrievalPipeline(IRestrictedFetcher& fetcher,IQuarantineStore& quarantine,
-                      IContentScanner& scanner,IAdmission& admission)
+                      IContentScanner& scanner,IAdmission& admission,
+                      const IAttestationVerifier& verifier)
         :fetcher_(fetcher),quarantine_(quarantine),scanner_(scanner),
-         admission_(admission){}
+         admission_(admission),verifier_(verifier){}
     // At most one running consignment per instance. Owner must retain
     // injected adapters and pipeline until future has completed.
     std::future<PipelineOutcome> submit(DataPacketManifest manifest,
@@ -85,6 +98,8 @@ private:
     IQuarantineStore& quarantine_;
     IContentScanner& scanner_;
     IAdmission& admission_;
+    const IAttestationVerifier& verifier_;
+    std::set<std::uint64_t> seen_nonces_; // replay guard; touched only by the single in-flight consignment
     std::atomic<bool> busy_{false};
 };
 bool detect_passive_mime(const std::vector<std::uint8_t>& bytes,
