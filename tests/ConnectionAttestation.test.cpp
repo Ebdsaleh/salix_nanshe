@@ -160,7 +160,12 @@ bool primitive(const std::string& s) {
         ConnectionAttestation a; auto o = good_obs();
         o.hops.clear();                                         // no hops
         if (signer().issue(o, body_bytes, a)) return false;
-        o = good_obs(); o.hops.assign(MaxAttestedHops + 1, o.hops[0]);
+        // Copy the prototype first: assign(n, value) must not receive a reference into the
+        // vector it modifies (sequence-container precondition; the MSVC Debug STL asserts).
+        const AttestedHop proto = good_obs().hops[0];
+        o = good_obs(); o.hops.assign(MaxAttestedHops, proto);
+        if (!signer().issue(o, body_bytes, a)) return false;          // exactly the maximum is accepted
+        o = good_obs(); o.hops.assign(MaxAttestedHops + 1, proto);
         if (signer().issue(o, body_bytes, a)) return false;           // too many hops
         o = good_obs(); o.hops[0].url = "https://" + std::string(3000, 'a') + ".org/";
         if (signer().issue(o, body_bytes, a)) return false;           // oversized field
