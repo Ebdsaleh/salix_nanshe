@@ -322,3 +322,27 @@ transport headers. `BoundedFetchDriver` now grants one connect window per hop.
 Limits: everything here is exercised against scripted offline resolvers and transports. It is
 simulated evidence, not real DNS, socket or TLS verification, which stays Deferred
 (`socket_derived_observations`, `signer_isolation_and_asymmetric_scheme`).
+
+## Offline adapter-boundary contract (CP8)
+
+This is the contract a future real transport adapter must satisfy. It is checked only against
+scripted offline adapters; no live adapter exists and none is enabled.
+
+- **One limits authority.** `limits_valid()` (RestrictedFetchBudget.h) is the single predicate for
+  what a limits set may hold; the budget, the driver and the redirect walker all use it. Zero where
+  prohibited, values above the ceilings (redirects 4, connect 30 s, total 120 s, bytes 1 MiB) and a
+  total shorter than the connect window are refused before any resolve or dial.
+- **No weaker wiring.** A stream that enforces limits reports them (`enforced_limits()`).
+  `BoundedFetchDriver` refuses (`LimitsMismatch`, before any connection) a walker that would allow
+  more redirects, a longer hop window or a longer total than the driver, and refuses any multi-hop
+  result from a stream that reported nothing. A stricter walker is accepted.
+- **Bounded observations.** Before any field is compared, trusted or stored, `hop_response_well_formed()`
+  bounds the peer text, server name, MIME (96 bytes, printable ASCII), the number of Location values
+  (8) and each value (1024 bytes). Anything else is `BadObservation`. Location content stays the job
+  of `RedirectPolicy`; exactly one Location is accepted, so duplicates, even identical ones, are refused.
+- **Time and cancellation.** The walker checks cancellation and the deadline at the top of each hop,
+  after resolution, immediately before the dial, and after the open; the driver checks both around
+  every read. These are scripted-clock checks between calls. They cannot interrupt a blocking
+  socket call: a real adapter must enforce its own connect, read and write timeouts.
+- **Still simulated.** `socket_derived_observations` and `signer_isolation_and_asymmetric_scheme`
+  remain Deferred.
