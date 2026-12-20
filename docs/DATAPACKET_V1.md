@@ -346,3 +346,19 @@ scripted offline adapters; no live adapter exists and none is enabled.
   socket call: a real adapter must enforce its own connect, read and write timeouts.
 - **Still simulated.** `socket_derived_observations` and `signer_isolation_and_asymmetric_scheme`
   remain Deferred.
+
+## Pre-dial authority and acknowledged boundaries (CP8-R1)
+
+- **One authoritative pre-dial timestamp (NSH-SEC-001).** The walker samples the monotonic clock once as
+  the last step before a dial and judges everything at that sample: clock regression, DNS freshness
+  (`AddressPinner::check_fresh_at`, inclusive at `max_age_ms`), the global deadline, the hop window, and the
+  recorded `dialed_at_ms`. It then performs the final cancellation check and opens. Nothing samples the clock
+  between that decision and the open, so a pin that lapsed between an earlier freshness read and the dial
+  sample is refused (`PinFailed`/`Stale`) with no open and no evidence. Precedence when several conditions
+  hold at the same sample: `ClockFault`, then `Stale`, then `TimedOut`, then `Cancelled`.
+- **Still deferred (NSH-ARCH-001).** Unchanged by CP8-R1: `enforced_limits()` is an advisory report by a
+  scripted walker, not proof that a real adapter used those limits; the walker's total covers connection
+  and redirect work while body time is the driver's; ports are synchronous, so no offline check pre-empts a
+  blocked resolve, open or read; internal deadline and pin outcomes can collapse into generic
+  `ConnectFailed`/`FetchError` at the driver and pipeline. A trusted, deadline-aware native composition with
+  typed failure outcomes remains a precondition for any live enablement.
