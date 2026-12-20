@@ -148,6 +148,24 @@ bool resolver_scenarios(const std::string& s) {
         return p.check_fresh(pin) == PinVerdict::ClockFault &&
                p.check_fresh(AddressPin{}) == PinVerdict::InvalidPolicy;
     }
+    if (s == "fresh_at_is_pure_and_judges_the_supplied_timestamp") {
+        // CP8-R1: check_fresh_at never samples the clock; it decides on the timestamp it is given (inclusive bound).
+        struct CountingClock final : IMonotonicClock {
+            mutable unsigned reads = 0; std::uint64_t now = 0;
+            std::uint64_t now_ms() const override { ++reads; return now; }
+        };
+        CountingClock c; c.now = t0; ScriptedResolver r; r.script = {{"8.8.8.8"}};
+        PinPolicy tight; tight.max_age_ms = 100;
+        AddressPinner p(c, r, tight); AddressPin pin;
+        if (p.pin(url_a, pin) != PinVerdict::Pinned) return false;
+        const unsigned before = c.reads;
+        c.now = t0 + 100000;                                        // the clock says "very late" ...
+        const bool at_edge = p.check_fresh_at(pin, t0 + 100) == PinVerdict::Pinned;   // ... the supplied stamp decides
+        const bool over = p.check_fresh_at(pin, t0 + 101) == PinVerdict::Stale;
+        const bool back = p.check_fresh_at(pin, t0 - 1) == PinVerdict::ClockFault;
+        const bool invalid = p.check_fresh_at(AddressPin{}, t0) == PinVerdict::InvalidPolicy;
+        return at_edge && over && back && invalid && c.reads == before;
+    }
     if (s == "peer_must_equal_pin") {
         ManualClock c(t0); ScriptedResolver r; r.script = {{"8.8.8.8", "8.8.4.4"}};
         AddressPinner p(c, r); AddressPin pin;
