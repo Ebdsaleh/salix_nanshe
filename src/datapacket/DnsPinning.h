@@ -96,6 +96,11 @@ public:
     PinVerdict revalidate(const AddressPin& pin);
     // Call immediately before dialing: Pinned if fresh, Stale or ClockFault otherwise.
     PinVerdict check_fresh(const AddressPin& pin);
+    // Pure freshness decision against a caller-supplied monotonic timestamp (no clock sample, no
+    // state). A caller that authorises a dial from ONE final timestamp uses this so freshness,
+    // deadlines and the recorded dial time are all judged at the same instant. Pinned at
+    // age == max_age_ms (inclusive); Stale beyond it; ClockFault if `now` precedes the resolution.
+    PinVerdict check_fresh_at(const AddressPin& pin, std::uint64_t now) const noexcept;
     PinVerdict check_peer(const AddressPin& pin, const std::string& connected) const noexcept;
 private:
     bool tick(std::uint64_t& now);

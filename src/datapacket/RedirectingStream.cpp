@@ -82,9 +82,12 @@ bool RedirectingStream::run(const ManifestItem& item, StreamConnected& info) {
         pin_verdict_ = pinner_.pin(url, pin);          // fresh resolution for EVERY hop
         if (pin_verdict_ != PinVerdict::Pinned) return fail(RedirectFailure::PinFailed);
         if (cancelled_.load()) return fail(RedirectFailure::Cancelled);
-        pin_verdict_ = pinner_.check_fresh(pin);
-        if (pin_verdict_ != PinVerdict::Pinned) return fail(RedirectFailure::PinFailed);
+        // ONE authoritative final timestamp authorises the dial. The global deadline, the hop window, DNS
+        // freshness and the recorded dial time are all judged at this same sample (ordered subtraction,
+        // inclusive equality); nothing re-samples the clock between the decision and the open.
         if (!tick()) return fail(RedirectFailure::ClockFault);
+        pin_verdict_ = pinner_.check_fresh_at(pin, now);   // freshness at the dial timestamp, not at an earlier read
+        if (pin_verdict_ != PinVerdict::Pinned) return fail(RedirectFailure::PinFailed);
         // The deadline and the hop window include resolution time; nothing is dialed once either has passed.
         if (now - start > limits_.total_timeout_ms ||
             now - hop_start > limits_.connect_timeout_ms) return fail(RedirectFailure::TimedOut);

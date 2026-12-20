@@ -68,7 +68,14 @@ PinVerdict AddressPinner::check_fresh(const AddressPin& pin) {
     if (!pin.valid() || policy_.max_age_ms == 0 || policy_.max_age_ms > MaxResolutionAgeMs)
         return PinVerdict::InvalidPolicy;
     std::uint64_t now = 0;
-    if (!tick(now) || now < pin.resolved_at_ms()) return PinVerdict::ClockFault;
+    if (!tick(now)) return PinVerdict::ClockFault;
+    return check_fresh_at(pin, now);
+}
+
+PinVerdict AddressPinner::check_fresh_at(const AddressPin& pin, std::uint64_t now) const noexcept {
+    if (!pin.valid() || policy_.max_age_ms == 0 || policy_.max_age_ms > MaxResolutionAgeMs)
+        return PinVerdict::InvalidPolicy;
+    if (now < pin.resolved_at_ms()) return PinVerdict::ClockFault;
     return now - pin.resolved_at_ms() > policy_.max_age_ms ? PinVerdict::Stale
                                                             : PinVerdict::Pinned;
 }
