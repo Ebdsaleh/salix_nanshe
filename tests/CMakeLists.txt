@@ -715,6 +715,9 @@ set(NANSHE_REDIRECT_SCENARIOS
     walk_clock_regression_at_each_boundary_refused
     policy_resolved_target_is_canonical_fixed_point_bounded_exhaustive
     walk_cancel_is_observed_before_the_clock_at_the_top_of_a_hop
+    walk_dns_pin_is_fresh_at_the_final_pre_dial_timestamp_swept
+    walk_dns_pin_expiring_on_the_read_that_authorises_the_dial_is_refused
+    e2e_stale_pin_at_the_final_timestamp_yields_no_open_and_no_signed_evidence
     walk_dial_count_is_exactly_redirect_limit_plus_one
     walk_connect_timeout_per_hop
     walk_slow_resolution_makes_pin_stale

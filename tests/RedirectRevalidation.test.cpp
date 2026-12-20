@@ -624,6 +624,82 @@ std::vector<Case> walk_cases() { return {
         StreamConnected info2; const ManifestItem item2{7, A, "text/plain", "research", 1024};
         const bool ok2 = s2.connect(item2, info2); s2.close();
         return !ok2 && s2.failure() == RedirectFailure::ClockFault && q.tr.opens == 0; }},
+    // ---- CP8-R1 / NSH-SEC-001: DNS freshness is judged at the one final pre-dial timestamp ----
+    {"walk_dns_pin_is_fresh_at_the_final_pre_dial_timestamp_swept", [] {
+        // Wide connect/total windows (30 s / 120 s) so only freshness (10 s) can refuse. The jump is placed at
+        // the k-th clock read after the n-th resolution, for every k and a boundary-focused set of jumps.
+        auto limits = [](Rig& r) { r.limits.connect_timeout_ms = 30000; r.limits.total_timeout_ms = 120000; };
+        const std::uint64_t jumps[] = {0, 1, 5000, 9999, 10000, 10001, 12000, 20000};
+        unsigned refused_stale = 0;
+        for (unsigned n = 1; n <= 2; ++n)
+            for (unsigned k = 1; k <= 5; ++k)
+                for (std::uint64_t j : jumps) {
+                    Rig r; Rig::two_hop(r); limits(r);
+                    JumpClock jc(r.clock, r.res, n, k, j);
+                    AgeProbe probe(r.tr, jc);
+                    RedirectingStream s(jc, r.res, probe, r.cancel, r.limits);
+                    StreamConnected info; const ManifestItem item{7, A, "text/plain", "research", 1024};
+                    const bool ok = s.connect(item, info); s.close();
+                    for (std::uint64_t age : probe.age_at_open) if (age > MaxResolutionAgeMs) return false;   // never dial a stale pin
+                    if (r.tr.opens != r.tr.closes) return false;
+                    if (j <= MaxResolutionAgeMs && !ok) return false;                       // inclusive bound: age == 10000 dials
+                    if (!ok && j > MaxResolutionAgeMs) {
+                        if (s.failure() != RedirectFailure::PinFailed || s.pin_verdict() != PinVerdict::Stale) return false;
+                        if (!info.hops.empty() || r.tr.opens != n - 1) return false;        // hop n never dialed; nothing retained
+                        ++refused_stale;
+                    }
+                }
+        return refused_stale >= 4; }},
+    {"walk_dns_pin_expiring_on_the_read_that_authorises_the_dial_is_refused", [] {
+        // Aim the jump at exactly the read that immediately precedes each dial (learned from a clean run).
+        for (unsigned n = 1; n <= 2; ++n) {
+            unsigned gate = 0;
+            {   Rig r; Rig::two_hop(r); r.limits.connect_timeout_ms = 30000; r.limits.total_timeout_ms = 120000;
+                JumpClock jc(r.clock, r.res, n, 0, 0); AgeProbe probe(r.tr, jc);
+                RedirectingStream s(jc, r.res, probe, r.cancel, r.limits);
+                StreamConnected info; const ManifestItem item{7, A, "text/plain", "research", 1024};
+                if (!s.connect(item, info)) return false;
+                s.close();
+                if (probe.reads_at_open.size() != 2) return false;
+                gate = probe.reads_at_open[n - 1];
+            }
+            for (std::uint64_t j : {std::uint64_t{10000}, std::uint64_t{10001}}) {
+                Rig r; Rig::two_hop(r); r.limits.connect_timeout_ms = 30000; r.limits.total_timeout_ms = 120000;
+                JumpClock jc(r.clock, r.res, n, gate, j); AgeProbe probe(r.tr, jc);
+                RedirectingStream s(jc, r.res, probe, r.cancel, r.limits);
+                StreamConnected info; const ManifestItem item{7, A, "text/plain", "research", 1024};
+                const bool ok = s.connect(item, info); s.close();
+                if (j == 10000) {                               // equality dials, and the recorded dial time is that sample
+                    if (!ok || r.tr.opens != 2 || info.hops.empty()) return false;
+                    if (info.hops[n - 1].dialed_at_ms - info.hops[n - 1].resolved_at_ms != 10000) return false;
+                } else {                                         // one past: typed refusal, no open for this hop, no evidence
+                    if (ok || s.failure() != RedirectFailure::PinFailed || s.pin_verdict() != PinVerdict::Stale) return false;
+                    if (r.tr.opens != n - 1 || r.tr.opens != r.tr.closes || !info.hops.empty()) return false;
+                }
+            }
+        }
+        return true; }},
+    {"e2e_stale_pin_at_the_final_timestamp_yields_no_open_and_no_signed_evidence", [] {
+        unsigned gate = 0;
+        {   Rig r; Rig::two_hop(r); r.limits.connect_timeout_ms = 30000; r.limits.total_timeout_ms = 120000;
+            JumpClock jc(r.clock, r.res, 1, 0, 0); AgeProbe probe(r.tr, jc);
+            RedirectingStream s(jc, r.res, probe, r.cancel, r.limits);
+            BoundedFetchDriver driver(jc, r.signer, r.limits, 256);
+            FetchEvidence ev;
+            if (fetch_direct(r, driver, s, ev) != FetchOutcome::Ok || !ev.attested || probe.reads_at_open.empty()) return false;
+            gate = probe.reads_at_open[0];
+        }
+        for (std::uint64_t j : {std::uint64_t{10000}, std::uint64_t{10001}}) {
+            Rig r; Rig::two_hop(r); r.limits.connect_timeout_ms = 30000; r.limits.total_timeout_ms = 120000;
+            JumpClock jc(r.clock, r.res, 1, gate, j); AgeProbe probe(r.tr, jc);
+            RedirectingStream s(jc, r.res, probe, r.cancel, r.limits);
+            BoundedFetchDriver driver(jc, r.signer, r.limits, 256);
+            FetchEvidence ev;
+            const FetchOutcome o = fetch_direct(r, driver, s, ev);
+            if (j == 10000) { if (o != FetchOutcome::Ok || !ev.attested) return false; }
+            else if (o == FetchOutcome::Ok || ev.attested || r.tr.opens != 0 || r.tr.closes != 0 || !probe.age_at_open.empty()) return false;
+        }
+        return true; }},
     {"walk_dial_count_is_exactly_redirect_limit_plus_one", [] {
         // For every valid limit, a long straight chain is dialed exactly limit+1 times, never more.
         for (unsigned mr = 0; mr <= MaxRedirectsCeiling; ++mr) {

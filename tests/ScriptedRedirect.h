@@ -270,6 +270,39 @@ struct RaceClock final : IMonotonicClock {
         return base.now;
     }
 };
+// CP8-R1: a clock that jumps forward by `jump` ms on the k-th read after the n-th resolver call, and records
+// how old the DNS resolution is on the last clock read before each transport open. The jump position is
+// expressed relative to the resolution, so a test can aim it at the read that authorises a dial without
+// depending on how many other reads the walker makes.
+struct JumpClock final : IMonotonicClock {
+    ManualClock& base; const HostResolver& res;
+    unsigned hop_n, at_read; std::uint64_t jump;
+    mutable std::size_t seen_asks = 0; mutable unsigned reads_since = 0;
+    mutable std::uint64_t last = 0; mutable std::vector<std::uint64_t> resolved_at;
+    JumpClock(ManualClock& b, const HostResolver& r, unsigned n, unsigned k, std::uint64_t j)
+        : base(b), res(r), hop_n(n), at_read(k), jump(j) {}
+    std::uint64_t now_ms() const override {
+        if (res.asked.size() > seen_asks) { seen_asks = res.asked.size(); resolved_at.push_back(last); reads_since = 0; }
+        ++reads_since;
+        if (seen_asks == hop_n && reads_since == at_read) base.now += jump;
+        last = base.now;
+        return last;
+    }
+};
+// Records, for each open, the age of the DNS resolution at the last clock read before that open, and the
+// number of clock reads since the resolution (so a clean run reveals which read authorises the dial).
+struct AgeProbe final : IHopTransport {
+    ScriptedHopTransport& in; const JumpClock& jc;
+    std::vector<std::uint64_t> age_at_open; std::vector<unsigned> reads_at_open;
+    AgeProbe(ScriptedHopTransport& t, const JumpClock& c) : in(t), jc(c) {}
+    bool open(const HopDial& d, HopResponse& r) override {
+        age_at_open.push_back(jc.last - jc.resolved_at.back()); reads_at_open.push_back(jc.reads_since);
+        return in.open(d, r);
+    }
+    StreamRead read(std::uint8_t* b, std::size_t n) override { return in.read(b, n); }
+    void close() override { in.close(); }
+};
+
 // Walks with the cancel flag raised at clock read k. True when no connection was opened
 // after the flag was set (the property the dial gate must guarantee).
 inline bool no_dial_after_cancel(unsigned k, unsigned& total_reads, bool& flag_was_set) {
