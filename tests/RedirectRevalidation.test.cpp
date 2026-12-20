@@ -429,12 +429,57 @@ std::vector<Case> walk_cases() { return {
         }
         return true; }},
     {"e2e_stricter_walker_than_driver_is_admitted", [] {
-        Rig r; Rig::two_hop(r);
-        RestrictedFetchLimits walker = r.limits; walker.max_redirects = 1; walker.connect_timeout_ms = 8000; walker.total_timeout_ms = 20000;
-        RedirectingStream stream(r.clock, r.res, r.tr, r.cancel, walker);
-        BoundedFetchDriver driver(r.clock, r.signer, r.limits, 256);
-        FetchEvidence ev;
-        return fetch_direct(r, driver, stream, ev) == FetchOutcome::Ok && ev.attested; }},
+        // The walker is stricter than the driver (driver: 4 redirects / 10 s hop / 30 s total). Admission must not
+        // loosen it: the walker's own limits decide the refusal point; a default walker admits the same worlds.
+        auto chain = [](Rig& r) {                           // A -> B -> C (final): two redirects, three dials
+            Rig::two_hop(r); r.redirect(A, B); r.redirect(B, C); r.final(C); };
+        auto walker_of = [](Rig& r, unsigned mr, std::uint64_t conn, std::uint64_t total) {
+            RestrictedFetchLimits w = r.limits; w.max_redirects = mr; w.connect_timeout_ms = conn; w.total_timeout_ms = total; return w; };
+        {   // (1) admitted: one redirect fits the stricter walker; two hops signed, nothing extra dialed
+            Rig r; Rig::two_hop(r);
+            RedirectingStream stream(r.clock, r.res, r.tr, r.cancel, walker_of(r, 1, 8000, 20000));
+            BoundedFetchDriver driver(r.clock, r.signer, r.limits, 256);
+            FetchEvidence ev;
+            if (fetch_direct(r, driver, stream, ev) != FetchOutcome::Ok || !ev.attested) return false;
+            if (r.tr.opens != 2 || r.tr.opens != r.tr.closes) return false;
+        }
+        {   // (2) stricter redirect limit is the effective one: the third dial never happens (driver alone allows it)
+            Rig r; chain(r);
+            RedirectingStream stream(r.clock, r.res, r.tr, r.cancel, walker_of(r, 1, 8000, 20000));
+            BoundedFetchDriver driver(r.clock, r.signer, r.limits, 256);
+            FetchEvidence ev;
+            const FetchOutcome o = fetch_direct(r, driver, stream, ev);
+            if (o == FetchOutcome::Ok || ev.attested || stream.failure() != RedirectFailure::TooManyHops) return false;
+            if (r.tr.opens != 2 || r.tr.opens != r.tr.closes || r.res.asked.size() != 2) return false;   // C never resolved or dialed
+            Rig q; chain(q);                                // same world, default walker: all three hops are admitted
+            RedirectingStream open_stream(q.clock, q.res, q.tr, q.cancel, q.limits);
+            BoundedFetchDriver qd(q.clock, q.signer, q.limits, 256);
+            FetchEvidence qe;
+            if (fetch_direct(q, qd, open_stream, qe) != FetchOutcome::Ok || !qe.attested || q.tr.opens != 3) return false;
+        }
+        {   // (3) stricter hop window: exactly 8000 ms passes, 8001 ms is refused (driver would accept up to 10000)
+            for (std::uint64_t d : {std::uint64_t{8000}, std::uint64_t{8001}}) {
+                Rig r; Rig::two_hop(r); r.tr.hops[A].delay_ms = d;
+                RedirectingStream stream(r.clock, r.res, r.tr, r.cancel, walker_of(r, 1, 8000, 20000));
+                BoundedFetchDriver driver(r.clock, r.signer, r.limits, 256);
+                FetchEvidence ev;
+                const FetchOutcome o = fetch_direct(r, driver, stream, ev);
+                if (d == 8000) { if (o != FetchOutcome::Ok || !ev.attested) return false; }
+                else if (o == FetchOutcome::Ok || ev.attested || stream.failure() != RedirectFailure::TimedOut ||
+                         r.tr.opens != 1 || r.tr.opens != r.tr.closes) return false;     // refused right after the first dial
+            }
+        }
+        {   // (4) stricter total: three hops of 7000 ms each reach 21000 > 20000 (driver would accept up to 30000)
+            Rig r; chain(r);
+            for (const auto* u : {&A, &B, &C}) r.tr.hops[*u].delay_ms = 7000;
+            RedirectingStream stream(r.clock, r.res, r.tr, r.cancel, walker_of(r, 4, 8000, 20000));
+            BoundedFetchDriver driver(r.clock, r.signer, r.limits, 256);
+            FetchEvidence ev;
+            const FetchOutcome o = fetch_direct(r, driver, stream, ev);
+            if (o == FetchOutcome::Ok || ev.attested || stream.failure() != RedirectFailure::TimedOut) return false;
+            if (r.tr.opens != 3 || r.tr.opens != r.tr.closes) return false;               // refused after the third dial, before signing
+        }
+        return true; }},
     {"e2e_unreporting_multi_hop_stream_refused_single_hop_allowed", [] {
         struct Silent final : IConnectionStream {            // forwards, but never reports limits
             IConnectionStream& in; explicit Silent(IConnectionStream& s) : in(s) {}
@@ -569,12 +614,38 @@ std::vector<Case> walk_cases() { return {
         return true; }},
 
     {"walk_clock_near_uint64_max_does_not_wrap", [] {
-        Rig r; Rig::two_hop(r); r.clock.now = ~std::uint64_t{0} - 100000;
-        r.tr.hops[A].delay_ms = 100; r.tr.hops[B].delay_ms = 100;
-        if (!r.walk().ok) return false;
-        Rig q; Rig::two_hop(q); q.clock.now = ~std::uint64_t{0} - 50; q.tr.hops[A].delay_ms = 100;   // would wrap past 2^64
-        const Walk w = q.walk();
-        return !w.ok && q.tr.opens == q.tr.closes; }},
+        const std::uint64_t Max = ~std::uint64_t{0};
+        {   // far from the top: both dials succeed and the recorded dial times are exactly start and start + delay
+            Rig r; Rig::two_hop(r); r.clock.now = Max - 100000;
+            r.tr.hops[A].delay_ms = 100; r.tr.hops[B].delay_ms = 100;
+            const Walk w = r.walk();
+            if (!w.ok || w.info.hops.size() != 2 || w.info.hops[0].dialed_at_ms != Max - 100000 ||
+                w.info.hops[1].dialed_at_ms != Max - 100000 + 100) return false;
+        }
+        {   // landing exactly on the maximum value is legal (no wrap): the second hop is still resolved and dialed
+            Rig r; Rig::two_hop(r); r.clock.now = Max - 50; r.tr.hops[A].delay_ms = 50;
+            const Walk w = r.walk();
+            if (!w.ok || w.info.hops.size() != 2 || w.info.hops[1].dialed_at_ms != Max) return false;
+        }
+        {   // already at the maximum with no advance: nothing may overflow an interval or a deadline
+            Rig r; Rig::two_hop(r); r.clock.now = Max;
+            if (!r.walk().ok) return false;
+        }
+        {   // one millisecond past the maximum wraps to 0: a clock regression, refused at the sample after the first
+            // dial. The first dial happened (the clock was valid when it was authorised); the second hop was never
+            // resolved or dialed, nothing was retained, and the transport is closed.
+            Rig r; Rig::two_hop(r); r.clock.now = Max - 50; r.tr.hops[A].delay_ms = 51;
+            const Walk w = r.walk();
+            if (w.ok || w.failure != RedirectFailure::ClockFault) return false;
+            if (r.tr.opens != 1 || r.tr.closes != 1 || r.res.asked.size() != 1 || !w.info.hops.empty()) return false;
+        }
+        {   // a deadline must be an interval, never start + limit (which would wrap near the top): at Max - 50 the
+            // first dial must be authorised, and the failure must be the clock fault, not a spurious timeout
+            Rig r; Rig::two_hop(r); r.clock.now = Max - 50; r.tr.hops[A].delay_ms = 100;
+            const Walk w = r.walk();
+            if (w.ok || w.failure != RedirectFailure::ClockFault || r.tr.opens != 1 || r.tr.opens != r.tr.closes) return false;
+        }
+        return true; }},
     {"walk_clock_regression_at_each_boundary_refused", [] {
         for (int v = 0; v < 2; ++v) {
             Rig r; Rig::two_hop(r);
