@@ -12,6 +12,11 @@
 #include <platform/windows/NansheCheckpointStore.h>
 #include <platform/windows/NansheGithubRead.h>
 #include <platform/windows/NansheWebResearch.h>
+#if NANSHE_ONLINE_RESEARCH
+// M01 (opt-in, NANSHE_ENABLE_NET=ON): `/web` goes through the Salix DataPacket reading lane.
+#include <atomic>
+#include <cli/TopicLookup.h>
+#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -763,11 +768,22 @@ int wmain(int argc, wchar_t** argv) {
                     question=command.fields[5];
                 } else if(command.type==OperatorTool::Web) {
                     actual_mode="web";
+#if NANSHE_ONLINE_RESEARCH
+                    // Explicit operator command: search + top article via DPM1 -> attested
+                    // fetch -> DPR1 -> SDP1 PassiveText; same <=700-byte evidence contract.
+                    static nanshe::cli::TopicLookup datapacket_web;
+                    static const std::atomic<bool> web_not_cancelled{false};
+                    auto r=datapacket_web.lookup(command.fields[0],web_not_cancelled);
+                    if(r.status!=0)
+                        std::cerr<<"[Nanshe] DataPacket web lookup refused: "<<r.failure<<"\n";
+                    status=r.status;evidence=std::move(r.source_text);
+#else
                     std::wstring topic;
                     if(to_wide(command.fields[0],topic)) {
                         auto r=nanshe::platform::windows::lookup_wikipedia(topic);
                         status=r.status;evidence=std::move(r.source_text);
                     }
+#endif
                     question="What is "+command.fields[0]+"?";
                 }
                 if(status!=0||!compose_grounded_prompt(
