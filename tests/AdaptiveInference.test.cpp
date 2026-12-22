@@ -282,6 +282,12 @@ std::vector<Case> cases() { return {
         ConversationHistory h({4, 1024, 4096});
         return ex && p.size() <= 1024 && fences == 2 && p.find("\n```\n[reply excerpted for context: first ") != std::string::npos &&
                h.append_user("q") && h.append_assistant(p); }},
+    {"cp08_legacy_plan_reports_budget", [] {
+        TurnPlan p = legacy_plan(40, 2048, 65536);
+        p.intent = TaskIntent::Code;
+        const std::string d = describe_plan(p);
+        return p.legacy && p.total_tokens == 128 && d.find("plan intent=code budget=legacy admitted=yes") == 0 &&
+               describe_plan(plan_turn(PlanInput{}, PlannerPolicy{})).find("budget=legacy") == std::string::npos; }},
     {"cp08_context_note", [] {
         GenerationResult r; r.context_pairs_omitted = 2;
         GenerationResult none;

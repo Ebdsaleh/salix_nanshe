@@ -71,8 +71,10 @@ nanshe::core::GenerationResult GraniteConversationEngine::generate(
             return p;
         };
     } else {
-        request.planner = [&plan_text](std::uint32_t prompt, std::uint32_t runtime, std::uint32_t) {
-            const TurnPlan p = legacy_plan(prompt, runtime, 65536);
+        const TaskIntent turn_intent = options.intent;
+        request.planner = [&plan_text, turn_intent](std::uint32_t prompt, std::uint32_t runtime, std::uint32_t) {
+            TurnPlan p = legacy_plan(prompt, runtime, 65536);
+            p.intent = turn_intent;   // reported so plan and status agree; the budget stays 128
             if (p.admitted) plan_text = describe_plan(p);
             return p;
         };

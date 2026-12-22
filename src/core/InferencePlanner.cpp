@@ -66,6 +66,7 @@ TurnPlan plan_turn(const PlanInput& in, const PlannerPolicy& policy) noexcept {
 TurnPlan legacy_plan(std::uint32_t input_tokens, std::uint32_t runtime_context, std::uint64_t max_body_bytes) noexcept {
     TurnPlan p;
     p.intent = TaskIntent::QuickChat;
+    p.legacy = true;
     p.input_tokens = input_tokens;
     p.context_tokens = runtime_context;
     if (runtime_context == 0 || static_cast<std::uint64_t>(input_tokens) + 128 >= runtime_context) {
@@ -134,7 +135,9 @@ TaskIntent classify_intent(std::string_view text, std::optional<TaskIntent> hint
 
 std::string describe_plan(const TurnPlan& p) {
     std::ostringstream o;
-    o << "plan intent=" << intent_name(p.intent) << " admitted=" << (p.admitted ? "yes" : "no");
+    o << "plan intent=" << intent_name(p.intent);
+    if (p.legacy) o << " budget=legacy";
+    o << " admitted=" << (p.admitted ? "yes" : "no");
     if (!p.admitted) { o << " failure=" << static_cast<int>(p.failure); return o.str(); }
     o << " input_tokens=" << p.input_tokens << " context=" << p.context_tokens << " guard=" << p.guard_tokens
       << " available=" << p.available_tokens << " first=" << p.first_tokens << " step=" << p.step_tokens

@@ -50,6 +50,7 @@ struct TurnPlan {
     std::uint32_t input_tokens = 0, context_tokens = 0, guard_tokens = 0, available_tokens = 0;
     std::uint32_t first_tokens = 0, step_tokens = 0, total_tokens = 0, max_continuations = 0;
     std::uint64_t max_body_bytes = 0, deadline_ms = 0;
+    bool legacy = false;   // fixed historical budget: intent is reported, never used for sizing
     ContinuationPlan continuation() const noexcept { return {first_tokens, step_tokens, max_continuations}; }
     TurnLimits limits() const noexcept { return {total_tokens, max_body_bytes, deadline_ms}; }
 };

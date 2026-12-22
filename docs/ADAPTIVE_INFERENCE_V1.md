@@ -37,6 +37,7 @@ below is DOT's **unvalidated candidate** starting values, not measured device be
 |---|---|---|
 | History no longer starves the answer | In adaptive mode, the engine plans every history window on real tokens, before any KV change. It runs the largest window whose plan reaches the intent's grant (Code 768). It leaves older complete exchanges out of **this turn's prompt only**: the newest user turn is always kept and stored history is unchanged. The result reports `context_pairs_omitted=N`. The CLI and chat-tools print a one-line note. Legacy budget behaviour is unchanged. | `Llama_Engine::prepare_formatted` / `run_prepared`, Granite and Qwen history loops |
 | No false "structure not verified" | For a Code request, a prose answer (an explanation, a refusal) is `not-applicable`, so a model-EOG reply is Completed. Unfenced C-family code gets the same lexical check as a fenced block, and a fragment too short to judge stays `not-run`. C++14 digit separators (`1'000'000`) are no longer read as character literals. | `assess_structure` |
+| Plan and status agree | A legacy-budget turn's plan line now names the turn's own intent and says `budget=legacy` (it used to read `intent=quick-chat` while the status said `intent=code`). The 128-token budget itself is unchanged. | `legacy_plan`, `describe_plan` |
 | Replay excerpts stay well-formed | An excerpt that would end inside a code fence closes the fence before the `[reply excerpted …]` marker, and prefers a line boundary. It stays within the 1,024-byte replay limit. | `replay_projection` |
 | NSH1 pipe budget | The answer budget is the 16,384-byte store minus the verified-source footer and a 192-byte marker reserve. A complete answer is therefore never cut just to fit; one that reaches the limit stops `output-bytes` and is marked. | `NansheModelPipeMain.cpp` |
 | Plain conversation is adaptive | `nanshe.bat model-conversation` (the plain interactive console) is a real user path. Owner ERIDU evidence at `5c78424` shows it still used the fixed 128-token plan. It now uses the adaptive budget, typed status and Ctrl+C cancel, like chat-tools. Scripted replay/smoke and one-shot grounded modes keep the legacy budget. `NANSHE_BUDGET=legacy` is the rollback. | `NansheModelConversationMain.cpp` |
@@ -62,8 +63,8 @@ real stop reason and counts. The VCCC store/render layers need the separate cons
 ## Validation status
 
 - **VERIFIED (Linux, GCC 13.3):**
-  - `nanshe.adaptive.*` portable gate: 58 registered tests (A01, A02, A03, A04, A05 portable, A06/A07
-    mocked, A08, A10, A11 lease, A12 fixture, checkpoint 07 worker rows, four new CP08 rows), plus the unchanged existing
+  - `nanshe.adaptive.*` portable gate: 59 registered tests (A01, A02, A03, A04, A05 portable, A06/A07
+    mocked, A08, A10, A11 lease, A12 fixture, checkpoint 07 worker rows, five new CP08 rows), plus the unchanged existing
     suites;
   - `-Werror` on the new libraries.
 - **VERIFIED (owner ERIDU evidence, checkpoint 07 at `5c78424`):** Windows x64 Debug CPU MSVC
