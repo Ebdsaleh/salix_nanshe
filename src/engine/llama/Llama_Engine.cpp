@@ -2,6 +2,7 @@
 #include <engine/llama/Llama_Engine.h>
 #include <engine/llama/Granite33TextChat.h>
 #include <core/GenerationTurn.h>
+#include <optional>
 #include <llama.h>
 #include <ggml-backend.h>
 // OpenBSD's pre-existing nanshe-d directly compiles this translation unit.
@@ -328,19 +329,24 @@ std::string Llama_Engine::predict_impl(const std::string& input, bool parse_spec
     return legacy_text(generate_formatted(input, parse_special, legacy_request()));
 }
 
-EngineTurn Llama_Engine::generate_formatted(const std::string& input, bool parse_special,
-                                            const TypedTurnRequest& request) {
+// Phase 1 (no KV mutation): tokenize the exact formatted prompt and run the planner on the
+// ACTUAL token count. Used per history window so the window can be chosen for output room.
+struct Llama_Engine::PreparedTurn {
+    bool admitted = false;
+    EngineTurn refusal;
+    std::vector<llama_token> tokens;
+    nanshe::core::TurnPlan plan;
+    std::uint32_t n_ctx = 0;
+};
+
+Llama_Engine::PreparedTurn Llama_Engine::prepare_formatted(const std::string& input, bool parse_special,
+                                                           const TypedTurnRequest& request) {
     using namespace nanshe::core;
-    const SteadyMonoClock clock;
-    const std::uint64_t started = clock.now_ms();
-    pimpl->generated_tokens = 0;
-    pimpl->generation_seconds = 0.0;
+    PreparedTurn prepared;
     const BackendKind backend = backend_kind();
     auto record = [&](EngineTurn t) {
-        t.result.timings.total_ms = clock.now_ms() - started;
-        pimpl->last_result = t.result;
-        pimpl->has_last_result = true;
-        return t;
+        prepared.refusal = std::move(t);
+        return std::move(prepared);
     };
     if (!pimpl->context || !pimpl->vocab || !request.planner)
         return record(refused_turn("Error: Engine not ready.", InferenceFailureCode::ModelUnavailable,
@@ -381,6 +387,38 @@ EngineTurn Llama_Engine::generate_formatted(const std::string& input, bool parse
                                    plan.failure == InferenceFailureCode::None ? InferenceFailureCode::InvalidInput : plan.failure,
                                    plan.diagnostic, request.intent, backend));
     }
+    prepared.admitted = true;
+    prepared.tokens = std::move(tokens);
+    prepared.plan = plan;
+    prepared.n_ctx = n_ctx;
+    return prepared;
+}
+
+EngineTurn Llama_Engine::generate_formatted(const std::string& input, bool parse_special,
+                                            const TypedTurnRequest& request) {
+    PreparedTurn prepared = prepare_formatted(input, parse_special, request);
+    return run_prepared(prepared, request);
+}
+
+// Phase 2: prefill + the portable GenerationTurn loop for an admitted prepared turn.
+EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnRequest& request) {
+    using namespace nanshe::core;
+    const SteadyMonoClock clock;
+    const std::uint64_t started = clock.now_ms();
+    pimpl->generated_tokens = 0;
+    pimpl->generation_seconds = 0.0;
+    const BackendKind backend = backend_kind();
+    auto record = [&](EngineTurn t) {
+        t.result.timings.total_ms = clock.now_ms() - started;
+        pimpl->last_result = t.result;
+        pimpl->has_last_result = true;
+        return t;
+    };
+    if (!prepared.admitted) return record(std::move(prepared.refusal));
+    const std::vector<llama_token>& tokens = prepared.tokens;
+    const auto count = static_cast<int32_t>(tokens.size());
+    const auto n_ctx = prepared.n_ctx;
+    const TurnPlan& plan = prepared.plan;
 
     // No history or KV state is shared across separate requests.
     llama_memory_clear(llama_get_memory(pimpl->context), true);
@@ -428,6 +466,7 @@ EngineTurn Llama_Engine::generate_formatted(const std::string& input, bool parse
     EngineTurn out;
     out.result = run_generation_turn(turn, plan.continuation(), request.intent, backend, request.cancel, request.pressure);
     out.result.timings.prefill_ms = prefill_done - started;
+    out.result.plan = describe_plan(plan);
     if (out.result.stop == StopReason::DecodeError)
         out.legacy_error = port.sample_failed ? "Error: Invalid token sampled." : "Error: Cannot decode next token.";
     else if (out.result.stop == StopReason::OutputBytes)
@@ -522,8 +561,11 @@ EngineTurn Llama_Engine::generate_granite_history(
     if (turns.empty() || turns.back().role != Role::User)
         return refuse("Error: Pending user turn required.", InferenceFailureCode::InvalidInput, DiagnosticCode::BadInput);
 
-    // Retry a token-overflowing prompt with oldest complete pairs removed.
-    // The newest pending user is never removed. Actual history is unchanged.
+    // Retry a token-overflowing prompt with oldest complete pairs removed, and (adaptive) keep
+    // removing them while replayed history starves the answer of output room. The newest
+    // pending user is never removed. Actual history is unchanged.
+    std::optional<PreparedTurn> best;
+    std::uint32_t best_omitted = 0;
     for (std::size_t begin = 0; begin < turns.size(); begin += 2) {
         std::vector<nanshe::core::ConversationHistory::Message> window(
             turns.begin() + static_cast<std::ptrdiff_t>(begin), turns.end());
@@ -553,9 +595,24 @@ EngineTurn Llama_Engine::generate_granite_history(
         if (written != required || reference != formatted)
             return refuse("Error: Pinned Granite template encoding mismatch.", InferenceFailureCode::FormatRejected, DiagnosticCode::UnsupportedProfile);
 
-        EngineTurn answer = generate_formatted(formatted, true, request);
-        if (answer.result.outcome == nanshe::core::TurnOutcome::Refused &&
-            answer.result.failure == InferenceFailureCode::ContextLimit && window.size() >= 3) continue;
+        PreparedTurn prepared = prepare_formatted(formatted, true, request);
+        if (!prepared.admitted) {
+            if (prepared.refusal.result.failure == InferenceFailureCode::ContextLimit && window.size() >= 3) continue;
+            if (best) break;
+            return run_prepared(prepared, request);
+        }
+        const auto omitted = static_cast<std::uint32_t>(begin / 2);
+        const bool enough = request.desired_output_tokens == 0 ||
+                            prepared.plan.total_tokens >= request.desired_output_tokens;
+        if (!best || prepared.plan.total_tokens > best->plan.total_tokens) {
+            best = std::move(prepared);
+            best_omitted = omitted;
+        }
+        if (enough || window.size() < 3) break;
+    }
+    if (best) {
+        EngineTurn answer = run_prepared(*best, request);
+        answer.result.context_pairs_omitted = best_omitted;
         return answer;
     }
     return refuse("Error: Granite prompt cannot fit model context.", InferenceFailureCode::ContextLimit, DiagnosticCode::None);
@@ -594,6 +651,8 @@ EngineTurn Llama_Engine::generate_qwen4_history(
     const char* templ = llama_model_chat_template(pimpl->model,nullptr);
     if (!templ || !*templ)
         return refuse("Error: Qwen4 native chat template is unavailable.", InferenceFailureCode::FormatRejected, DiagnosticCode::UnsupportedProfile);
+    std::optional<PreparedTurn> best;
+    std::uint32_t best_omitted = 0;
     for (std::size_t begin = 0; begin < turns.size(); begin += 2) {
         std::vector<llama_chat_message> messages;
         messages.reserve(turns.size() - begin + 1);
@@ -620,6 +679,7 @@ EngineTurn Llama_Engine::generate_qwen4_history(
             return refuse("Error: Qwen4 native chat template is unavailable.", InferenceFailureCode::FormatRejected, DiagnosticCode::UnsupportedProfile);
         if (static_cast<std::size_t>(needed)>chat::MaxHistoryFormattedBytes) {
             if (turns.size()-begin>1) continue; // Remove only completed pairs.
+            if (best) break;
             return refuse("Error: Qwen4 prompt cannot fit model context.", InferenceFailureCode::ContextLimit, DiagnosticCode::None);
         }
         std::string formatted(static_cast<std::size_t>(needed),'\0');
@@ -627,9 +687,24 @@ EngineTurn Llama_Engine::generate_qwen4_history(
             templ,messages.data(),static_cast<int>(messages.size()),true,
             formatted.data(),needed)!=needed)
             return refuse("Error: Qwen4 native chat template is unavailable.", InferenceFailureCode::FormatRejected, DiagnosticCode::UnsupportedProfile);
-        EngineTurn answer=generate_formatted(formatted,true,request);
-        if (answer.result.outcome == nanshe::core::TurnOutcome::Refused &&
-            answer.result.failure == InferenceFailureCode::ContextLimit && turns.size()-begin>1) continue;
+        PreparedTurn prepared=prepare_formatted(formatted,true,request);
+        if (!prepared.admitted) {
+            if (prepared.refusal.result.failure == InferenceFailureCode::ContextLimit && turns.size()-begin>1) continue;
+            if (best) break;
+            return run_prepared(prepared, request);
+        }
+        const auto omitted = static_cast<std::uint32_t>(begin / 2);
+        const bool enough = request.desired_output_tokens == 0 ||
+                            prepared.plan.total_tokens >= request.desired_output_tokens;
+        if (!best || prepared.plan.total_tokens > best->plan.total_tokens) {
+            best = std::move(prepared);
+            best_omitted = omitted;
+        }
+        if (enough || turns.size()-begin<=1) break;
+    }
+    if (best) {
+        EngineTurn answer = run_prepared(*best, request);
+        answer.result.context_pairs_omitted = best_omitted;
         return answer;
     }
     return refuse("Error: Qwen4 prompt cannot fit model context.", InferenceFailureCode::ContextLimit, DiagnosticCode::None);

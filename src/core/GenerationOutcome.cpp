@@ -165,7 +165,12 @@ StructureCheck lex_check(std::string_view code, Lex mode) {
                 st = Raw; i = open;
             }
             else if (c == '"') st = Str;
-            else if (c == '\'' && mode != Lex::CLikeNoChar) st = Chr;
+            else if (c == '\'' && mode != Lex::CLikeNoChar &&
+                     !(i > 0 && std::isxdigit(static_cast<unsigned char>(code[i - 1])) &&
+                       std::isxdigit(static_cast<unsigned char>(n)) &&
+                       // C++14 digit separator (1'000'000, 0xFF'FF) vs a char literal ('a')
+                       (i < 2 || !(code[i - 2] == '\'' || code[i - 2] == '\\'))))
+                st = Chr;
             else if (c == '`' && mode == Lex::Template) st = Tpl;
             else if (c == '(' || c == '[' || c == '{') stack.push_back(c);
             else if (c == ')' || c == ']' || c == '}') {
@@ -186,6 +191,31 @@ StructureCheck lex_check(std::string_view code, Lex mode) {
     }
     if (st == Str || st == Chr || st == BlockComment || st == Tpl || st == Raw || !stack.empty()) return StructureCheck::Incomplete;
     return StructureCheck::Passed;
+}
+} // namespace
+
+namespace {
+// Unfenced C-family code shape. Conservative on purpose: prose replies to a code request
+// (an explanation, a refusal) are not code.
+struct CodeShape { std::size_t code_lines = 0, lines = 0; bool brace = false, include = false; };
+CodeShape unfenced_code_shape(std::string_view body) {
+    CodeShape sh;
+    std::size_t pos = 0;
+    while (pos < body.size()) {
+        std::size_t eol = body.find('\n', pos);
+        if (eol == std::string_view::npos) eol = body.size();
+        std::string_view line = body.substr(pos, eol - pos);
+        while (!line.empty() && (line.back() == ' ' || line.back() == '\t' || line.back() == '\r')) line.remove_suffix(1);
+        if (!line.empty()) {
+            ++sh.lines;
+            const char last = line.back();
+            if (last == ';' || last == '{' || last == '}') ++sh.code_lines;
+            if (line.find('{') != std::string_view::npos || line.find('}') != std::string_view::npos) sh.brace = true;
+            if (line.rfind("#include", 0) == 0) { sh.include = true; ++sh.code_lines; }
+        }
+        pos = eol + 1;
+    }
+    return sh;
 }
 } // namespace
 
@@ -222,7 +252,16 @@ StructureCheck assess_structure(std::string_view body, TaskIntent intent) noexce
             if (eol == std::string_view::npos) break;
             pos = eol + 1;
         }
-        if (!any_fence) return intent == TaskIntent::Code ? StructureCheck::NotRun : StructureCheck::NotApplicable;
+        if (!any_fence) {
+            if (intent != TaskIntent::Code) return StructureCheck::NotApplicable;
+            // A code request answered with unfenced C-family code gets the same lexical
+            // check; a prose answer (e.g. an explanation or a refusal) is not code.
+            const CodeShape sh = unfenced_code_shape(body);
+            if (sh.brace && sh.code_lines >= 3 && sh.code_lines * 3 >= sh.lines) return lex_check(body, Lex::CLike);
+            // Some code-like lines but too little to judge: generated code, structure unverified.
+            if (sh.brace || sh.include || sh.code_lines >= 2) return StructureCheck::NotRun;
+            return StructureCheck::NotApplicable;
+        }
         if (in_block) return worst == StructureCheck::Invalid ? StructureCheck::Invalid : StructureCheck::Incomplete;
         return worst;
     } catch (...) {
@@ -281,11 +320,29 @@ std::string replay_projection(std::string_view body, bool incomplete, std::size_
     const std::string probe = "\n[reply excerpted for context: first " + std::to_string(max_bytes) + " of " +
                               std::to_string(body.size()) + " bytes]";
     if (max_bytes < probe.size() + inc.size() + 16) return std::string();
-    const std::size_t keep = utf8_floor(body, max_bytes - probe.size() - inc.size());
+    // Reserve room to close a code fence the cut may leave open, so the next turn does not
+    // replay the model's own reply as an unterminated code block.
+    static constexpr std::string_view fence_close = "\n```";
+    std::size_t keep = utf8_floor(body, max_bytes - probe.size() - inc.size() - fence_close.size());
+    // Prefer cutting at a line boundary when one is reasonably close.
+    const std::size_t nl = body.rfind('\n', keep == 0 ? 0 : keep - 1);
+    if (nl != std::string_view::npos && nl > 0 && keep - nl < 160) keep = nl;
+    std::string out(body.substr(0, keep));
+    std::size_t fences = 0;
+    for (std::size_t pos = 0; pos <= out.size();) {
+        const std::size_t eol = out.find('\n', pos);
+        const std::string_view line = std::string_view(out).substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
+        std::size_t k = 0;
+        while (k < line.size() && k < 3 && line[k] == ' ') ++k;
+        if (line.compare(k, 3, "```") == 0 || line.compare(k, 3, "~~~") == 0) ++fences;
+        if (eol == std::string::npos) break;
+        pos = eol + 1;
+    }
+    if (fences % 2 == 1) out.append(fence_close);
     const std::string marker = "\n[reply excerpted for context: first " + std::to_string(keep) + " of " +
                                std::to_string(body.size()) + " bytes]";
     excerpted = true;
-    return std::string(body.substr(0, keep)) + marker + inc;
+    return out + marker + inc;
 }
 
 std::string describe_result(const GenerationResult& r) {
@@ -302,8 +359,15 @@ std::string describe_result(const GenerationResult& r) {
     if (r.continuation_declined != StopReason::None) o << " continuation_declined=" << stop_reason_name(r.continuation_declined);
     o << " prefill_ms=" << r.timings.prefill_ms << " first_token_ms=" << r.timings.first_token_ms
       << " decode_ms=" << r.timings.decode_ms << " total_ms=" << r.timings.total_ms;
+    if (r.context_pairs_omitted) o << " context_pairs_omitted=" << r.context_pairs_omitted;
     o << " history=" << (r.history_committed ? (r.history_excerpted ? "committed-excerpt" : "committed") : "not-committed");
     return o.str();
+}
+
+std::string context_note(const GenerationResult& r) {
+    if (r.context_pairs_omitted == 0) return std::string();
+    return std::to_string(r.context_pairs_omitted) + (r.context_pairs_omitted == 1 ? " older exchange was" : " older exchanges were") +
+           " left out of this turn's context to make room for the answer (stored history is unchanged)";
 }
 
 std::string result_status_token(const GenerationResult& r) {

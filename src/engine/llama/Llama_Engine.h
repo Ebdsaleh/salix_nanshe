@@ -26,6 +26,12 @@ namespace nanshe::engine::llama {
                                              std::uint32_t training_context)> planner;
         const std::atomic<bool>* cancel = nullptr;
         const std::function<bool()>* pressure = nullptr;
+        // Output room wanted for this turn (adaptive CP08). When replayed history leaves the
+        // plan less than this, the oldest COMPLETE pairs are left out of this turn's prompt
+        // (the newest user turn is always kept; stored history is unchanged) until the plan
+        // reaches it; otherwise the window with the most room wins. 0 keeps the historical
+        // first-admitted-window behaviour.
+        std::uint32_t desired_output_tokens = 0;
     };
     struct EngineTurn {
         nanshe::core::GenerationResult result;
@@ -69,6 +75,9 @@ namespace nanshe::engine::llama {
         void clear_compute_state() override;
     
     private:
+        struct PreparedTurn;
+        PreparedTurn prepare_formatted(const std::string& formatted, bool parse_special, const TypedTurnRequest& request);
+        EngineTurn run_prepared(PreparedTurn& prepared, const TypedTurnRequest& request);
         std::string predict_impl(const std::string& input_text, bool parse_special);
         static TypedTurnRequest legacy_request();
         struct Pimpl;

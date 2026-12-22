@@ -259,6 +259,34 @@ std::vector<Case> cases() { return {
                assess_structure("```cpp\nchar c = '}'; // }\n/* { */\n```", TaskIntent::Code) == StructureCheck::Passed &&
                assess_structure("```python\ndef f(:\n```\n", TaskIntent::Code) == StructureCheck::Passed &&
                assess_structure("```\nopen fence", TaskIntent::Explain) == StructureCheck::Incomplete; }},
+    {"cp08_unfenced_code_and_prose_checks", [] {
+        const std::string unfenced = "#include <cstdio>\nint main() {\n    long big = 1'000'000;\n    printf(\"%ld\\n\", big);\n    return 0;\n}\n";
+        const std::string cut = "#include <SDL2/SDL.h>\nint main() {\n    if (SDL_Init(0) != 0) {\n        printf(\"SDL";
+        return assess_structure(unfenced, TaskIntent::Code) == StructureCheck::Passed &&
+               assess_structure(cut, TaskIntent::Code) == StructureCheck::Incomplete &&
+               assess_structure("I can't write that program, but here's why: it needs a display.", TaskIntent::Code) == StructureCheck::NotApplicable &&
+               assess_structure("#include <cstdio>\nusing namespace std;\n", TaskIntent::Code) == StructureCheck::NotRun &&
+               assess_structure("```cpp\nint x = 0x00FF'FF00; char c = 'a';\n```\n", TaskIntent::Code) == StructureCheck::Passed; }},
+    {"cp08_eog_prose_answer_to_code_request_completes", [] {
+        FakeClock c; ScriptBackend b; b.pieces = {"I can't ", "do that ", "without a compiler."};
+        auto r = run(b, c, {768, 65536, 0}, {256, 256, 2}, TaskIntent::Code);
+        return inv(r) && r.outcome == TurnOutcome::Completed && r.check == StructureCheck::NotApplicable; }},
+    {"cp08_projection_closes_open_fence", [] {
+        std::string body = "Here is the program:\n```cpp\n";
+        for (int i = 0; i < 200; ++i) body += "int v" + std::to_string(i) + " = " + std::to_string(i) + ";\n";
+        body += "```\nDone.";
+        bool ex = false;
+        const std::string p = replay_projection(body, false, 1024, ex);
+        std::size_t fences = 0;
+        for (std::size_t at = p.find("```"); at != std::string::npos; at = p.find("```", at + 3)) ++fences;
+        ConversationHistory h({4, 1024, 4096});
+        return ex && p.size() <= 1024 && fences == 2 && p.find("\n```\n[reply excerpted for context: first ") != std::string::npos &&
+               h.append_user("q") && h.append_assistant(p); }},
+    {"cp08_context_note", [] {
+        GenerationResult r; r.context_pairs_omitted = 2;
+        GenerationResult none;
+        return context_note(r).find("2 older exchanges were left out") == 0 && context_note(none).empty() &&
+               describe_result(r).find("context_pairs_omitted=2") != std::string::npos; }},
     // ---- A04 / A10 replay projection -------------------------------------------------------
     {"projection_short_unchanged", [] {
         bool ex = true;

@@ -5,7 +5,8 @@ cmake_minimum_required(VERSION 3.21)
 # output stays in perfect cycle order (proves the slice-boundary token is decoded exactly once
 # into the KV cache), and a reply larger than the 1,024-byte replay limit is delivered in full
 # while history keeps a bounded excerpt. All runs go through the NSH1 InferenceWorker (the
-# same worker the Windows pipe and chat-tools use); a client deadline stops truthfully.
+# same worker the Windows pipe and chat-tools use); a client deadline stops truthfully; and
+# (CP08) long history no longer starves a Code answer of its output grant.
 foreach(v NANSHE_CLI NANSHE_PYTHON NANSHE_VENDOR NANSHE_GENERATOR NANSHE_WORK)
   if(NOT DEFINED ${v})
     message(FATAL_ERROR "missing ${v}")
@@ -39,7 +40,7 @@ foreach(expect "outcome=partial stop=total-tokens" "accepted=128" "slices=1" "PA
     message(FATAL_ERROR "legacy budget run lacks '${expect}':\n${legacy_out}")
   endif()
 endforeach()
-foreach(expect "outcome=partial stop=total-tokens check=not-run intent=code" "accepted=768" "emitted=768" "slices=3" "history=committed-excerpt")
+foreach(expect "outcome=partial stop=total-tokens check=not-applicable intent=code" "accepted=768" "emitted=768" "slices=3" "history=committed-excerpt")
   string(FIND "${adaptive_out}" "${expect}" at)
   if(at EQUAL -1)
     message(FATAL_ERROR "adaptive run lacks '${expect}':\n${adaptive_out}")
@@ -52,6 +53,31 @@ foreach(expect "outcome=partial stop=deadline" "PARTIAL ANSWER: the turn deadlin
     message(FATAL_ERROR "deadline run lacks '${expect}':\n${deadline_out}")
   endif()
 endforeach()
+# CP08 history starvation: three long earlier exchanges would leave the Code turn far less
+# than its 768-token grant. The engine must leave older exchanges out of THIS turn's prompt
+# (newest user turn kept, stored history unchanged), get the full grant, and say so.
+set(note "Please remember these notes:")
+foreach(i RANGE 1 120)
+  string(APPEND note " note${i}")
+endforeach()
+file(WRITE "${work}/long_input.txt" "${note}\n${note}\n${note}\nWrite a C++ program that counts\n/exit\n")
+file(MAKE_DIRECTORY "${work}/starved")
+execute_process(COMMAND "${NANSHE_CLI}" --model "${model}" --profile granite --evidence "${work}/starved" --evidence-answers
+  INPUT_FILE "${work}/long_input.txt" RESULT_VARIABLE rc OUTPUT_VARIABLE starved_out ERROR_VARIABLE err TIMEOUT 240)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "starved: CLI failed ${rc}\n${starved_out}")
+endif()
+string(REGEX MATCH "[^\n]*intent=code[^\n]*" code_line "${starved_out}")
+foreach(expect "accepted=768" "context_pairs_omitted=")
+  string(FIND "${code_line}" "${expect}" at)
+  if(at EQUAL -1)
+    message(FATAL_ERROR "history-starved Code turn lacks '${expect}':\n${starved_out}")
+  endif()
+endforeach()
+string(FIND "${starved_out}" "left out of this turn's context to make room for the answer" at)
+if(at EQUAL -1)
+  message(FATAL_ERROR "history-starved run lacks the omitted-context note:\n${starved_out}")
+endif()
 # KV continuity across slices: the cycle never breaks (no repeated or skipped word).
 file(GLOB journal "${work}/adaptive/*.jsonl")
 file(READ "${journal}" text)

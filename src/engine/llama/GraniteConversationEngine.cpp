@@ -1,4 +1,5 @@
 #include <engine/llama/GraniteConversationEngine.h>
+#include <algorithm>
 #include <engine/llama/Granite33TextChat.h>
 #include <core/InferenceFailure.h>
 #include <stdexcept>
@@ -48,6 +49,11 @@ nanshe::core::GenerationResult GraniteConversationEngine::generate(
     request.intent = options.intent;
     request.cancel = options.cancel;
     request.pressure = options.pressure;
+    // Adaptive: prefer leaving older exchanges out of this prompt over starving the answer
+    // (e.g. a complete C++ program) of output room. Legacy keeps the first admitted window.
+    if (options.adaptive)
+        request.desired_output_tokens = std::min(candidate_grant(options.intent).total_tokens,
+                                                 options.policy.max_total_tokens);
     const SteadyMonoClock clock;
     if (options.adaptive) {
         request.planner = [&options, &clock, &plan_text](std::uint32_t prompt, std::uint32_t runtime, std::uint32_t train) {
@@ -75,8 +81,8 @@ nanshe::core::GenerationResult GraniteConversationEngine::generate(
         ? model_.generate_qwen4_history(history_.snapshot(), request)
         : model_.generate_granite_history(history_.snapshot(), request);
     GenerationResult r = std::move(turn.result);
-    r.plan = plan_text;
-    if (options.plan_description) *options.plan_description = plan_text;
+    if (r.plan.empty()) r.plan = plan_text;   // the engine reports the plan of the chosen window
+    if (options.plan_description) *options.plan_description = r.plan;
     // Only token counts/latency: never persist prompts, model replies,
     // local path contents or retrieved evidence in backend metrics.
     if (r.counters.sampled > 0)

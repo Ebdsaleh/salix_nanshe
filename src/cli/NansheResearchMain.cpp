@@ -362,6 +362,7 @@ int main(int argc, char** argv) {
         if (rep.result.outcome == TurnOutcome::Partial) std::cout << "[Nanshe] PARTIAL ANSWER: " << outcome_note(rep.result) << ".\n";
         else if (rep.result.outcome == TurnOutcome::Cancelled) std::cout << "[Nanshe] CANCELLED: partial text above is not a finished answer.\n";
         if (rep.result.history_excerpted) std::cout << "[Nanshe] note: the full answer is shown; future turns replay a bounded excerpt of it.\n";
+        if (rep.result.context_pairs_omitted) std::cout << "[Nanshe] note: " << nanshe::core::context_note(rep.result) << ".\n";
         std::cout << "[Nanshe] status: " << nanshe::core::describe_result(rep.result) << "\n";
     };
     journal.write("start", "\"model\":\"" + json_escape(model_label) + "\",\"online\":" + (gate.online() ? "true" : "false") +
