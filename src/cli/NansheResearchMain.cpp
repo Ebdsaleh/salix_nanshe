@@ -17,7 +17,9 @@
 #include <core/ResourceGovernor.h>
 #include <datapacket/MonotonicClock.h>
 #include <datapacket/Sha256.h>
+#include <bicp/Bicp.h>
 #if NANSHE_RESEARCH_WITH_MODEL
+#include <bicp/WorkerStageRunner.h>
 #include <core/InferenceWorker.h>
 #include <core/InferenceFailure.h>
 #include <engine/llama/GraniteConversationEngine.h>
@@ -28,12 +30,15 @@
 #include <csignal>
 #include <functional>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <future>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -110,7 +115,73 @@ struct Options {
     std::uint64_t max_answer_bytes = 65536;
     std::uint32_t thread_ceiling = 4;
     std::uint64_t turn_deadline_ms = 0;        // 0 = planner default per intent
+    // Staged multi-source reading (BICP): explicitly named local files under one root.
+    std::vector<std::string> sources;
+    std::string source_root;                   // default: the current directory
+    std::uint32_t staged_max_calls = 6;
+    std::uint64_t staged_deadline_ms = 180000;
+    std::string staged_ask;                    // one-shot: run one staged question, then exit
 };
+
+// An operator-selected local file, admitted as an immutable snapshot (exact bytes + digest).
+struct LocalSource {
+    std::string path;                          // canonical path, used only to detect changes
+    std::string label;
+    nanshe::bicp::Modality modality = nanshe::bicp::Modality::PlainText;
+    std::string bytes;
+    nanshe::bicp::Digest digest{};
+};
+constexpr std::uint64_t kLocalSourceLimit = 128 * 1024;
+constexpr std::size_t kMaxStagedSources = 8;
+
+bool read_bounded(const std::filesystem::path& p, std::uint64_t limit, std::string& out) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return false;
+    out.assign(static_cast<std::size_t>(limit + 1), '\0');
+    f.read(out.data(), static_cast<std::streamsize>(limit + 1));
+    out.resize(static_cast<std::size_t>(f.gcount()));
+    return !f.bad() && out.size() <= limit;
+}
+
+// Admission rules: path given by the operator, inside the source root after resolving every
+// link, a regular file that is not itself a symbolic link, at most 128 KiB, and UTF-8 text
+// that passes BICP snapshot admission. No directory scanning, globbing or following of links.
+std::string admit_local_source(const std::string& arg, const std::string& root_opt, LocalSource& out) {
+    namespace fs = std::filesystem;
+    std::string spec = arg;
+    std::optional<nanshe::bicp::Modality> forced;
+    for (const auto& pre : {std::make_pair("cxx:", nanshe::bicp::Modality::CxxText), std::make_pair("md:", nanshe::bicp::Modality::Markdown),
+                            std::make_pair("text:", nanshe::bicp::Modality::PlainText)})
+        if (spec.rfind(pre.first, 0) == 0) { forced = pre.second; spec = spec.substr(std::strlen(pre.first)); }
+    if (spec.empty()) return "no path given";
+    std::error_code ec;
+    const fs::path root = fs::canonical(root_opt.empty() ? fs::current_path(ec) : fs::path(root_opt), ec);
+    if (ec) return "source root is not accessible";
+    fs::path p(spec);
+    if (p.is_relative()) p = root / p;
+    const auto ls = fs::symlink_status(p, ec);
+    if (ec || !fs::exists(ls)) return "file not found";
+    if (fs::is_symlink(ls)) return "symbolic links are not followed";
+    const fs::path canon = fs::canonical(p, ec);
+    if (ec) return "file not accessible";
+    const fs::path rel = canon.lexically_relative(root);
+    if (rel.empty() || *rel.begin() == "..") return "outside the source root (" + root.string() + ")";
+    if (!fs::is_regular_file(canon, ec)) return "not a regular file";
+    const auto size = fs::file_size(canon, ec);
+    if (ec || size > kLocalSourceLimit) return "larger than 128 KiB";
+    std::string bytes;
+    if (!read_bounded(canon, kLocalSourceLimit, bytes)) return "cannot read (or grew past 128 KiB)";
+    const auto modality = forced ? *forced : nanshe::bicp::modality_from_name(canon.filename().string());
+    nanshe::bicp::SourceSet probe;
+    const auto e = probe.admit(modality, canon.filename().string(), "local file", bytes);
+    if (e != nanshe::bicp::Error::None) return std::string("refused: ") + nanshe::bicp::error_name(e);
+    out.path = canon.string();
+    out.label = nanshe::bicp::sanitize_label(canon.filename().string());
+    out.modality = modality;
+    out.digest = probe.find(1)->digest;
+    out.bytes = std::move(bytes);
+    return {};
+}
 struct TurnReport {
     bool ok = false;                 // useful text to show (Completed, Partial, or labelled Cancelled prefix)
     std::string answer, error, plan;
@@ -136,6 +207,8 @@ void usage() {
         "                       [--evidence DIR [--evidence-answers]] [--ca-file PEM]\n"
         "                       [--legacy-budget] [--max-answer-bytes N] [--threads N]\n"
         "                       [--require-known-memory] [--show-plan] [--turn-deadline-ms N]\n"
+        "                       [--source [cxx:|md:|text:]PATH]... [--source-root DIR]\n"
+        "                       [--staged-max-calls 2..6] [--staged-deadline-ms N] [--staged-ask QUESTION]\n"
         "Answers are planned automatically per turn (bounded adaptive budget, same-turn\n"
         "continuation, typed stop reasons). --legacy-budget restores the fixed 128-token turn.\n"
         "Starts OFFLINE unless --online is given. Brave needs NANSHE_BRAVE_API_KEY or\n"
@@ -156,6 +229,12 @@ void help() {
         "  /source N              show source N provenance and the start of its text\n"
         "  /ask QUESTION          grounded local-model answer from fetched sources\n"
         "  /clear                 forget fetched sources\n"
+        "  /add [cxx:|md:|text:]PATH  admit one local file (under --source-root) for staged reading\n"
+        "  /files                 list admitted local files\n"
+        "  /forget                forget admitted local files\n"
+        "  /staged QUESTION       staged multi-source answer over admitted files and fetched\n"
+        "                         sources: one bounded reading call per selected segment, at most\n"
+        "                         two re-examinations, one synthesis; exact line citations\n"
         "  /exit                  quit\n"
         "Ctrl+C cancels a network operation, and stops model generation at the next token\n"
         "(the partial text is shown and labelled; a blocked backend call is not pre-empted).\n";
@@ -212,6 +291,21 @@ int main(int argc, char** argv) {
             const int n = std::atoi(v.c_str());
             if (n < 1 || n > 64) { std::cerr << "--threads must be 1..64\n"; return 2; }
             o.thread_ceiling = static_cast<std::uint32_t>(n);
+        }
+        else if (a == "--source") { std::string v; need(v); o.sources.push_back(v); }
+        else if (a == "--source-root") need(o.source_root);
+        else if (a == "--staged-ask") need(o.staged_ask);
+        else if (a == "--staged-max-calls") {
+            std::string v; need(v);
+            const int n = std::atoi(v.c_str());
+            if (n < 2 || n > 6) { std::cerr << "--staged-max-calls must be 2..6\n"; return 2; }
+            o.staged_max_calls = static_cast<std::uint32_t>(n);
+        }
+        else if (a == "--staged-deadline-ms") {
+            std::string v; need(v);
+            const long long n = std::atoll(v.c_str());
+            if (n < 1000 || n > 900000) { std::cerr << "--staged-deadline-ms must be 1000..900000\n"; return 2; }
+            o.staged_deadline_ms = static_cast<std::uint64_t>(n);
         }
         else if (a == "--help" || a == "-h") { usage(); return 0; }
         else { std::cerr << "unknown argument: " << a << "\n"; usage(); return 2; }
@@ -365,8 +459,132 @@ int main(int argc, char** argv) {
         if (rep.result.context_pairs_omitted) std::cout << "[Nanshe] note: " << nanshe::core::context_note(rep.result) << ".\n";
         std::cout << "[Nanshe] status: " << nanshe::core::describe_result(rep.result) << "\n";
     };
+    // ---- Staged multi-source reading (BICP first slice) -----------------------------------
+    std::vector<LocalSource> local_sources;
+    auto add_local = [&](const std::string& arg) -> bool {
+        if (local_sources.size() >= kMaxStagedSources) { std::cout << "[Nanshe] at most " << kMaxStagedSources << " local files; /forget first\n"; return false; }
+        LocalSource ls;
+        const std::string why = admit_local_source(arg, o.source_root, ls);
+        if (!why.empty()) { std::cout << "[Nanshe] cannot add " << arg << ": " << why << "\n"; return false; }
+        for (const auto& x : local_sources) if (x.path == ls.path) { std::cout << "[Nanshe] already added: " << ls.label << "\n"; return false; }
+        std::cout << "[Nanshe] added [" << (local_sources.size() + 1) << "] " << ls.label << " (" << nanshe::bicp::modality_name(ls.modality) << ", "
+                  << ls.bytes.size() << " bytes, sha256 " << nanshe::bicp::hex(ls.digest, 16) << "...)\n";
+        journal.write("source_add", "\"label\":\"" + json_escape(ls.label) + "\",\"modality\":\"" + nanshe::bicp::modality_name(ls.modality) +
+                                    "\",\"bytes\":" + std::to_string(ls.bytes.size()) + ",\"sha256\":\"" + nanshe::bicp::hex(ls.digest) + "\"");
+        local_sources.push_back(std::move(ls));
+        return true;
+    };
+    for (const auto& src : o.sources) if (!add_local(src)) return 2;
+    // Runs one staged task; returns 0 completed, 1 partial, 3 cancelled/failed/refused.
+    auto run_staged = [&](const std::string& question) -> int {
+#if NANSHE_RESEARCH_WITH_MODEL
+        if (!worker) { std::cout << "[Nanshe] no local model loaded (start with --model MODEL.gguf)\n"; return 3; }
+        nanshe::bicp::SourceSet set;
+        std::vector<std::string> paths;                     // local path per SourceId, "" = research
+        for (const auto& ls : local_sources) {
+            const auto e = set.admit(ls.modality, ls.label, "local file", ls.bytes);
+            if (e != nanshe::bicp::Error::None) { std::cout << "[Nanshe] skipped " << ls.label << ": " << nanshe::bicp::error_name(e) << "\n"; continue; }
+            paths.push_back(ls.path);
+        }
+        for (const auto& rs : session.sources()) {
+            // Already admitted through the DataPacket reading lane: derived page text, cited by
+            // its own line ranges plus URL and retrieval digest. Never re-fetched here.
+            const auto e = set.admit(nanshe::bicp::Modality::PassiveResearchText, rs.title.empty() ? rs.host : rs.title, rs.final_url, rs.text);
+            if (e != nanshe::bicp::Error::None) { std::cout << "[Nanshe] skipped fetched source [" << rs.number << "]: " << nanshe::bicp::error_name(e) << "\n"; continue; }
+            paths.emplace_back();
+        }
+        if (set.size() == 0) { std::cout << "[Nanshe] nothing to read: /add a local file or /open a search result first\n"; return 3; }
+        nanshe::bicp::TaskBudget budget;
+        budget.max_calls = o.staged_max_calls;
+        budget.deadline_ms = o.staged_deadline_ms;
+        budget.max_answer_bytes = std::min<std::uint64_t>(o.max_answer_bytes, 65536);
+        nanshe::bicp::WorkerStageRunner runner(*worker, &pressure);
+        nanshe::bicp::Pipeline pipeline(set, runner, mono, budget);
+        nanshe::bicp::TaskHooks hooks;
+        hooks.still_current = [&](const nanshe::bicp::SourceSnapshot& snap) {
+            const std::string& path = paths[snap.id - 1];
+            if (path.empty()) return true;                  // immutable research snapshot
+            std::string now;
+            return read_bounded(path, kLocalSourceLimit, now) && nanshe::bicp::sha256(now) == snap.digest;
+        };
+        hooks.pressure = [&]() { return pressure(); };
+        std::uint64_t stage_t0 = now_ms();
+        hooks.plan = [&](const std::string& line) { std::cout << "[Nanshe] staged plan: " << line << "\n"; stage_t0 = now_ms(); };
+        hooks.stage_done = [&](const nanshe::bicp::StageReport& rep) {
+            const auto& r = rep.result;
+            std::cout << "[Nanshe] stage " << rep.id << " " << nanshe::bicp::phase_name(rep.phase) << " " << rep.target << ": outcome="
+                      << nanshe::core::outcome_name(r.outcome) << " stop=" << nanshe::core::stop_reason_name(r.stop) << " prompt_tokens="
+                      << r.counters.prompt_tokens << " sampled=" << r.counters.sampled;
+            if (rep.phase != nanshe::bicp::Phase::Synthesize) std::cout << " notes=" << rep.accepted << " refused_lines=" << rep.rejected;
+            if (rep.store_error != nanshe::bicp::Error::None) std::cout << " rejected=" << nanshe::bicp::error_name(rep.store_error);
+            std::cout << " (" << (now_ms() - stage_t0) << " ms)\n";
+            if (o.show_plan && !r.plan.empty()) std::cout << "[Nanshe]   " << r.plan << "\n";
+            stage_t0 = now_ms();
+        };
+        g_cancel.store(false);
+        const auto r = pipeline.run({question, model_label}, g_cancel, hooks);
+        using nanshe::core::TurnOutcome;
+        if (r.outcome == TurnOutcome::Refused) std::cout << "[Nanshe] staged task refused: " << nanshe::bicp::error_name(r.error) << "\n";
+        else if (!r.answer.empty()) {
+            std::cout << (r.evidence_table ? "[Nanshe] staged result (deterministic evidence table, not a model answer):\n"
+                                           : "[Nanshe] staged answer (local model, " + std::to_string(r.used.calls) + " separate calls; NOT fact-verified):\n")
+                      << r.answer << "\n";
+        }
+        if (r.outcome == TurnOutcome::Partial)
+            std::cout << "[Nanshe] PARTIAL ANSWER: not every selected segment was read completely, or the final call stopped early; see coverage below.\n";
+        else if (r.outcome == TurnOutcome::Cancelled)
+            std::cout << "[Nanshe] CANCELLED: the text above is not a finished answer.\n";
+        else if (r.outcome == TurnOutcome::Failed)
+            std::cout << "[Nanshe] staged task FAILED: " << nanshe::bicp::error_name(r.error) << " (no checked evidence to answer from)\n";
+        for (const auto& q : r.qualifications) std::cout << "[Nanshe] note: " << q << "\n";
+        if (!r.unverified_citations.empty()) {
+            std::cout << "[Nanshe] WARNING: citation label(s) in the answer do not match any span read in this task:";
+            for (const auto& c : r.unverified_citations) std::cout << " [" << c << "]";
+            std::cout << "\n";
+        }
+        std::cout << "Sources:\n";
+        for (const auto& sp : set.all()) {
+            std::string read, missing;
+            for (const auto& u : r.units) {
+                if (u.unit.source != sp->id) continue;
+                const std::string label = nanshe::bicp::span_label(set, u.unit.core).substr(std::to_string(sp->id).size() + 2);
+                if (u.state == nanshe::bicp::UnitState::Read) read += (read.empty() ? "" : ", ") + label;
+                else missing += (missing.empty() ? "" : ", ") + label + " (" + (u.note.empty() ? nanshe::bicp::unit_state_name(u.state) : u.note) + ")";
+            }
+            std::cout << "  [S" << sp->id << "] " << sp->label << " (" << nanshe::bicp::modality_name(sp->modality) << ", " << sp->line_count()
+                      << " lines, sha256 " << nanshe::bicp::hex(sp->digest, 16) << "...) " << sp->origin << "\n      read: " << (read.empty() ? "nothing" : read) << "\n";
+            if (!missing.empty()) std::cout << "      not fully read: " << missing << "\n";
+        }
+        std::cout << "[Nanshe] staged status: " << nanshe::bicp::describe_task(r) << "\n";
+        const std::vector<std::uint8_t> qb(question.begin(), question.end());
+        const std::vector<std::uint8_t> ab(r.answer.begin(), r.answer.end());
+        std::string fields = "\"question_sha256\":\"" + sha_hex(qb) + "\",\"outcome\":\"" + nanshe::core::outcome_name(r.outcome) + "\",\"scope\":\"" +
+                             nanshe::bicp::scope_name(r.scope) + "\",\"error\":\"" + nanshe::bicp::error_name(r.error) + "\",\"calls\":" + std::to_string(r.used.calls) +
+                             ",\"rechecks\":" + std::to_string(r.used.rechecks) + ",\"prefill_tokens\":" + std::to_string(r.used.prefill) +
+                             ",\"sampled\":" + std::to_string(r.used.samples) + ",\"units\":" + std::to_string(r.units.size()) +
+                             ",\"evidence_table\":" + (r.evidence_table ? "true" : "false") + ",\"answer_bytes\":" + std::to_string(r.answer.size()) +
+                             ",\"answer_sha256\":\"" + sha_hex(ab) + "\",\"elapsed_ms\":" + std::to_string(r.elapsed_ms);
+        for (const auto& sp : set.all()) fields += ",\"source\":{\"id\":" + std::to_string(sp->id) + ",\"modality\":\"" + nanshe::bicp::modality_name(sp->modality) +
+                                                   "\",\"sha256\":\"" + nanshe::bicp::hex(sp->digest) + "\",\"bytes\":" + std::to_string(sp->bytes.size()) + "}";
+        if (journal.answers()) fields += ",\"question\":\"" + json_escape(question) + "\",\"answer\":\"" + json_escape(r.answer) + "\"";
+        journal.write("staged", fields);
+        return r.outcome == TurnOutcome::Completed ? 0 : r.outcome == TurnOutcome::Partial ? 1 : 3;
+#else
+        (void)question;
+        std::cout << "[Nanshe] this build has no local model engine (configure with -DNANSHE_ENABLE_LLAMA=ON)\n";
+        return 3;
+#endif
+    };
     journal.write("start", "\"model\":\"" + json_escape(model_label) + "\",\"online\":" + (gate.online() ? "true" : "false") +
                   ",\"provider\":\"" + json_escape(session.provider()->id()) + "\"");
+    if (!o.staged_ask.empty()) {
+        const int rc = run_staged(o.staged_ask);
+#if NANSHE_RESEARCH_WITH_MODEL
+        if (worker) worker->stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+#endif
+        journal.write("exit", "");
+        return rc;
+    }
     std::cout << "[Nanshe] research CLI ready. Mode: " << (gate.online() ? "ONLINE" : "OFFLINE") << ". Type /help.\n";
 
     std::string line;
@@ -480,6 +698,19 @@ int main(int argc, char** argv) {
             continue;
         }
         if (line == "/clear") { session.clear_sources(); std::cout << "[Nanshe] sources cleared\n"; continue; }
+        if (line.rfind("/add ", 0) == 0) { add_local(trim(line.substr(5))); continue; }
+        if (line == "/files") {
+            if (local_sources.empty()) std::cout << "[Nanshe] no local files admitted (/add PATH)\n";
+            for (std::size_t i = 0; i < local_sources.size(); ++i)
+                std::cout << "  [" << (i + 1) << "] " << local_sources[i].label << " (" << nanshe::bicp::modality_name(local_sources[i].modality) << ", "
+                          << local_sources[i].bytes.size() << " bytes, sha256 " << nanshe::bicp::hex(local_sources[i].digest, 16) << "...)\n";
+            continue;
+        }
+        if (line == "/forget") { local_sources.clear(); std::cout << "[Nanshe] local files forgotten\n"; continue; }
+        if (line.rfind("/staged ", 0) == 0 || line.rfind("/bicp ", 0) == 0) {
+            run_staged(trim(line.substr(line.find(' ') + 1)));
+            continue;
+        }
         if (line.rfind("/ask ", 0) == 0) {
             const std::string q = trim(line.substr(5));
             std::vector<nanshe::research::PromptSource> ps;

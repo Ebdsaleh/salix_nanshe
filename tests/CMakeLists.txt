@@ -870,8 +870,60 @@ if(NANSHE_ENABLE_NET AND NANSHE_ENABLE_LLAMA AND NOT WIN32)
                 "-DNANSHE_WORK:PATH=${CMAKE_CURRENT_BINARY_DIR}"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/SyntheticGraniteAdaptive.cmake")
         set_tests_properties(nanshe.adaptive.synthetic_granite_real_llama_continuation PROPERTIES TIMEOUT 300)
+        add_test(NAME nanshe.bicp.synthetic_granite_real_llama_cli
+            COMMAND "${CMAKE_COMMAND}"
+                "-DNANSHE_CLI:FILEPATH=$<TARGET_FILE:nanshe-research>"
+                "-DNANSHE_PYTHON:FILEPATH=${Python3_EXECUTABLE}"
+                "-DNANSHE_VENDOR:PATH=${PROJECT_SOURCE_DIR}/vendor/llama-cpp"
+                "-DNANSHE_GENERATOR:FILEPATH=${CMAKE_CURRENT_SOURCE_DIR}/tools/make_synthetic_granite_gguf.py"
+                "-DNANSHE_WORK:PATH=${CMAKE_CURRENT_BINARY_DIR}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/SyntheticBicpCli.cmake")
+        set_tests_properties(nanshe.bicp.synthetic_granite_real_llama_cli PROPERTIES TIMEOUT 300 LABELS "bicp")
     endif()
 endif()
+
+# BICP first vertical slice (NANSHE-BICP-CLI-IMPLEMENT-M01): fake stage runner + fake clock and
+# the real worker stage seam with a fake typed engine. No model, OS, network or file I/O.
+add_executable(nanshe_bicp_test Bicp.test.cpp)
+target_link_libraries(nanshe_bicp_test PRIVATE nanshe_bicp nanshe_core)
+if(MSVC)
+    target_compile_options(nanshe_bicp_test PRIVATE /W4 /WX /utf-8)
+else()
+    target_compile_options(nanshe_bicp_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    bicp_admission_rejects_non_text
+    bicp_span_checks_stale_bounds_utf8
+    bicp_segment_code_at_function_boundaries
+    bicp_segment_markdown_and_long_line_fragments
+    bicp_survey_relations_and_conflicts
+    bicp_parse_observations_validates_untrusted_reply
+    bicp_artifact_store_integrity
+    bicp_ledger_reserves_synthesis_and_checks_counters
+    bicp_two_source_cxx_definition_use_completed
+    bicp_no_recheck_when_not_needed
+    bicp_long_document_selects_relevant_and_reports_coverage
+    bicp_long_document_all_read_with_larger_budget
+    bicp_research_snapshot_exact_quotes
+    bicp_call_budget_exhaustion_partial
+    bicp_sample_budget_exhaustion_fails_honestly
+    bicp_cancel_during_first_stage
+    bicp_cancel_before_start_runs_nothing
+    bicp_stale_source_dropped_not_reread
+    bicp_question_and_source_refusals
+    bicp_rejected_citations_are_not_published
+    bicp_partial_synthesis_is_partial
+    bicp_failed_synthesis_falls_back_to_evidence_table
+    bicp_deadline_stops_observing_keeps_synthesis
+    bicp_cross_source_conflict_rechecked_and_qualified
+    bicp_source_instructions_stay_literal_data
+    bicp_unverified_answer_citations_reported
+    bicp_worker_stage_seam_bounds_and_routing
+    bicp_worker_runner_propagates_cancel
+)
+    add_test(NAME nanshe.bicp.${scenario} COMMAND nanshe_bicp_test ${scenario})
+    set_tests_properties(nanshe.bicp.${scenario} PROPERTIES TIMEOUT 30 LABELS "bicp")
+endforeach()
 
 # Adaptive inference portable gate (DOT A01-A08, A10-A12 portable rows); scripted backend.
 add_executable(nanshe_adaptive_test AdaptiveInference.test.cpp)

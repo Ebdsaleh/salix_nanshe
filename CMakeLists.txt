@@ -154,6 +154,25 @@ else()
     target_compile_options(nanshe_research PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 
+# BICP first bounded vertical slice (DOT NANSHE-BICP-DOT-DESIGN-M01, owner commission
+# NANSHE-BICP-CLI-IMPLEMENT-M01): typed source snapshots, deterministic segmentation and
+# survey, RAM-only checked artifacts, parent ledger, recheck and synthesis over the existing
+# single InferenceWorker. Portable C++17; no model, OS, network or file I/O.
+add_library(nanshe_bicp STATIC
+    src/bicp/CxxLex.cpp
+    src/bicp/Sources.cpp
+    src/bicp/Artifacts.cpp
+    src/bicp/Pipeline.cpp
+    src/bicp/WorkerStageRunner.cpp)
+target_include_directories(nanshe_bicp PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_features(nanshe_bicp PUBLIC cxx_std_17)
+target_link_libraries(nanshe_bicp PUBLIC nanshe_core nanshe_adaptive PRIVATE salix_datapacket nanshe_granite_text_chat)
+if(MSVC)
+    target_compile_options(nanshe_bicp PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_bicp PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
 # Win32 quarantine/AMSI is a separately linked optional implementation.
 # This library does NOT install services or enable network downloads.
 if(WIN32)
@@ -508,7 +527,7 @@ if(NANSHE_ENABLE_NET)
     add_executable(nanshe-research
         src/cli/NansheResearchMain.cpp
         src/cli/LiveReadingPort.cpp)
-    target_link_libraries(nanshe-research PRIVATE nanshe_research nanshe_net nanshe_adaptive)
+    target_link_libraries(nanshe-research PRIVATE nanshe_research nanshe_net nanshe_adaptive nanshe_bicp)
     if(NANSHE_ENABLE_LLAMA)
         target_sources(nanshe-research PRIVATE src/engine/llama/GraniteConversationEngine.cpp)
         target_link_libraries(nanshe-research PRIVATE nanshe_llama_engine nanshe_core nanshe_gpu_policy)
