@@ -1,6 +1,7 @@
 // Llama.cpp bridge: bounded single-turn CPU inference (no agent tools).
 #include <engine/llama/Llama_Engine.h>
 #include <engine/llama/Granite33TextChat.h>
+#include <core/GenerationTurn.h>
 #include <llama.h>
 #include <ggml-backend.h>
 // OpenBSD's pre-existing nanshe-d directly compiles this translation unit.
@@ -25,7 +26,8 @@ namespace {
 constexpr std::size_t MaxInputBytes = 1024;
 constexpr int32_t ContextTokens = 2048;
 constexpr int32_t BatchTokens = 512;
-constexpr int32_t MaxGeneratedTokens = 128;
+constexpr int32_t MaxGeneratedTokens = 128;   // legacy per-request budget (core::legacy_plan)
+static_assert(MaxGeneratedTokens == 128, "legacy_plan hard-codes the historical 128-token budget");
 constexpr std::size_t MaxOutputBytes = 65536;
 
 // Backend has one process lifetime, not one init/free pair per engine instance.
@@ -69,6 +71,52 @@ std::string token_piece(const llama_vocab* vocab, llama_token token) {
     return std::string(buffer.data(), static_cast<std::size_t>(count));
 }
 
+// llama.cpp adapter for the portable GenerationTurn loop (adaptive checkpoint 01).
+struct LlamaTokenBackend final : nanshe::core::ITokenBackend {
+    LlamaTokenBackend(llama_context* c, const llama_vocab* v, llama_sampler* s, Batch& b)
+        : context(c), vocab(v), sampler(s), batch(b) {}
+    llama_context* context;
+    const llama_vocab* vocab;
+    llama_sampler* sampler;
+    Batch& batch;
+    bool sample_failed = false;
+    bool sample(std::int32_t& token) override {
+        const llama_token t = llama_sampler_sample(sampler, context, -1);
+        if (t < 0) { sample_failed = true; return false; }
+        token = t;
+        return true;
+    }
+    bool end_of_generation(std::int32_t token) const override { return llama_vocab_is_eog(vocab, token); }
+    bool piece(std::int32_t token, std::string& out) override { out = token_piece(vocab, token); return true; }
+    bool decode(std::int32_t token, std::uint32_t position) override {
+        batch.value.n_tokens = 1;
+        batch.value.token[0] = token;
+        batch.value.pos[0] = static_cast<llama_pos>(position);
+        batch.value.n_seq_id[0] = 1;
+        batch.value.seq_id[0][0] = 0;
+        batch.value.logits[0] = 1;
+        return llama_decode(context, batch.value) == 0;
+    }
+};
+
+EngineTurn refused_turn(const char* legacy, nanshe::core::InferenceFailureCode failure,
+                        nanshe::core::DiagnosticCode diagnostic, nanshe::core::TaskIntent intent,
+                        nanshe::core::BackendKind backend) {
+    EngineTurn t;
+    t.result.outcome = nanshe::core::TurnOutcome::Refused;
+    t.result.stop = nanshe::core::StopReason::AdmissionRefused;
+    t.result.check = nanshe::core::StructureCheck::NotRun;
+    t.result.failure = failure;
+    t.result.diagnostic = diagnostic;
+    t.result.intent = intent;
+    t.result.backend = backend;
+    t.legacy_error = legacy;
+    return t;
+}
+std::string legacy_text(const EngineTurn& t) {
+    return t.legacy_error.empty() ? t.result.body : t.legacy_error;
+}
+
 } // namespace
 
 struct Llama_Engine::Pimpl {
@@ -88,6 +136,9 @@ struct Llama_Engine::Pimpl {
     int configured_layers = 0;
     int model_layers = 0;
     std::string load_status = "not_loaded";
+    std::uint32_t threads = 4;
+    nanshe::core::GenerationResult last_result{};
+    bool has_last_result = false;
 };
 
 Llama_Engine::Llama_Engine() : pimpl(std::make_unique<Pimpl>()) {
@@ -190,7 +241,8 @@ bool Llama_Engine::load_model_asset(const std::string& asset_path) {
         context_params.n_ctx = ContextTokens;
         context_params.n_batch = BatchTokens;
         context_params.n_ubatch = BatchTokens;
-        context_params.n_threads = 4;
+        context_params.n_threads = static_cast<int32_t>(pimpl->threads);
+        if (pimpl->threads != 4) context_params.n_threads_batch = static_cast<int32_t>(pimpl->threads);
         pimpl->context = llama_init_from_model(pimpl->model, context_params);
         if (!pimpl->context) {
             unload_model_asset();
@@ -247,13 +299,55 @@ std::string Llama_Engine::predict_next_sequence(const std::string& input) {
     return predict_impl(input, false);
 }
 
+bool Llama_Engine::set_thread_count(std::uint32_t threads) noexcept {
+    if (pimpl->model || threads == 0 || threads > 64) return false;
+    pimpl->threads = threads;
+    return true;
+}
+std::uint32_t Llama_Engine::thread_count() const noexcept { return pimpl->threads; }
+
+nanshe::core::BackendKind Llama_Engine::backend_kind() const noexcept {
+    // Requested/configured layers are NOT evidence of offload (actual_gpu_layers=UNVERIFIED).
+    return pimpl->configured_layers > 0 ? nanshe::core::BackendKind::Unverified : nanshe::core::BackendKind::Cpu;
+}
+
+std::string Llama_Engine::last_generation_summary() const {
+    return pimpl->has_last_result ? nanshe::core::describe_result(pimpl->last_result) : std::string("no generation yet");
+}
+
+TypedTurnRequest Llama_Engine::legacy_request() {
+    TypedTurnRequest r;
+    r.intent = nanshe::core::TaskIntent::QuickChat;
+    r.planner = [](std::uint32_t prompt_tokens, std::uint32_t runtime_context, std::uint32_t) {
+        return nanshe::core::legacy_plan(prompt_tokens, runtime_context, MaxOutputBytes);
+    };
+    return r;
+}
+
 std::string Llama_Engine::predict_impl(const std::string& input, bool parse_special) {
+    return legacy_text(generate_formatted(input, parse_special, legacy_request()));
+}
+
+EngineTurn Llama_Engine::generate_formatted(const std::string& input, bool parse_special,
+                                            const TypedTurnRequest& request) {
+    using namespace nanshe::core;
+    const SteadyMonoClock clock;
+    const std::uint64_t started = clock.now_ms();
     pimpl->generated_tokens = 0;
     pimpl->generation_seconds = 0.0;
-    if (!pimpl->context || !pimpl->vocab) return "Error: Engine not ready.";
-    if (!chat::permissible_inference_prompt_bytes(input.size(), parse_special)) {
-        return "Error: Formatted prompt is too large.";
-    }
+    const BackendKind backend = backend_kind();
+    auto record = [&](EngineTurn t) {
+        t.result.timings.total_ms = clock.now_ms() - started;
+        pimpl->last_result = t.result;
+        pimpl->has_last_result = true;
+        return t;
+    };
+    if (!pimpl->context || !pimpl->vocab || !request.planner)
+        return record(refused_turn("Error: Engine not ready.", InferenceFailureCode::ModelUnavailable,
+                                   DiagnosticCode::UnsupportedProfile, request.intent, backend));
+    if (!chat::permissible_inference_prompt_bytes(input.size(), parse_special))
+        return record(refused_turn("Error: Formatted prompt is too large.", InferenceFailureCode::InvalidInput,
+                                   DiagnosticCode::BadInput, request.intent, backend));
 
     // The token count can exceed the number of characters for special models;
     // respect llama_tokenize's negative required-capacity return value.
@@ -266,27 +360,45 @@ std::string Llama_Engine::predict_impl(const std::string& input, bool parse_spec
     int32_t count = tokenize(tokens);
     if (count < 0) {
         const auto required = -static_cast<std::int64_t>(count);
-        if (required <= 0 || required > ContextTokens) {
-            return "Error: Prompt token count exceeds model context.";
-        }
+        if (required <= 0 || required > ContextTokens)
+            return record(refused_turn("Error: Prompt token count exceeds model context.", InferenceFailureCode::ContextLimit,
+                                       DiagnosticCode::None, request.intent, backend));
         tokens.resize(static_cast<std::size_t>(required));
         count = tokenize(tokens);
     }
-    if (count <= 0 || static_cast<std::size_t>(count) > tokens.size()) {
-        return "Error: Cannot tokenize prompt.";
-    }
+    if (count <= 0 || static_cast<std::size_t>(count) > tokens.size())
+        return record(refused_turn("Error: Cannot tokenize prompt.", InferenceFailureCode::BackendError,
+                                   DiagnosticCode::BadInput, request.intent, backend));
     tokens.resize(static_cast<std::size_t>(count));
 
     const auto n_ctx = llama_n_ctx(pimpl->context);
-    if (n_ctx == 0 || static_cast<std::uint64_t>(count) +
-                          MaxGeneratedTokens >= n_ctx) {
-        return "Error: Prompt leaves insufficient context.";
+    const auto train = llama_model_n_ctx_train(pimpl->model);
+    const TurnPlan plan = request.planner(static_cast<std::uint32_t>(count), n_ctx,
+                                          train > 0 ? static_cast<std::uint32_t>(train) : 0u);
+    if (!plan.admitted) {
+        const bool context = plan.failure == InferenceFailureCode::ContextLimit;
+        return record(refused_turn(context ? "Error: Prompt leaves insufficient context." : "Error: Formatted prompt is too large.",
+                                   plan.failure == InferenceFailureCode::None ? InferenceFailureCode::InvalidInput : plan.failure,
+                                   plan.diagnostic, request.intent, backend));
     }
 
     // No history or KV state is shared across separate requests.
     llama_memory_clear(llama_get_memory(pimpl->context), true);
     Batch batch(BatchTokens);
-    if (!batch.valid()) return "Error: Cannot allocate decode batch.";
+    auto failed = [&](const char* legacy) {
+        EngineTurn t;
+        t.result.outcome = TurnOutcome::Failed;
+        t.result.stop = StopReason::DecodeError;
+        t.result.check = StructureCheck::NotRun;
+        t.result.failure = InferenceFailureCode::BackendError;
+        t.result.intent = request.intent;
+        t.result.backend = backend;
+        t.result.counters.prompt_tokens = static_cast<std::uint32_t>(count);
+        t.result.counters.context_tokens = n_ctx;
+        t.legacy_error = legacy;
+        return record(std::move(t));
+    };
+    if (!batch.valid()) return failed("Error: Cannot allocate decode batch.");
 
     for (std::size_t offset = 0; offset < tokens.size();) {
         const auto take = std::min<std::size_t>(
@@ -300,46 +412,31 @@ std::string Llama_Engine::predict_impl(const std::string& input, bool parse_spec
             batch.value.logits[i] = (index + 1 == tokens.size()) ? 1 : 0;
         }
         batch.value.n_tokens = static_cast<int32_t>(take);
-        if (llama_decode(pimpl->context, batch.value) != 0) {
-            return "Error: Cannot decode prompt.";
-        }
+        if (llama_decode(pimpl->context, batch.value) != 0) return failed("Error: Cannot decode prompt.");
         offset += take;
     }
+    const std::uint64_t prefill_done = clock.now_ms();
 
     Sampler sampler(llama_sampler_init_greedy(), &llama_sampler_free);
-    if (!sampler) return "Error: Sampler unavailable.";
+    if (!sampler) return failed("Error: Sampler unavailable.");
 
-    std::string result;
     // Measure generated output, not prompt prefill. This is per-request wall
     // time including token sampling/decode; no GPU-only speed attribution.
-    const auto decode_start=std::chrono::steady_clock::now();
-    for (int32_t generated = 0; generated < MaxGeneratedTokens; ++generated) {
-        const llama_token token = llama_sampler_sample(
-            sampler.get(), pimpl->context, -1);
-        if (token < 0) return "Error: Invalid token sampled.";
-        if (llama_vocab_is_eog(pimpl->vocab, token)) break;
-
-        const std::string piece = token_piece(pimpl->vocab, token);
-        if (piece.size() > MaxOutputBytes - result.size()) {
-            return "Error: Response exceeds maximum size.";
-        }
-        result += piece;
-        ++pimpl->generated_tokens;
-
-        if (generated + 1 == MaxGeneratedTokens) break;
-        batch.value.n_tokens = 1;
-        batch.value.token[0] = token;
-        batch.value.pos[0] = static_cast<llama_pos>(tokens.size()) + generated;
-        batch.value.n_seq_id[0] = 1;
-        batch.value.seq_id[0][0] = 0;
-        batch.value.logits[0] = 1;
-        if (llama_decode(pimpl->context, batch.value) != 0) {
-            return "Error: Cannot decode next token.";
-        }
-    }
-    pimpl->generation_seconds = std::chrono::duration<double>(
-        std::chrono::steady_clock::now()-decode_start).count();
-    return result;
+    LlamaTokenBackend port(pimpl->context, pimpl->vocab, sampler.get(), batch);
+    const std::uint32_t capacity = std::min<std::uint32_t>(n_ctx, plan.context_tokens == 0 ? n_ctx : plan.context_tokens);
+    GenerationTurn turn(port, clock, static_cast<std::uint32_t>(count), capacity, plan.limits());
+    EngineTurn out;
+    out.result = run_generation_turn(turn, plan.continuation(), request.intent, backend, request.cancel, request.pressure);
+    out.result.timings.prefill_ms = prefill_done - started;
+    if (out.result.stop == StopReason::DecodeError)
+        out.legacy_error = port.sample_failed ? "Error: Invalid token sampled." : "Error: Cannot decode next token.";
+    else if (out.result.stop == StopReason::OutputBytes)
+        out.legacy_error = "Error: Response exceeds maximum size.";
+    else if (out.result.stop == StopReason::InvalidOutput)
+        out.legacy_error = "Error: Model output is not valid UTF-8.";
+    pimpl->generated_tokens = static_cast<int>(out.result.counters.accepted);
+    pimpl->generation_seconds = static_cast<double>(out.result.timings.decode_ms) / 1000.0;
+    return record(std::move(out));
 }
 
 std::string Llama_Engine::predict_granite_single_turn(const std::string& user) {
@@ -397,9 +494,19 @@ std::string Llama_Engine::predict_granite_single_turn(const std::string& user) {
 
 std::string Llama_Engine::predict_granite_history(
     const std::vector<nanshe::core::ConversationHistory::Message>& turns) {
+    return legacy_text(generate_granite_history(turns, legacy_request()));
+}
+
+EngineTurn Llama_Engine::generate_granite_history(
+    const std::vector<nanshe::core::ConversationHistory::Message>& turns, const TypedTurnRequest& request) {
     using Role = nanshe::core::ConversationHistory::Role;
+    using nanshe::core::InferenceFailureCode;
+    using nanshe::core::DiagnosticCode;
+    const auto refuse = [&](const char* legacy, InferenceFailureCode f, DiagnosticCode d) {
+        return refused_turn(legacy, f, d, request.intent, backend_kind());
+    };
     if (!pimpl->model || !pimpl->context || !pimpl->vocab)
-        return "Error: Engine not ready.";
+        return refuse("Error: Engine not ready.", InferenceFailureCode::ModelUnavailable, DiagnosticCode::UnsupportedProfile);
     const auto meta = [this](const char* name) -> std::string {
         char value[256]{};
         const int32_t count = llama_model_meta_val_str(
@@ -411,9 +518,9 @@ std::string Llama_Engine::predict_granite_history(
     const char* templ = llama_model_chat_template(pimpl->model, nullptr);
     if (!templ || !chat::supports_granite33_text_profile(
             meta("general.architecture"), meta("general.basename"), templ))
-        return "Error: Unsupported Granite 3.3 chat metadata.";
+        return refuse("Error: Unsupported Granite 3.3 chat metadata.", InferenceFailureCode::FormatRejected, DiagnosticCode::UnsupportedProfile);
     if (turns.empty() || turns.back().role != Role::User)
-        return "Error: Pending user turn required.";
+        return refuse("Error: Pending user turn required.", InferenceFailureCode::InvalidInput, DiagnosticCode::BadInput);
 
     // Retry a token-overflowing prompt with oldest complete pairs removed.
     // The newest pending user is never removed. Actual history is unchanged.
@@ -423,7 +530,7 @@ std::string Llama_Engine::predict_granite_history(
         std::string formatted;
         if (!chat::format_history(chat::DefaultSystem, window, formatted)) {
             if (window.size() >= 3) continue;
-            return "Error: Granite history contains unsupported text or size.";
+            return refuse("Error: Granite history contains unsupported text or size.", InferenceFailureCode::FormatRejected, DiagnosticCode::UnsafeLiteral);
         }
         const std::string system(chat::DefaultSystem);
         std::vector<llama_chat_message> ref;
@@ -439,29 +546,38 @@ std::string Llama_Engine::predict_granite_history(
         const int32_t required = llama_chat_apply_template(
             "granite", ref.data(), count, true, nullptr, 0);
         if (required <= 0 || static_cast<std::size_t>(required) != formatted.size())
-            return "Error: Pinned Granite template encoding mismatch.";
+            return refuse("Error: Pinned Granite template encoding mismatch.", InferenceFailureCode::FormatRejected, DiagnosticCode::UnsupportedProfile);
         std::string reference(static_cast<std::size_t>(required), '\0');
         const int32_t written = llama_chat_apply_template(
             "granite", ref.data(), count, true, reference.data(), required);
         if (written != required || reference != formatted)
-            return "Error: Pinned Granite template encoding mismatch.";
+            return refuse("Error: Pinned Granite template encoding mismatch.", InferenceFailureCode::FormatRejected, DiagnosticCode::UnsupportedProfile);
 
-        const std::string answer = predict_impl(formatted, true);
-        if ((answer == "Error: Prompt leaves insufficient context." ||
-             answer == "Error: Prompt token count exceeds model context.") &&
-            window.size() >= 3) continue;
+        EngineTurn answer = generate_formatted(formatted, true, request);
+        if (answer.result.outcome == nanshe::core::TurnOutcome::Refused &&
+            answer.result.failure == InferenceFailureCode::ContextLimit && window.size() >= 3) continue;
         return answer;
     }
-    return "Error: Granite prompt cannot fit model context.";
+    return refuse("Error: Granite prompt cannot fit model context.", InferenceFailureCode::ContextLimit, DiagnosticCode::None);
 }
 
 std::string Llama_Engine::predict_qwen4_history(
     const std::vector<nanshe::core::ConversationHistory::Message>& turns) {
+    return legacy_text(generate_qwen4_history(turns, legacy_request()));
+}
+
+EngineTurn Llama_Engine::generate_qwen4_history(
+    const std::vector<nanshe::core::ConversationHistory::Message>& turns, const TypedTurnRequest& request) {
     using Role = nanshe::core::ConversationHistory::Role;
+    using nanshe::core::InferenceFailureCode;
+    using nanshe::core::DiagnosticCode;
+    const auto refuse = [&](const char* legacy, InferenceFailureCode f, DiagnosticCode d) {
+        return refused_turn(legacy, f, d, request.intent, backend_kind());
+    };
     if (!pimpl->model || !pimpl->context || !pimpl->vocab)
-        return "Error: Engine not ready.";
+        return refuse("Error: Engine not ready.", InferenceFailureCode::ModelUnavailable, DiagnosticCode::UnsupportedProfile);
     if (turns.empty() || turns.back().role != Role::User)
-        return "Error: Pending user turn required.";
+        return refuse("Error: Pending user turn required.", InferenceFailureCode::InvalidInput, DiagnosticCode::BadInput);
     const auto meta = [this](const char* key) -> std::string {
         char buffer[256]{};
         const int32_t length = llama_model_meta_val_str(
@@ -474,10 +590,10 @@ std::string Llama_Engine::predict_qwen4_history(
     // This is NOT a synonym for the Granite 3.3 formatter. Only
     // Qwen-family GGUFs with a model-native template are eligible.
     if (architecture.rfind("qwen",0) != 0)
-        return "Error: Unsupported Qwen4 chat metadata.";
+        return refuse("Error: Unsupported Qwen4 chat metadata.", InferenceFailureCode::FormatRejected, DiagnosticCode::UnsupportedProfile);
     const char* templ = llama_model_chat_template(pimpl->model,nullptr);
     if (!templ || !*templ)
-        return "Error: Qwen4 native chat template is unavailable.";
+        return refuse("Error: Qwen4 native chat template is unavailable.", InferenceFailureCode::FormatRejected, DiagnosticCode::UnsupportedProfile);
     for (std::size_t begin = 0; begin < turns.size(); begin += 2) {
         std::vector<llama_chat_message> messages;
         messages.reserve(turns.size() - begin + 1);
@@ -495,28 +611,28 @@ std::string Llama_Engine::predict_qwen4_history(
                 turns[i].text.c_str()
             });
         }
-        if (!valid) return "Error: Qwen4 native chat template is unavailable.";
+        if (!valid)
+            return refuse("Error: Qwen4 native chat template is unavailable.", InferenceFailureCode::FormatRejected, DiagnosticCode::UnsafeLiteral);
         const int32_t needed=llama_chat_apply_template(
             templ,messages.data(),static_cast<int>(messages.size()),
             true,nullptr,0);
         if (needed<=0)
-            return "Error: Qwen4 native chat template is unavailable.";
+            return refuse("Error: Qwen4 native chat template is unavailable.", InferenceFailureCode::FormatRejected, DiagnosticCode::UnsupportedProfile);
         if (static_cast<std::size_t>(needed)>chat::MaxHistoryFormattedBytes) {
             if (turns.size()-begin>1) continue; // Remove only completed pairs.
-            return "Error: Qwen4 prompt cannot fit model context.";
+            return refuse("Error: Qwen4 prompt cannot fit model context.", InferenceFailureCode::ContextLimit, DiagnosticCode::None);
         }
         std::string formatted(static_cast<std::size_t>(needed),'\0');
         if (llama_chat_apply_template(
             templ,messages.data(),static_cast<int>(messages.size()),true,
             formatted.data(),needed)!=needed)
-            return "Error: Qwen4 native chat template is unavailable.";
-        const auto answer=predict_impl(formatted,true);
-        if ((answer=="Error: Prompt leaves insufficient context." ||
-             answer=="Error: Prompt token count exceeds model context.") &&
-            turns.size()-begin>1) continue;
+            return refuse("Error: Qwen4 native chat template is unavailable.", InferenceFailureCode::FormatRejected, DiagnosticCode::UnsupportedProfile);
+        EngineTurn answer=generate_formatted(formatted,true,request);
+        if (answer.result.outcome == nanshe::core::TurnOutcome::Refused &&
+            answer.result.failure == InferenceFailureCode::ContextLimit && turns.size()-begin>1) continue;
         return answer;
     }
-    return "Error: Qwen4 prompt cannot fit model context.";
+    return refuse("Error: Qwen4 prompt cannot fit model context.", InferenceFailureCode::ContextLimit, DiagnosticCode::None);
 }
 
 std::size_t Llama_Engine::get_memory_footprint() const {

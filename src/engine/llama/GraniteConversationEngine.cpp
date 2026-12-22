@@ -28,55 +28,102 @@ void GraniteConversationEngine::unload_model_asset() {
     model_.unload_model_asset();
 }
 
-std::string GraniteConversationEngine::predict_next_sequence(
-    const std::string& input) {
+nanshe::core::GenerationResult GraniteConversationEngine::generate(
+    const std::string& input, const ConversationTurnOptions& options) {
+    using namespace nanshe::core;
     // Preserve even oldest pairs that append_user might otherwise evict
     // if actual generation fails or the reply cannot be stored.
     auto before = history_;
-    if (!history_.append_user(input))
-        throw nanshe::core::InferenceFailure(nanshe::core::InferenceFailureCode::InvalidInput);
-    try {
-        const std::string answer =
-            profile_ == ConversationModelProfile::Qwen4
-                ? model_.predict_qwen4_history(history_.snapshot())
-                : model_.predict_granite_history(history_.snapshot());
-        // Legacy Llama errors use string prefixes: strictly DEV-only.
-        // A typed inference-result adapter is still future work.
-        using Error = nanshe::core::InferenceFailure;
-        using Code = nanshe::core::InferenceFailureCode;
-        // Only token counts/latency: never persist prompts, model replies,
-        // local path contents or retrieved evidence in backend metrics.
-        if (answer.compare(0, 7, "Error: ") != 0)
-            std::cerr << "[Nanshe] generation " << model_.last_generation_metrics()
-                      << '\n';
-        if (answer.compare(0, 7, "Error: ") == 0) {
-            // The original llama bridge reports strings rather than typed
-            // outcomes. Classify only known fixed errors; expose NO payload.
-            if (answer == "Error: Engine not ready.")
-                throw Error(Code::ModelUnavailable);
-            if (answer == "Error: Prompt leaves insufficient context." ||
-                answer == "Error: Prompt token count exceeds model context." ||
-                answer == "Error: Granite prompt cannot fit model context." ||
-                answer == "Error: Qwen4 prompt cannot fit model context.")
-                throw Error(Code::ContextLimit);
-            if (answer == "Error: Granite history contains unsupported text or size." ||
-                answer == "Error: Pinned Granite template encoding mismatch." ||
-                answer == "Error: Unsupported Qwen4 chat metadata." ||
-                answer == "Error: Qwen4 native chat template is unavailable.")
-                throw Error(Code::FormatRejected);
-            throw Error(Code::BackendError);
-        }
-        if (answer.empty()) throw Error(Code::EmptyOutput);
-        if (answer.size() > 1024) throw Error(Code::OutputTooLarge);
-        if (!chat::safe_literal_text(answer))
-            throw Error(Code::UnsafeOutput);
-        if (!history_.append_assistant(answer))
-            throw Error(Code::OutputTooLarge);
-        return answer;
-    } catch (...) {
-        history_ = std::move(before);
-        throw;
+    if (!history_.append_user(input)) {
+        GenerationResult r;
+        r.outcome = TurnOutcome::Refused;
+        r.stop = StopReason::AdmissionRefused;
+        r.failure = InferenceFailureCode::InvalidInput;
+        r.diagnostic = DiagnosticCode::BadInput;
+        r.intent = options.intent;
+        return r;
     }
+    TypedTurnRequest request;
+    request.intent = options.intent;
+    request.cancel = options.cancel;
+    request.pressure = options.pressure;
+    const SteadyMonoClock clock;
+    if (options.adaptive) {
+        request.planner = [&options, &clock](std::uint32_t prompt, std::uint32_t runtime, std::uint32_t train) {
+            PlanInput in;
+            in.intent = options.intent;
+            in.input_tokens = prompt;
+            in.runtime_context = runtime;
+            in.supported_context = train;
+            in.now_ms = clock.now_ms();
+            in.client_max_body_bytes = options.client_max_body_bytes;
+            in.client_deadline_ms = options.client_deadline_ms;
+            in.resource_token_ceiling = options.resource_token_ceiling;
+            const TurnPlan p = plan_turn(in, options.policy);
+            if (options.plan_description && p.admitted) *options.plan_description = describe_plan(p);
+            return p;
+        };
+    } else {
+        request.planner = [&options](std::uint32_t prompt, std::uint32_t runtime, std::uint32_t) {
+            const TurnPlan p = legacy_plan(prompt, runtime, 65536);
+            if (options.plan_description && p.admitted) *options.plan_description = describe_plan(p);
+            return p;
+        };
+    }
+    EngineTurn turn = profile_ == ConversationModelProfile::Qwen4
+        ? model_.generate_qwen4_history(history_.snapshot(), request)
+        : model_.generate_granite_history(history_.snapshot(), request);
+    GenerationResult r = std::move(turn.result);
+    // Only token counts/latency: never persist prompts, model replies,
+    // local path contents or retrieved evidence in backend metrics.
+    if (r.counters.sampled > 0)
+        std::cerr << "[Nanshe] generation " << model_.last_generation_metrics() << '\n';
+    // Literal safety applies to the delivered body too: model output is data and must not
+    // carry control-token prefixes back into a future prompt.
+    if (!r.body.empty() && !chat::safe_literal_text(r.body)) {
+        r.body.clear();
+        r.counters.body_bytes = 0;
+        r.outcome = TurnOutcome::Failed;
+        r.stop = StopReason::InvalidOutput;
+        r.diagnostic = DiagnosticCode::UnsafeLiteral;
+        r.failure = InferenceFailureCode::UnsafeOutput;
+    }
+    const bool deliverable = r.outcome == TurnOutcome::Completed || r.outcome == TurnOutcome::Partial;
+    if (deliverable) {
+        bool excerpted = false;
+        const std::string projection = replay_projection(r.body, r.outcome == TurnOutcome::Partial, 1024, excerpted);
+        if (!projection.empty() && chat::safe_literal_text(projection) && history_.append_assistant(projection)) {
+            r.history_committed = true;
+            r.history_excerpted = excerpted;
+            r.history_bytes = projection.size();
+            return r;
+        }
+    }
+    // Cancelled / Failed / Refused (or an unprojectable body): the turn is not replayed.
+    history_ = std::move(before);
+    r.history_committed = false;
+    return r;
+}
+
+std::string GraniteConversationEngine::predict_next_sequence(
+    const std::string& input) {
+    using Error = nanshe::core::InferenceFailure;
+    using Code = nanshe::core::InferenceFailureCode;
+    using nanshe::core::TurnOutcome;
+    // Legacy IEngine contract: historical 128-token budget, no continuation. A body longer
+    // than the 1,024-byte replay limit is now DELIVERED (history keeps a marked excerpt)
+    // instead of being discarded with OutputTooLarge.
+    const auto r = generate(input, ConversationTurnOptions{});
+    if (r.outcome == TurnOutcome::Completed || r.outcome == TurnOutcome::Partial) return r.body;
+    if (r.outcome == TurnOutcome::Cancelled) throw Error(Code::BackendError);
+    throw Error(r.failure == Code::None ? Code::BackendError : r.failure);
+}
+
+nanshe::core::GenerationResult GraniteConversationEngine::generate_turn(
+    std::string_view prompt, const std::atomic<bool>* cancel) {
+    ConversationTurnOptions options;      // legacy budget: truthful stop reasons, no limit raise
+    options.cancel = cancel;
+    return generate(std::string(prompt), options);
 }
 
 

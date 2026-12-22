@@ -3,8 +3,13 @@
 
 #include <core/ConversationHistory.h>
 #include <core/IEngine.h>
+#include <core/ITypedEngine.h>
 #include <engine/llama/Llama_Engine.h>
 #include <engine/llama/GpuOffloadPolicy.h>
+#include <core/GenerationOutcome.h>
+#include <core/InferencePlanner.h>
+#include <atomic>
+#include <functional>
 #include <string>
 
 namespace nanshe::engine::llama {
@@ -12,7 +17,22 @@ namespace nanshe::engine::llama {
 // One local in-memory Granite conversation, exclusively worker-owned.
 // No multi-client sessions, authentication, tools or listener.
 enum class ConversationModelProfile { Granite33, Qwen4 };
-class GraniteConversationEngine final : public nanshe::core::IEngine {
+
+// Adaptive options for one conversation turn. `adaptive == false` reproduces the historical
+// budget exactly (128 tokens, no continuation) while still reporting typed stop reasons.
+struct ConversationTurnOptions {
+    bool adaptive = false;
+    nanshe::core::TaskIntent intent = nanshe::core::TaskIntent::QuickChat;
+    nanshe::core::PlannerPolicy policy{};
+    std::uint64_t client_max_body_bytes = 0;     // 0 = service ceiling
+    std::uint64_t client_deadline_ms = 0;        // absolute SteadyMonoClock ms, 0 = none
+    std::uint32_t resource_token_ceiling = 0;    // governor ceiling, 0 = none
+    const std::atomic<bool>* cancel = nullptr;
+    const std::function<bool()>* pressure = nullptr;
+    std::string* plan_description = nullptr;     // receives describe_plan() of the admitted plan
+};
+
+class GraniteConversationEngine final : public nanshe::core::IEngine, public nanshe::core::ITypedEngine {
 public:
     explicit GraniteConversationEngine(
         ConversationModelProfile profile = ConversationModelProfile::Granite33,
@@ -21,6 +41,14 @@ public:
     std::string backend_diagnostics() const;
     void unload_model_asset() override;
     std::string predict_next_sequence(const std::string& input) override;
+    // Typed turn: full body is delivered; history gets a bounded replay projection
+    // (Completed: full or excerpt; Partial: marked incomplete; Cancelled/Failed/Refused:
+    // rolled back). Never throws for model outcomes.
+    nanshe::core::GenerationResult generate(const std::string& input, const ConversationTurnOptions& options);
+    // ITypedEngine (worker): legacy budget with typed outcome and cooperative cancellation.
+    nanshe::core::GenerationResult generate_turn(std::string_view prompt, const std::atomic<bool>* cancel) override;
+    bool set_thread_count(std::uint32_t threads) noexcept { return model_.set_thread_count(threads); }
+    std::string last_generation_summary() const { return model_.last_generation_summary(); }
     std::size_t get_memory_footprint() const override;
     void clear_compute_state() override;
     // Restore only validated complete conversation pairs BEFORE the worker

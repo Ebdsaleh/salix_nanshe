@@ -8,9 +8,29 @@
 #include <memory>
 #include <vector>
 #include <core/ConversationHistory.h>
+#include <core/GenerationOutcome.h>
+#include <core/InferencePlanner.h>
+#include <atomic>
+#include <cstdint>
+#include <functional>
 
 
 namespace nanshe::engine::llama {
+    // Adaptive checkpoint 01/05: one typed request for the worker-owned turn. The planner
+    // callback receives the ACTUAL tokenized prompt length and runtime/training context and
+    // returns the immutable plan (or a refusal). Cancel/pressure are observed at token
+    // boundaries; a blocked backend call is not pre-empted.
+    struct TypedTurnRequest {
+        nanshe::core::TaskIntent intent = nanshe::core::TaskIntent::QuickChat;
+        std::function<nanshe::core::TurnPlan(std::uint32_t prompt_tokens, std::uint32_t runtime_context,
+                                             std::uint32_t training_context)> planner;
+        const std::atomic<bool>* cancel = nullptr;
+        const std::function<bool()>* pressure = nullptr;
+    };
+    struct EngineTurn {
+        nanshe::core::GenerationResult result;
+        std::string legacy_error;    // exact historical "Error: ..." text for legacy callers
+    };
     class Llama_Engine : public nanshe::core::IEngine {
     public:
         Llama_Engine();
@@ -34,11 +54,23 @@ namespace nanshe::engine::llama {
         // template. No user-supplied template/script is evaluated by Nanshe.
         std::string predict_qwen4_history(
             const std::vector<nanshe::core::ConversationHistory::Message>& turns);
+        // Typed variants (same formatting/template checks as the legacy ones).
+        EngineTurn generate_granite_history(
+            const std::vector<nanshe::core::ConversationHistory::Message>& turns, const TypedTurnRequest& request);
+        EngineTurn generate_qwen4_history(
+            const std::vector<nanshe::core::ConversationHistory::Message>& turns, const TypedTurnRequest& request);
+        EngineTurn generate_formatted(const std::string& formatted, bool parse_special, const TypedTurnRequest& request);
+        // Before load only (1..64). Default 4 preserves the historical configuration.
+        bool set_thread_count(std::uint32_t threads) noexcept;
+        std::uint32_t thread_count() const noexcept;
+        nanshe::core::BackendKind backend_kind() const noexcept;
+        std::string last_generation_summary() const;
         size_t get_memory_footprint() const override;
         void clear_compute_state() override;
     
     private:
         std::string predict_impl(const std::string& input_text, bool parse_special);
+        static TypedTurnRequest legacy_request();
         struct Pimpl;
         std::unique_ptr<Pimpl> pimpl;
 
