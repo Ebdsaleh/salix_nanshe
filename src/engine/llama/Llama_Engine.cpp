@@ -710,6 +710,53 @@ EngineTurn Llama_Engine::generate_qwen4_history(
     return refuse("Error: Qwen4 prompt cannot fit model context.", InferenceFailureCode::ContextLimit, DiagnosticCode::None);
 }
 
+EngineTurn Llama_Engine::generate_stage(std::string_view system, std::string_view user,
+                                        const TypedTurnRequest& request, bool qwen_native_template) {
+    using nanshe::core::InferenceFailureCode;
+    using nanshe::core::DiagnosticCode;
+    const auto refuse = [&](const char* legacy, InferenceFailureCode f, DiagnosticCode d) {
+        return refused_turn(legacy, f, d, request.intent, backend_kind());
+    };
+    if (!pimpl->model || !pimpl->context || !pimpl->vocab)
+        return refuse("Error: Engine not ready.", InferenceFailureCode::ModelUnavailable, DiagnosticCode::UnsupportedProfile);
+    if (system.empty() || user.empty() || system.size() > chat::MaxSystemBytes ||
+        user.size() > chat::MaxStageUserBytes || !chat::safe_literal_text(system) || !chat::safe_literal_text(user))
+        return refuse("Error: Stage text is unsupported or too large.", InferenceFailureCode::InvalidInput, DiagnosticCode::UnsafeLiteral);
+    const auto meta = [this](const char* key) -> std::string {
+        char buffer[256]{};
+        const int32_t length = llama_model_meta_val_str(pimpl->model, key, buffer, sizeof(buffer));
+        return length > 0 && static_cast<std::size_t>(length) < sizeof(buffer)
+            ? std::string(buffer, static_cast<std::size_t>(length)) : std::string{};
+    };
+    const std::string sys(system), usr(user);
+    const llama_chat_message messages[2] = {{"system", sys.c_str()}, {"user", usr.c_str()}};
+    const char* templ = llama_model_chat_template(pimpl->model, nullptr);
+    std::string formatted;
+    if (!qwen_native_template) {
+        if (!templ || !chat::supports_granite33_text_profile(meta("general.architecture"), meta("general.basename"), templ))
+            return refuse("Error: Unsupported Granite 3.3 chat metadata.", InferenceFailureCode::FormatRejected, DiagnosticCode::UnsupportedProfile);
+        if (!chat::format_stage_turn(system, user, formatted))
+            return refuse("Error: Stage text is unsupported or too large.", InferenceFailureCode::FormatRejected, DiagnosticCode::UnsafeLiteral);
+        const int32_t required = llama_chat_apply_template("granite", messages, 2, true, nullptr, 0);
+        if (required <= 0 || static_cast<std::size_t>(required) != formatted.size())
+            return refuse("Error: Pinned Granite template encoding mismatch.", InferenceFailureCode::FormatRejected, DiagnosticCode::UnsupportedProfile);
+        std::string reference(static_cast<std::size_t>(required), '\0');
+        if (llama_chat_apply_template("granite", messages, 2, true, reference.data(), required) != required || reference != formatted)
+            return refuse("Error: Pinned Granite template encoding mismatch.", InferenceFailureCode::FormatRejected, DiagnosticCode::UnsupportedProfile);
+    } else {
+        if (meta("general.architecture").rfind("qwen", 0) != 0 || !templ || !*templ)
+            return refuse("Error: Unsupported Qwen4 chat metadata.", InferenceFailureCode::FormatRejected, DiagnosticCode::UnsupportedProfile);
+        const int32_t needed = llama_chat_apply_template(templ, messages, 2, true, nullptr, 0);
+        if (needed <= 0 || static_cast<std::size_t>(needed) > chat::MaxHistoryFormattedBytes)
+            return refuse("Error: Qwen4 stage prompt cannot be formatted.", InferenceFailureCode::ContextLimit, DiagnosticCode::None);
+        formatted.assign(static_cast<std::size_t>(needed), '\0');
+        if (llama_chat_apply_template(templ, messages, 2, true, formatted.data(), needed) != needed)
+            return refuse("Error: Qwen4 native chat template is unavailable.", InferenceFailureCode::FormatRejected, DiagnosticCode::UnsupportedProfile);
+    }
+    PreparedTurn prepared = prepare_formatted(formatted, true, request);
+    return run_prepared(prepared, request);   // fresh KV: no state shared with any other request
+}
+
 std::size_t Llama_Engine::get_memory_footprint() const {
     // Lower bound only: excludes context, backend buffers and possible GPU memory.
     return pimpl->model ? static_cast<std::size_t>(llama_model_size(pimpl->model)) : 0;

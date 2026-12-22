@@ -144,6 +144,49 @@ nanshe::core::GenerationResult GraniteConversationEngine::generate_turn(
 }
 
 
+nanshe::core::GenerationResult GraniteConversationEngine::generate_stage(
+    std::string_view system, std::string_view user, const nanshe::core::TypedTurnOptions& typed) {
+    using namespace nanshe::core;
+    std::string plan_text;
+    TypedTurnRequest request;
+    request.intent = typed.intent;
+    request.cancel = typed.cancel;
+    request.pressure = typed.pressure;
+    const SteadyMonoClock clock;
+    const PlannerPolicy policy{};
+    request.planner = [&](std::uint32_t prompt, std::uint32_t runtime, std::uint32_t train) {
+        PlanInput in;
+        in.intent = typed.intent;
+        in.input_tokens = prompt;
+        in.runtime_context = runtime;
+        in.supported_context = train;
+        in.now_ms = clock.now_ms();
+        in.client_max_body_bytes = typed.client_max_body_bytes;
+        in.client_deadline_ms = typed.client_deadline_ms;
+        in.resource_token_ceiling = typed.max_total_tokens;
+        const TurnPlan p = plan_turn(in, policy);
+        if (p.admitted) plan_text = describe_plan(p);
+        return p;
+    };
+    EngineTurn turn = model_.generate_stage(system, user, request, profile_ == ConversationModelProfile::Qwen4);
+    GenerationResult r = std::move(turn.result);
+    if (r.plan.empty()) r.plan = plan_text;
+    if (r.counters.sampled > 0)
+        std::cerr << "[Nanshe] stage generation " << model_.last_generation_metrics() << '\n';
+    if (!r.body.empty() && !chat::safe_literal_text(r.body)) {
+        r.body.clear();
+        r.counters.body_bytes = 0;
+        r.outcome = TurnOutcome::Failed;
+        r.stop = StopReason::InvalidOutput;
+        r.diagnostic = DiagnosticCode::UnsafeLiteral;
+        r.failure = InferenceFailureCode::UnsafeOutput;
+    }
+    r.history_committed = false;   // stage text never enters the user conversation
+    r.history_excerpted = false;
+    r.replay_text.clear();
+    return r;
+}
+
 bool GraniteConversationEngine::restore_conversation(
     const nanshe::core::ConversationHistory& source) {
     if(source.has_pending_user() || source.complete_pairs()>4 ||

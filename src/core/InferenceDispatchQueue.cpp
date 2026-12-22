@@ -1,4 +1,5 @@
 #include <core/InferenceDispatchQueue.h>
+#include <core/StagePrompt.h>
 
 #include <algorithm>
 #include <limits>
@@ -24,6 +25,26 @@ InferenceDispatchQueue::Submission InferenceDispatchQueue::submit(
         prompt.find('\0') != std::string_view::npos) {
         return {SubmitStatus::Invalid, 0};
     }
+    Job job;
+    job.prompt = std::string(prompt);
+    return enqueue(std::move(job));
+}
+
+InferenceDispatchQueue::Submission InferenceDispatchQueue::submit_stage(
+    std::string_view system, std::string_view user) {
+    if (system.empty() || user.empty() || system.size() > kMaxStageSystemBytes ||
+        user.size() > kMaxStageUserBytes || system.find('\0') != std::string_view::npos ||
+        user.find('\0') != std::string_view::npos) {
+        return {SubmitStatus::Invalid, 0};
+    }
+    Job job;
+    job.prompt = std::string(user);
+    job.system = std::string(system);
+    job.stage = true;
+    return enqueue(std::move(job));
+}
+
+InferenceDispatchQueue::Submission InferenceDispatchQueue::enqueue(Job job) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (state_ != State::Open) return {SubmitStatus::Closed, 0};
     if (queue_.size() >= max_pending_) return {SubmitStatus::Full, 0};
@@ -32,7 +53,8 @@ InferenceDispatchQueue::Submission InferenceDispatchQueue::submit(
         return {SubmitStatus::Closed, 0};
     }
     const std::uint64_t id = next_id_;
-    queue_.push_back({id, std::string(prompt)});
+    job.id = id;
+    queue_.push_back(std::move(job));
     ++next_id_;
     changed_.notify_all();
     return {SubmitStatus::Accepted, id};

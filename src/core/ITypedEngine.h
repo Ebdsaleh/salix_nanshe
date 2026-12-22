@@ -18,11 +18,25 @@ struct TypedTurnOptions {
     std::uint64_t client_deadline_ms = 0;        // absolute SteadyMonoClock ms, 0 = none
     const std::atomic<bool>* cancel = nullptr;
     const std::function<bool()>* pressure = nullptr;
+    std::uint32_t max_total_tokens = 0;          // stage/parent ceiling on generated tokens, 0 = none
 };
 class ITypedEngine {
 public:
     virtual ~ITypedEngine() = default;
     virtual GenerationResult generate_turn(std::string_view prompt, const TypedTurnOptions& options) = 0;
+    // Internal BICP stage turn (core/StagePrompt.h): stateless, isolated from the conversation
+    // history, always adaptive-planned on actual tokens. Engines without it refuse.
+    virtual GenerationResult generate_stage(std::string_view system, std::string_view user,
+                                            const TypedTurnOptions& options) {
+        (void)system; (void)user;
+        GenerationResult r;
+        r.outcome = TurnOutcome::Refused;
+        r.stop = StopReason::AdmissionRefused;
+        r.failure = InferenceFailureCode::InvalidInput;
+        r.diagnostic = DiagnosticCode::UnsupportedProfile;
+        r.intent = options.intent;
+        return r;
+    }
 };
 } // namespace nanshe::core
 #endif

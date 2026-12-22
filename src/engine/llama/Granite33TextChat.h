@@ -60,5 +60,14 @@ bool format_history(
     const std::vector<nanshe::core::ConversationHistory::Message>& turns,
     std::string& result);
 
+// Internal BICP stage turn (core/StagePrompt.h): one trusted system instruction and one
+// bounded user message of literal stage data, within the 8,192-byte multi-turn bound.
+// Same literal-safety rules; token capacity is still checked after tokenisation.
+constexpr std::size_t MaxStageUserBytes = 4096;
+bool format_stage_turn(
+    std::string_view system,
+    std::string_view user,
+    std::string& result);
+
 } // namespace nanshe::engine::llama::chat
 #endif

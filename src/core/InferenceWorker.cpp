@@ -32,7 +32,21 @@ InferenceWorker::Ticket InferenceWorker::submit(std::string_view prompt, const S
     if (outstanding_.size() >= max_outstanding_) {
         return {InferenceDispatchQueue::SubmitStatus::Full, 0, {}};
     }
-    auto request = queue_.submit(prompt);
+    return admit(queue_.submit(prompt), options);
+}
+
+InferenceWorker::Ticket InferenceWorker::submit_stage(std::string_view system, std::string_view user,
+                                                      const SubmitOptions& options) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (outstanding_.size() >= max_outstanding_) {
+        return {InferenceDispatchQueue::SubmitStatus::Full, 0, {}};
+    }
+    return admit(queue_.submit_stage(system, user), options);
+}
+
+// Caller holds mutex_.
+InferenceWorker::Ticket InferenceWorker::admit(InferenceDispatchQueue::Submission request,
+                                               const SubmitOptions& options) {
     if (request.status != InferenceDispatchQueue::SubmitStatus::Accepted) {
         return {request.status, 0, {}};
     }
@@ -101,7 +115,9 @@ void InferenceWorker::run() noexcept {
                 turn.client_deadline_ms = options.client_deadline_ms;
                 turn.cancel = &active_cancel_;
                 turn.pressure = options.pressure;
-                outcome.typed = typed->generate_turn(job.prompt, turn);
+                turn.max_total_tokens = options.token_ceiling;
+                outcome.typed = job.stage ? typed->generate_stage(job.system, job.prompt, turn)
+                                          : typed->generate_turn(job.prompt, turn);
                 outcome.has_typed = true;
                 switch (outcome.typed.outcome) {
                 case TurnOutcome::Completed:
@@ -119,6 +135,8 @@ void InferenceWorker::run() noexcept {
                         ? InferenceFailureCode::BackendError : outcome.typed.failure;
                     break;
                 }
+            } else if (job.stage) {
+                outcome = {ResultCode::Failed, {}, InferenceFailureCode::InvalidInput};
             } else {
                 outcome.text = engine_->predict_next_sequence(job.prompt);
                 outcome.code = ResultCode::Completed;

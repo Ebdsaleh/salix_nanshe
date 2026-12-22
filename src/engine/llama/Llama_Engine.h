@@ -5,6 +5,7 @@
 #include <core/IEngine.h>
 #include <engine/llama/GpuOffloadPolicy.h>
 #include <string>
+#include <string_view>
 #include <memory>
 #include <vector>
 #include <core/ConversationHistory.h>
@@ -66,6 +67,11 @@ namespace nanshe::engine::llama {
         EngineTurn generate_qwen4_history(
             const std::vector<nanshe::core::ConversationHistory::Message>& turns, const TypedTurnRequest& request);
         EngineTurn generate_formatted(const std::string& formatted, bool parse_special, const TypedTurnRequest& request);
+        // Internal BICP stage turn: trusted system + bounded literal user data, no history.
+        // Granite uses the pinned formatter (cross-checked against llama.cpp); Qwen uses the
+        // model-native template. Planned on actual tokens; refused when it cannot fit.
+        EngineTurn generate_stage(std::string_view system, std::string_view user,
+                                  const TypedTurnRequest& request, bool qwen_native_template);
         // Before load only (1..64). Default 4 preserves the historical configuration.
         bool set_thread_count(std::uint32_t threads) noexcept;
         std::uint32_t thread_count() const noexcept;

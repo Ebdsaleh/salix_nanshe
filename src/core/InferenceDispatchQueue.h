@@ -18,7 +18,9 @@ class InferenceDispatchQueue final {
 public:
     struct Job {
         std::uint64_t id = 0;
-        std::string prompt;
+        std::string prompt;          // public prompt, or the stage user message
+        std::string system{};        // stage only: trusted fixed instruction
+        bool stage = false;          // internal BICP stage turn (stateless, no history)
     };
     enum class SubmitStatus { Accepted, Invalid, Full, Closed };
     struct Submission {
@@ -32,6 +34,9 @@ public:
                                     std::size_t max_prompt_bytes = 1024);
 
     Submission submit(std::string_view prompt);
+    // Internal BICP stage seam: bounded by kMaxStageSystemBytes / kMaxStageUserBytes, not by
+    // the public max_prompt_bytes. Same FIFO, same single worker (no second scheduler).
+    Submission submit_stage(std::string_view system, std::string_view user);
     TakeStatus wait_next(Job& result, std::chrono::milliseconds timeout);
     bool finish(std::uint64_t job_id);
     bool cancel_pending(std::uint64_t job_id);
@@ -43,6 +48,7 @@ public:
     bool is_closed() const;
 
 private:
+    Submission enqueue(Job job);
     enum class State { Open, Draining, Discarding };
     const std::size_t max_pending_;
     const std::size_t max_prompt_bytes_;

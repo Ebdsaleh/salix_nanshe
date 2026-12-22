@@ -91,6 +91,34 @@ bool format_single_user_turn(
 }
 
 
+bool format_stage_turn(
+    std::string_view system,
+    std::string_view user,
+    std::string& result) {
+    if (system.empty() || user.empty() || system.size() > MaxSystemBytes ||
+        user.size() > MaxStageUserBytes || !safe_text(system) || !safe_text(user)) {
+        return false;
+    }
+    std::string formatted;
+    formatted.reserve(system.size() + user.size() + 96);
+    const auto append_message = [&formatted](std::string_view role, std::string_view text) {
+        formatted.append(StartRole.data(), StartRole.size());
+        formatted.append(role.data(), role.size());
+        formatted.append(EndRole.data(), EndRole.size());
+        formatted.append(text.data(), text.size());
+        formatted.append(EndText.data(), EndText.size());
+        formatted += '\n';
+    };
+    append_message("system", system);
+    append_message("user", user);
+    formatted.append(StartRole.data(), StartRole.size());
+    formatted += "assistant";
+    formatted.append(EndRole.data(), EndRole.size());
+    if (formatted.size() > MaxHistoryFormattedBytes) return false;
+    result = std::move(formatted);
+    return true;
+}
+
 bool format_history(
     std::string_view system,
     const std::vector<nanshe::core::ConversationHistory::Message>& turns,

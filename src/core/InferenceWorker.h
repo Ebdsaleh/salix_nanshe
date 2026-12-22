@@ -64,9 +64,13 @@ public:
         std::uint64_t client_max_body_bytes = 0;
         std::uint64_t client_deadline_ms = 0;             // absolute SteadyMonoClock ms
         const std::function<bool()>* pressure = nullptr;  // must outlive the request
+        std::uint32_t token_ceiling = 0;                  // generated-token ceiling, 0 = none
     };
     Ticket submit(std::string_view prompt);
     Ticket submit(std::string_view prompt, const SubmitOptions& options);
+    // Internal BICP stage turn (core/StagePrompt.h). Requires a typed engine; never touches the
+    // conversation history. Bounded separately from the public 1,024-byte prompt admission.
+    Ticket submit_stage(std::string_view system, std::string_view user, const SubmitOptions& options);
     bool cancel_pending(std::uint64_t id);
     // Cooperative cancellation of the ACTIVE job (typed engines only): observed at the next
     // token boundary; the result is Cancelled once the engine actually stops.
@@ -77,6 +81,7 @@ public:
     bool is_closed() const;
 
 private:
+    Ticket admit(InferenceDispatchQueue::Submission request, const SubmitOptions& options);
     void run() noexcept;
     void cancel_unresolved() noexcept;
     InferenceDispatchQueue queue_;

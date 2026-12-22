@@ -48,6 +48,9 @@ public:
     // ITypedEngine (worker): typed outcome, adaptive or legacy budget, cooperative cancellation.
     nanshe::core::GenerationResult generate_turn(std::string_view prompt,
                                                  const nanshe::core::TypedTurnOptions& options) override;
+    // BICP stage (worker submit_stage): stateless, adaptive-planned, never touches history_.
+    nanshe::core::GenerationResult generate_stage(std::string_view system, std::string_view user,
+                                                  const nanshe::core::TypedTurnOptions& options) override;
     bool set_thread_count(std::uint32_t threads) noexcept { return model_.set_thread_count(threads); }
     std::string last_generation_summary() const { return model_.last_generation_summary(); }
     std::size_t get_memory_footprint() const override;
