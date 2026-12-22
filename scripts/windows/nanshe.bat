@@ -13,6 +13,8 @@ if /I "%NANSHE_ACTION%"=="doctor" goto :doctor
 if /I "%NANSHE_ACTION%"=="pull" goto :pull
 if /I "%NANSHE_ACTION%"=="sync-model" goto :sync_model_entry
 if /I "%NANSHE_ACTION%"=="sync-model-stable" goto :sync_model
+if /I "%NANSHE_ACTION%"=="accept-pinned" goto :accept_pinned_entry
+if /I "%NANSHE_ACTION%"=="accept-pinned-stable" goto :accept_pinned
 if /I "%NANSHE_ACTION%"=="archive-legacy" goto :archive_legacy
 if /I "%NANSHE_ACTION%"=="configure" goto :configure
 if /I "%NANSHE_ACTION%"=="build" goto :build
@@ -68,6 +70,8 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo   doctor     Windows compiler, Ninja, CMake and CTest preflight
  echo   pull       Explicit clean-tree-only Git pull --ff-only
  echo   sync-model Clean-tree pull, CPU build/all tests, unique Desktop ZIP/log per run
+ echo   accept-pinned SHA  Exact 40-hex HEAD + clean tree or STOP; NO pull; CPU build/all tests,
+ echo              operator chat-tools probe, fixture byte diagnosis, unique Desktop ZIP/log
  echo   archive-legacy Explicitly archive/organize old flat CTest logs (no new tests)
  echo   configure  Configure separate out\win-x64-Debug or Release build
  echo   build      Build the selected configuration
@@ -215,6 +219,100 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  if errorlevel 1 exit /b 1
  call "%~f0" status
  exit /b %ERRORLEVEL%
+
+:accept_pinned_entry
+ rem Exact-source native acceptance. The pin is checked BEFORE anything is built, and the
+ rem checkout is never pulled, reset, cleaned or checked out: a mismatch only stops.
+ if "%~2"=="" (
+     echo [NANSHE] RED: accept-pinned needs the exact 40-character candidate SHA. Nothing was built.
+     exit /b 2
+ )
+ if not "%~3"=="" (
+     echo [NANSHE] RED: accept-pinned takes exactly one SHA. Nothing was built.
+     exit /b 2
+ )
+ where py >nul 2>&1
+ if errorlevel 1 (
+     echo [NANSHE] RED: Python 3 launcher required for the source pin check. Nothing was built.
+     exit /b 2
+ )
+ py -3 "%NANSHE_SCRIPT_DIR%nanshe_source_pin.py" check "%NANSHE_ROOT%" "%~2"
+ if errorlevel 1 (
+     echo [NANSHE] RED: Source pin check failed; stopped before any build. Nothing was changed.
+     exit /b 4
+ )
+ if not exist "%NANSHE_LOG_DIR%" mkdir "%NANSHE_LOG_DIR%"
+ if errorlevel 1 exit /b 3
+ set "NANSHE_SNAPSHOT_DIR=%NANSHE_LOG_DIR%\runner-snapshots"
+ if not exist "%NANSHE_SNAPSHOT_DIR%" mkdir "%NANSHE_SNAPSHOT_DIR%"
+ if errorlevel 1 exit /b 3
+ set "NANSHE_SNAPSHOT_ID="
+ for /f "delims=" %%R in ('cmake -P "%NANSHE_SCRIPT_DIR%new_run_id.cmake"') do set "NANSHE_SNAPSHOT_ID=%%R"
+ if not defined NANSHE_SNAPSHOT_ID (
+     echo [NANSHE] RED: Could not allocate a safe runner snapshot identity.
+     exit /b 3
+ )
+ set "NANSHE_SNAPSHOT_RUNNER=%NANSHE_SNAPSHOT_DIR%\nanshe-runner-%NANSHE_SNAPSHOT_ID%.bat"
+ if exist "%NANSHE_SNAPSHOT_RUNNER%" (
+     echo [NANSHE] RED: Runner snapshot filename collision.
+     exit /b 3
+ )
+ copy /b "%~f0" "%NANSHE_SNAPSHOT_RUNNER%" >nul
+ if errorlevel 1 (
+     echo [NANSHE] RED: Could not preserve stable batch runner snapshot.
+     exit /b 3
+ )
+ echo [NANSHE] Running pinned acceptance from immutable external runner snapshot.
+ call "%NANSHE_SNAPSHOT_RUNNER%" accept-pinned-stable "%~2" & exit /b
+
+:accept_pinned
+ call :begin_evidence
+ if errorlevel 1 exit /b 3
+ echo [NANSHE] Pinned acceptance evidence run: %NANSHE_RUN_ID%
+ echo [NANSHE] Capturing pin, build, CTests and operator probe; full transcript prints at completion.
+ call :accept_pinned_core "%~2" >"%NANSHE_EVIDENCE_DIR%\console_output.txt" 2>&1
+ set "NANSHE_RUN_RC=%ERRORLEVEL%"
+ type "%NANSHE_EVIDENCE_DIR%\console_output.txt"
+ set "NANSHE_OUTCOME=PASS"
+ if not "%NANSHE_RUN_RC%"=="0" set "NANSHE_OUTCOME=FAIL"
+ call :publish_evidence
+ if errorlevel 1 (
+     echo [NANSHE] RED: Evidence packaging failed. Original logs remain in "%NANSHE_EVIDENCE_DIR%".
+     if "%NANSHE_RUN_RC%"=="0" exit /b 3
+ )
+ exit /b %NANSHE_RUN_RC%
+
+:accept_pinned_core
+ rem Same build and tests as sync-model, without its pull. First failure wins the exit code,
+ rem but later read-only steps still run so the evidence is complete.
+ py -3 "%NANSHE_SCRIPT_DIR%nanshe_source_pin.py" check "%NANSHE_ROOT%" "%~1" --record "%NANSHE_EVIDENCE_DIR%\pinned_source_before_build.txt"
+ if errorlevel 1 (
+     echo [NANSHE] RED: Source pin check failed inside the run; nothing was built.
+     exit /b 4
+ )
+ git -C "%NANSHE_ROOT%" log -1 --oneline
+ call "%NANSHE_SCRIPT_DIR%prepare-nanshe.bat"
+ if errorlevel 1 exit /b 1
+ set "NANSHE_PIN_RC=0"
+ call "%~f0" model-full
+ if errorlevel 1 set "NANSHE_PIN_RC=1"
+ py -3 "%NANSHE_SCRIPT_DIR%nanshe_source_pin.py" check "%NANSHE_ROOT%" "%~1" --record "%NANSHE_EVIDENCE_DIR%\pinned_source_after_build.txt"
+ if errorlevel 1 (
+     echo [NANSHE] RED: The checkout changed during the run; results do not describe the pinned source.
+     if "%NANSHE_PIN_RC%"=="0" set "NANSHE_PIN_RC=4"
+ )
+ py -3 "%NANSHE_SCRIPT_DIR%nanshe_source_pin.py" diagnose "%NANSHE_ROOT%" --record "%NANSHE_EVIDENCE_DIR%\fixture_bytes.txt"
+ if errorlevel 1 echo [NANSHE] NOTE: fixture bytes differ from committed blobs; see fixture_bytes.txt. Nothing was changed.
+ if exist "%NANSHE_MODEL_BUILD%\nanshe-model-conversation.exe" (
+     py -3 "%NANSHE_SCRIPT_DIR%nanshe_operator_probe.py" "%NANSHE_MODEL_BUILD%\nanshe-model-conversation.exe" "%NANSHE_ROOT%" "%NANSHE_EVIDENCE_DIR%"
+     if errorlevel 1 if "%NANSHE_PIN_RC%"=="0" set "NANSHE_PIN_RC=5"
+ ) else (
+     echo [NANSHE] RED: nanshe-model-conversation.exe was not built; operator probe NOT RUN.
+     if "%NANSHE_PIN_RC%"=="0" set "NANSHE_PIN_RC=5"
+ )
+ call "%~f0" status
+ echo [NANSHE] Pinned acceptance exit code %NANSHE_PIN_RC% (0 pass, 1 build/CTest, 4 source changed, 5 operator probe)
+ exit /b %NANSHE_PIN_RC%
 
 :begin_evidence
  if not defined NANSHE_ARCHIVE_DIR (

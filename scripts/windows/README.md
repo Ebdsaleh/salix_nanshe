@@ -203,6 +203,24 @@ a new, small batch-workflow acceptance gate, not a newly accepted native
 result. A real Granite named-pipe loopback remains a separate controlled
 runtime experiment.
 
+## Exact-source acceptance (`accept-pinned`)
+
+```bat
+call scripts\windows\nanshe.bat accept-pinned <40-character commit SHA>
+```
+
+- Before anything is built, `nanshe_source_pin.py check` requires `HEAD` to be exactly that
+  commit and `git status` to show no tracked change and no untracked file. Otherwise it stops
+  with exit code 4 and lists what it found. It never pulls, fetches, resets, cleans or checks
+  out; a remote branch that moved on is reported, not followed.
+- Then it runs the same CPU llama build and CTests as `sync-model`, re-checks the pin after
+  the build, records a read-only byte diagnosis of `tests/fixtures/vccc`, and runs the
+  chat-tools operator probe (`nanshe_operator_probe.py`: staged reading, request issue,
+  captured VCCC consignment import and acknowledgement) with the saved Granite profile.
+- Evidence (pin records, console, CTest logs, probe transcript, model answers for human
+  review) goes into the usual unique Desktop ZIP.
+- Exit codes: 0 pass, 1 build/CTest, 2 usage, 4 source pin, 5 operator probe.
+
 ## Private active_model configuration (not in the public repository)
 
 The model alias resolves from `NANSHE_MODEL` if explicitly set, then from

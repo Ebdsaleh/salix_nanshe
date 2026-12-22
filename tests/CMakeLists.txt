@@ -394,6 +394,26 @@ if(WIN32)
     endif()
 endif()
 
+# Native acceptance helpers (B02-W pin gate): exact-SHA/clean-tree check and read-only
+# fixture byte diagnosis on disposable git repositories, and the operator probe's checker.
+# Portable: py -3 on Windows, python3 elsewhere. No model, network or owner checkout touched.
+if(WIN32 AND NANSHE_PYTHON_LAUNCHER)
+    set(_nanshe_py "${NANSHE_PYTHON_LAUNCHER}" -3)
+else()
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        set(_nanshe_py "${Python3_EXECUTABLE}")
+    endif()
+endif()
+if(_nanshe_py)
+    add_test(NAME nanshe.acceptance.source_pin_contract
+        COMMAND ${_nanshe_py} "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/windows/nanshe_source_pin.py" --self-test)
+    add_test(NAME nanshe.acceptance.operator_probe_checker
+        COMMAND ${_nanshe_py} "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/windows/nanshe_operator_probe.py" --self-test)
+    set_tests_properties(nanshe.acceptance.source_pin_contract nanshe.acceptance.operator_probe_checker
+        PROPERTIES TIMEOUT 60 LABELS "acceptance")
+endif()
+
 # Portable monotonic transfer-budget gate: all synthetic, zero sockets/model/IO.
 add_executable(nanshe_restricted_fetch_budget_test RestrictedFetchBudget.test.cpp)
 target_link_libraries(nanshe_restricted_fetch_budget_test PRIVATE salix_datapacket)
