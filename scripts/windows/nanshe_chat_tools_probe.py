@@ -155,11 +155,19 @@ def main() -> int:
     actual_completed: list[str] = []
     buffer: list[str] = []
     start_marker = "[Nanshe] CHAT_RESULT mode="
-    end_marker = " status=completed"
+    status_marker = " status="
+    # Adaptive inference: CHAT_RESULT carries the truthful outcome, e.g. "status=completed"
+    # or "status=partial stop=total-tokens". Only "completed" satisfies the gate; a partial
+    # answer still closes its segment (so its evidence is not attributed to another turn)
+    # and is reported explicitly.
+    partial_results: list[str] = []
     for line in text.splitlines():
-        if line.startswith(start_marker) and line.endswith(end_marker):
-            mode = line[len(start_marker):-len(end_marker)]
-            actual_completed.append(mode)
+        if line.startswith(start_marker) and status_marker in line:
+            mode, status = line[len(start_marker):].split(status_marker, 1)
+            if status == "completed":
+                actual_completed.append(mode)
+            else:
+                partial_results.append(f"{mode}:{status.replace(' ', ',')}")
             segments[mode] = "\n".join(buffer)
             buffer = []
         else:
@@ -205,6 +213,7 @@ def main() -> int:
           f"required_sources_present={'yes' if sources_present else 'no'}")
     print("CHAT-TOOLS COMPLETIONS expected=" + ",".join(expected_completed)
           + " observed=" + ",".join(actual_completed))
+    print("CHAT-TOOLS NOT-COMPLETED " + (" ".join(partial_results) if partial_results else "none"))
     print("CHAT-TOOLS SOURCE-BY-MODE " + " ".join(
         f"{mode}={'yes' if source_ok[mode] else 'no'}"
         for mode in expected_sources))

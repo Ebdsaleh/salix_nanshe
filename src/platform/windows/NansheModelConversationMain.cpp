@@ -5,6 +5,8 @@
 #include <Windows.h>
 
 #include <core/InferenceWorker.h>
+#include <core/GenerationOutcome.h>
+#include <core/InferencePlanner.h>
 #include <engine/llama/GraniteConversationEngine.h>
 #include <engine/llama/Granite33TextChat.h>
 #include <platform/windows/NansheLocalReadCore.h>
@@ -33,6 +35,21 @@
 #include <memory>
 #include <string>
 #include <utility>
+
+namespace {
+// Adaptive inference (checkpoint 07): chat-tools plans each interactive turn automatically.
+// NANSHE_BUDGET=legacy restores the historical fixed 128-token turn for comparison/rollback.
+bool legacy_budget_requested() {
+    wchar_t value[16]{};
+    const DWORD count = GetEnvironmentVariableW(L"NANSHE_BUDGET", value, 16);
+    return count > 0 && count < 16 && std::wstring_view(value, count) == L"legacy";
+}
+// Truthful transcript token for a delivered worker result (typed engines report the real
+// outcome; a non-typed engine keeps the historical "completed" label).
+std::string delivered_status(const nanshe::core::InferenceWorker::Result& r) {
+    return r.has_typed ? nanshe::core::result_status_token(r.typed) : std::string("completed");
+}
+} // namespace
 
 namespace {
 bool to_utf8(const std::wstring& wide, std::string& out) {
@@ -431,6 +448,7 @@ int wmain(int argc, wchar_t** argv) {
         (argc == 4 || argc == 5 || argc == 7) &&
         std::wstring(argv[1]) == L"--chat-tools" &&
         (argc != 7 || std::wstring(argv[5]) == L"--resume");
+    const bool legacy_budget = legacy_budget_requested();
     if (!replay_mode && !smoke_mode && !ground_mode && !github_mode && !web_mode && !chat_tools_mode && argc != 2) {
         std::cerr << "Usage: nanshe-model-conversation MODEL.gguf\n"
                      "   or: nanshe-model-conversation --replay MODEL.gguf PRIVATE_PROMPTS.txt\n"
@@ -565,8 +583,14 @@ int wmain(int argc, wchar_t** argv) {
             return 5;
         }
         std::cout << "GROUND ANSWER (model generated; not fact-verified): "
-                  << answer.text << "\n"
-                  << "GROUND SOURCE REFERENCES (tool-verified):\n"
+                  << answer.text << "\n";
+        if (answer.has_typed) {
+            if (answer.typed.outcome != nanshe::core::TurnOutcome::Completed)
+                std::cout << "GROUND ANSWER PARTIAL: "
+                          << nanshe::core::operator_outcome_note(answer.typed) << "\n";
+            std::cout << "GROUND STATUS: " << nanshe::core::describe_result(answer.typed) << "\n";
+        }
+        std::cout << "GROUND SOURCE REFERENCES (tool-verified):\n"
                   << ground_source;
         return 0;
     }
@@ -574,7 +598,7 @@ int wmain(int argc, wchar_t** argv) {
         if (smoke_mode) {
             std::cout << "[Nanshe] Synthetic public 20-turn smoke replay; no input file.\n";
         }
-        std::size_t completed = 0, failed = 0;
+        std::size_t completed = 0, partial = 0, failed = 0;
         std::size_t recall_matches = 0, recall_misses = 0, recall_unavailable = 0;
         std::int64_t elapsed_ms = 0;
         for (std::size_t i = 0; i < replay_prompts.size(); ++i) {
@@ -597,8 +621,9 @@ int wmain(int argc, wchar_t** argv) {
                 std::chrono::steady_clock::now() - started).count();
             elapsed_ms += ms;
             if (outcome.code == nanshe::core::InferenceWorker::ResultCode::Completed) {
-                ++completed;
-                std::cout << "REPLAY result=completed elapsed_ms=" << ms
+                const std::string status = delivered_status(outcome);
+                if (status == "completed") ++completed; else ++partial;
+                std::cout << "REPLAY result=" << status << " elapsed_ms=" << ms
                           << " Nanshe> " << outcome.text << '\n';
                 if (recall_probe) {
                     const bool hit =
@@ -620,7 +645,7 @@ int wmain(int argc, wchar_t** argv) {
         worker.stop_and_join(
             nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
         std::cout << "REPLAY SUMMARY turns=" << replay_prompts.size()
-                  << " completed=" << completed << " failed=" << failed
+                  << " completed=" << completed << " partial=" << partial << " failed=" << failed
                   << " inference_elapsed_ms=" << elapsed_ms << '\n';
         if (smoke_mode) {
             std::cout << "RECALL SUMMARY expected=6 matched=" << recall_matches
@@ -632,6 +657,10 @@ int wmain(int argc, wchar_t** argv) {
         return failed == 0 ? 0 : 5;
     }
     if (chat_tools_mode) {
+        std::cout << "[Nanshe] Answer budget: "
+                  << (legacy_budget ? "legacy fixed 128 tokens (NANSHE_BUDGET=legacy)"
+                                    : "adaptive per turn (typed stop reasons; NANSHE_BUDGET=legacy to disable)")
+                  << "\n";
         std::cout << "[Nanshe] Interactive bounded READ and RESEARCH commands.\n"
                   << "[Nanshe] Allowed local root chosen at launch.\n"
                   << "[Nanshe] /file relative.txt|literal|question\n"
@@ -806,7 +835,14 @@ int wmain(int argc, wchar_t** argv) {
                       << " state=inference-start\n" << std::flush;
         }
         const auto inference_started=std::chrono::steady_clock::now();
-        const auto ticket = worker.submit(submitted);
+        // Trusted intent: the operator's own line for chat, Research for grounded tools (the
+        // composed prompt contains retrieved text, which must never raise the budget).
+        nanshe::core::InferenceWorker::SubmitOptions turn_options;
+        turn_options.adaptive = chat_tools_mode && !legacy_budget;
+        turn_options.intent = actual_mode == "chat" ? nanshe::core::classify_intent(prompt)
+                                                    : nanshe::core::TaskIntent::Research;
+        turn_options.client_max_body_bytes = 65536;
+        const auto ticket = worker.submit(submitted, turn_options);
         if (ticket.status !=
             nanshe::core::InferenceDispatchQueue::SubmitStatus::Accepted) {
             std::cerr << "[Nanshe] Request rejected at worker admission.\n";
@@ -825,10 +861,15 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (answer.code ==
             nanshe::core::InferenceWorker::ResultCode::Completed) {
-            if (session_enabled && checkpoint_consistent) {
+            // Mirror EXACTLY what the engine replays (a bounded projection, possibly
+            // excerpted or marked incomplete), never the full body: an over-1,024-byte answer
+            // must not disable checkpoint saving.
+            const bool replayed = !answer.has_typed || answer.typed.history_committed;
+            const std::string& replay = answer.has_typed ? answer.typed.replay_text : answer.text;
+            if (session_enabled && checkpoint_consistent && replayed) {
                 const auto before=observed_history;
                 if (!observed_history.append_user(submitted) ||
-                    !observed_history.append_assistant(answer.text)) {
+                    !observed_history.append_assistant(replay)) {
                     observed_history=before;
                     checkpoint_consistent=false;
                     std::cerr << "[Nanshe] Checkpoint mirror failed; "
@@ -836,6 +877,15 @@ int wmain(int argc, wchar_t** argv) {
                 }
             }
             std::cout << "Nanshe> " << answer.text << '\n';
+            if (answer.has_typed) {
+                if (answer.typed.outcome != nanshe::core::TurnOutcome::Completed)
+                    std::cout << "[Nanshe] PARTIAL ANSWER: "
+                              << nanshe::core::operator_outcome_note(answer.typed) << ".\n";
+                if (answer.typed.history_excerpted)
+                    std::cout << "[Nanshe] Full answer shown; future turns replay a bounded excerpt.\n";
+                std::cout << "[Nanshe] CHAT_STATUS " << nanshe::core::describe_result(answer.typed)
+                          << (answer.typed.plan.empty() ? "" : " | ") << answer.typed.plan << "\n";
+            }
             if (!cited_source.empty()) {
                 std::cout << "[Nanshe] Retrieved source references (verified):\n"
                           << cited_source;
@@ -844,12 +894,15 @@ int wmain(int argc, wchar_t** argv) {
                 // Emit only after a genuine completed worker result; model
                 // output and retrieved source are distinct preceding fields.
                 std::cout << "[Nanshe] CHAT_RESULT mode=" << actual_mode
-                          << " status=completed\n" << std::flush;
+                          << " status=" << delivered_status(answer) << "\n" << std::flush;
             }
         } else {
-            std::cerr << "[Nanshe] Generation failed (" <<
-                failure_label(answer.failure) <<
+            std::cerr << "[Nanshe] Generation " <<
+                (answer.code == nanshe::core::InferenceWorker::ResultCode::Cancelled ? "cancelled" : "failed") <<
+                " (" << failure_label(answer.failure) <<
                 "); prior context restored.\n";
+            if (answer.has_typed)
+                std::cerr << "[Nanshe] CHAT_STATUS " << nanshe::core::describe_result(answer.typed) << "\n";
         }
         if (std::cin.eof()) break;
     }

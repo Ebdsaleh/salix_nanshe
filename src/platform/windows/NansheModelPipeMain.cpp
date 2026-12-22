@@ -4,6 +4,10 @@
 #define NOMINMAX
 #include <Windows.h>
 #include <core/InferenceWorker.h>
+#include <core/GenerationOutcome.h>
+#include <core/GenerationTurn.h>
+#include <core/InferencePlanner.h>
+#include <transport/FrameProtocolV2.h>
 #include <engine/llama/Granite33TextChat.h>
 #include <engine/llama/GraniteConversationEngine.h>
 #include <engine/llama/GpuOffloadPolicy.h>
@@ -15,6 +19,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <future>
 #include <iostream>
 #include <limits>
@@ -27,6 +32,18 @@
 
 namespace {
 std::atomic<bool> stop_requested{false};
+// Adaptive inference (checkpoint 07). VCCC's current NSH1 v1 client keeps at most 16,384
+// bytes (including any evidence footer) and waits 300 s for the response header, so the
+// pipe bounds every answer to that store and plans within a 240 s turn deadline. Partial or
+// over-limit answers are visibly marked (never a silent fragment). NANSHE_BUDGET=legacy
+// restores the historical fixed 128-token turn.
+constexpr std::size_t VcccV1StoreBytes = 16384;
+constexpr std::uint64_t PipeTurnDeadlineMs = 240000;
+bool legacy_budget_requested() {
+    wchar_t value[16]{};
+    const DWORD count = GetEnvironmentVariableW(L"NANSHE_BUDGET", value, 16);
+    return count > 0 && count < 16 && std::wstring_view(value, count) == L"legacy";
+}
 bool parse_wide_gpu_layers(std::wstring_view value, int& output) {
     if(value.empty() || value.size()>3) return false;
     std::string ascii;
@@ -201,23 +218,38 @@ public:
         } else if(original.front()=='/') {
             throw std::runtime_error("unsupported explicit command");
         }
-        auto ticket=worker_.submit(request);
+        // Trusted intent: the client's own text for chat, Research for grounded commands
+        // (the composed prompt contains retrieved data, which must never raise the budget).
+        nanshe::core::InferenceWorker::SubmitOptions turn;
+        turn.adaptive = adaptive_;
+        turn.intent = evidence.empty() ? nanshe::core::classify_intent(original)
+                                       : nanshe::core::TaskIntent::Research;
+        turn.client_max_body_bytes = VcccV1StoreBytes;
+        turn.client_deadline_ms = nanshe::core::SteadyMonoClock().now_ms() + PipeTurnDeadlineMs;
+        auto ticket=worker_.submit(request, turn);
         if(ticket.status !=
            nanshe::core::InferenceDispatchQueue::SubmitStatus::Accepted)
             throw std::runtime_error("admission failed");
         const auto result=ticket.result.get();
+        if(result.has_typed)
+            std::cerr<<"[Nanshe] NSH1 turn "<<nanshe::core::describe_result(result.typed)<<"\n";
         if(result.code!=nanshe::core::InferenceWorker::ResultCode::Completed)
             throw std::runtime_error("generation failed");
-        std::string response=result.text;
+        std::string footer;
         if(!evidence.empty()) {
-            response+="\n\n[Verified read-only source, NOT model-generated]\n";
-            response+=evidence;
+            footer="\n\n[Verified read-only source, NOT model-generated]\n";
+            footer+=evidence;
         }
-        return response;
+        if(!result.has_typed) return result.text+footer;   // non-typed engine: historical reply
+        const auto reply=nanshe::transport::v2::compose_v1_reply(
+            result.typed,footer,VcccV1StoreBytes);
+        if(reply.is_error)throw std::runtime_error("generation incomplete");
+        return reply.payload;
     }
 private:
     nanshe::core::InferenceWorker& worker_;
     const std::wstring root_;
+    const bool adaptive_ = !legacy_budget_requested();
 };
 class TestEngine final:public nanshe::core::IEngine {
 public:
@@ -433,7 +465,11 @@ int wmain(int argc,wchar_t** argv) {
         std::cerr<<"[Nanshe] Trusted GGUF load failed. "
                  <<engine->backend_diagnostics()<<"\n";return 3;
     }
-    std::cout<<"[Nanshe] "<<engine->backend_diagnostics()<<"\n"<<std::flush;
+    std::cout<<"[Nanshe] "<<engine->backend_diagnostics()<<"\n"
+             <<"[Nanshe] NSH1 answer budget: "
+             <<(legacy_budget_requested() ? "legacy fixed 128 tokens (NANSHE_BUDGET=legacy)"
+                                          : "adaptive per turn, bounded to the 16,384-byte v1 client store")
+             <<"\n"<<std::flush;
     nanshe::core::InferenceWorker worker(std::move(engine),1,1024);
     WorkerPipeEngine proxy(worker,std::move(root));
     nanshe::platform::windows::NamedPipeServer server(proxy);

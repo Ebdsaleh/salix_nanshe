@@ -432,7 +432,7 @@ if(NANSHE_ENABLE_LLAMA)
             src/platform/windows/NansheModelStdioMain.cpp
             src/engine/llama/GraniteConversationEngine.cpp)
         target_link_libraries(nanshe-model-stdio PRIVATE
-            nanshe_llama_engine nanshe_core)
+            nanshe_llama_engine nanshe_core nanshe_transport_v2)
         target_compile_options(nanshe-model-stdio PRIVATE /W4 /WX)
         if(BUILD_TESTING)
             add_test(NAME nanshe.model_stdio.offline_frame
@@ -450,7 +450,7 @@ if(NANSHE_ENABLE_LLAMA)
         target_link_libraries(nanshe-model-pipe PRIVATE
             nanshe_llama_engine nanshe_core nanshe_windows_pipe
             nanshe_local_read_core nanshe_github_read_core
-            nanshe_web_research_core)
+            nanshe_web_research_core nanshe_transport_v2)
         target_compile_options(nanshe-model-pipe PRIVATE /W4 /WX)
         if(BUILD_TESTING)
             add_test(NAME nanshe.model_pipe.cpu_profile_contract

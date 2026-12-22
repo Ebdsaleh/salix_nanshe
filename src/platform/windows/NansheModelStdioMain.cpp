@@ -3,6 +3,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <Windows.h>
+#include <core/GenerationOutcome.h>
+#include <transport/FrameProtocolV2.h>
 #include <core/InferenceWorker.h>
 #include <engine/llama/GraniteConversationEngine.h>
 #include <transport/FrameProtocol.h>
@@ -116,8 +118,16 @@ int wmain(int argc,wchar_t** argv) {
             continue;
         }
         const auto outcome=ticket.result.get();
+        if(outcome.has_typed)
+            std::cerr<<"[Nanshe] NSH1 turn "<<nanshe::core::describe_result(outcome.typed)<<"\n";
         if(outcome.code==nanshe::core::InferenceWorker::ResultCode::Completed) {
-            if(!emit(FrameType::Response,outcome.text)){final_status=5;break;}
+            // Truthful v1 delivery: a partial (e.g. token-budget) answer is visibly marked,
+            // never presented as a silently complete reply. Budget stays legacy here.
+            const std::string reply = outcome.has_typed
+                ? nanshe::transport::v2::compose_v1_reply(outcome.typed, {},
+                      nanshe::transport::MaxResponseBytes).payload
+                : outcome.text;
+            if(!emit(FrameType::Response,reply)){final_status=5;break;}
         } else {
             if(!emit(FrameType::Error,"generation-failed")){final_status=5;break;}
         }
