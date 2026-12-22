@@ -394,6 +394,15 @@ if(WIN32)
     endif()
 endif()
 
+# NANSHE-ERIDU-C4996-R01: MSVC /W4 /WX rejects CRT functions it deprecates (C4996 -> C2220),
+# which GCC/Clang accept silently. Source-level gate on every platform, plus a detector check.
+add_test(NAME nanshe.portability.no_msvc_deprecated_crt
+    COMMAND ${CMAKE_COMMAND} -DNANSHE_SOURCE_ROOT=${CMAKE_SOURCE_DIR} -P ${CMAKE_CURRENT_SOURCE_DIR}/NoMsvcDeprecatedCrt.cmake)
+add_test(NAME nanshe.portability.no_msvc_deprecated_crt_detector
+    COMMAND ${CMAKE_COMMAND} -DNANSHE_SELF_TEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/crt_gate_self_test -P ${CMAKE_CURRENT_SOURCE_DIR}/NoMsvcDeprecatedCrt.cmake)
+set_tests_properties(nanshe.portability.no_msvc_deprecated_crt nanshe.portability.no_msvc_deprecated_crt_detector
+    PROPERTIES TIMEOUT 60 LABELS "portability")
+
 # Native acceptance helpers (B02-W pin gate): exact-SHA/clean-tree check and read-only
 # fixture byte diagnosis on disposable git repositories, and the operator probe's checker.
 # Portable: py -3 on Windows, python3 elsewhere. No model, network or owner checkout touched.
@@ -980,7 +989,8 @@ endif()
 foreach(scenario IN ITEMS opsess_staged_over_local_files_records_once opsess_only_its_commands_are_consumed
                           opsess_refusals_fail_closed opsess_request_issue_manifest_only_and_consignment_flow
                           opsess_persistent_ledger_mode opsess_cancel_during_staged_task
-                          opsess_real_vccc_exchange_ack opsess_ack_forgeries_refused ack_parser_strict)
+                          opsess_real_vccc_exchange_ack opsess_ack_forgeries_refused ack_parser_strict
+                          opsess_show_reference_parser)
     add_test(NAME nanshe.operator_session.${scenario} COMMAND nanshe_operator_session_test ${scenario})
     set_tests_properties(nanshe.operator_session.${scenario} PROPERTIES TIMEOUT 60 LABELS "bicp;consignment")
 endforeach()

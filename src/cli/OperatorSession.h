@@ -25,6 +25,7 @@
 #include <optional>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace nanshe::operator_session {
@@ -104,6 +105,16 @@ private:
 };
 
 std::string json_escape(const std::string& s);
+
+// A citation reference as typed after /show: "S<n> L<a>" or "S<n> L<a>-L<b>", optionally
+// inside one pair of brackets. Upper-case S and L, decimal digits only (at most 9 each, so
+// no overflow), every value at least 1, last >= first, one or more spaces or tabs between the
+// S and L parts and nothing else: no signs, no spaces inside "L<a>-L<b>", no trailing text.
+// Replaces sscanf (MSVC C4996), which also accepted negatives, overflow and trailing junk.
+struct LineRef {
+    unsigned source = 0, first = 0, last = 0;
+};
+bool parse_line_ref(std::string_view text, LineRef& out) noexcept;
 
 } // namespace nanshe::operator_session
 #endif

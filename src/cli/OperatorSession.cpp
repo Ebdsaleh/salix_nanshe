@@ -5,7 +5,7 @@
 #include <datapacket/Sha256.h>
 #include <algorithm>
 #include <chrono>
-#include <cstdio>
+#include <cstdio>  // std::snprintf (not deprecated by MSVC)
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -26,6 +26,41 @@ std::string json_escape(const std::string& s) {
         }
     }
     return o;
+}
+
+bool parse_line_ref(std::string_view t, LineRef& out) noexcept {
+    out = LineRef{};
+    if (t.size() >= 2 && t.front() == '[' && t.back() == ']') t = t.substr(1, t.size() - 2);
+    std::size_t i = 0;
+    auto number = [&](unsigned& v) noexcept {
+        const std::size_t start = i;
+        unsigned long long acc = 0;
+        while (i < t.size() && t[i] >= '0' && t[i] <= '9') {
+            if (i - start == 9) return false;  // at most 9 digits: always fits in 32 bits
+            acc = acc * 10u + static_cast<unsigned>(t[i] - '0');
+            ++i;
+        }
+        if (i == start || acc == 0) return false;
+        v = static_cast<unsigned>(acc);
+        return true;
+    };
+    auto expect = [&](char c) noexcept {
+        if (i >= t.size() || t[i] != c) return false;
+        ++i;
+        return true;
+    };
+    LineRef r;
+    if (!expect('S') || !number(r.source)) return false;
+    const std::size_t gap = i;
+    while (i < t.size() && (t[i] == ' ' || t[i] == '\t')) ++i;
+    if (i == gap || !expect('L') || !number(r.first)) return false;
+    r.last = r.first;
+    if (i < t.size()) {
+        if (!expect('-') || !expect('L') || !number(r.last)) return false;
+    }
+    if (i != t.size() || r.last < r.first) return false;
+    out = r;
+    return true;
 }
 
 namespace {
@@ -441,15 +476,12 @@ bool OperatorSession::handle(const std::string& line) {
         if (line == "/consignment forget") { consigned.clear(); out_ << "[Nanshe] consignment items will no longer be read (admission records are kept)\n"; return true; }
         if (line.rfind("/show ", 0) == 0) {
             // Exact lines from the last staged task's snapshots, to check a citation such as [S2 L4-L9].
-            std::string ref = trim_copy(line.substr(6));
-            if (!ref.empty() && ref.front() == '[') ref.erase(0, 1);
-            if (!ref.empty() && ref.back() == ']') ref.pop_back();
-            unsigned src = 0, a = 0, b = 0;
-            const int got = std::sscanf(ref.c_str(), "S%u L%u-L%u", &src, &a, &b);
-            if (got == 2) b = a;
+            LineRef ref;
+            const bool parsed = parse_line_ref(trim_copy(line.substr(6)), ref);
+            const unsigned src = ref.source, a = ref.first, b = ref.last;
             if (!last_staged_set) { out_ << "[Nanshe] no staged task yet (/staged QUESTION)\n"; return true; }
-            const auto* snap = last_staged_set->find(src);
-            if (got < 2 || !snap || a == 0 || b < a || b > snap->line_count() || b - a > 200) {
+            const auto* snap = parsed ? last_staged_set->find(src) : nullptr;
+            if (!parsed || !snap || b > snap->line_count() || b - a > 200) {
                 out_ << "[Nanshe] usage: /show S<n> L<a>[-L<b>] (at most 200 lines, from the last staged task)\n";
                 return true;
             }

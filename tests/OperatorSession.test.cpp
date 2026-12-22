@@ -356,6 +356,42 @@ std::vector<Case> cases() { return {
                has(out, "refused: packet correlation differs from the acknowledgement") &&
                has(out, ": mismatch - report digest differs from the delivery imported in this session") &&
                has(out, "refused: not a VCCC acknowledgement packet") && has(out, "outside the source root") && h.s->consigned_count() == 1; }},
+    {"opsess_show_reference_parser", [] {
+        // ERIDU NANSHE-ERIDU-C4996-R01: /show used sscanf (MSVC C4996 under /W4 /WX). The bounded
+        // parser keeps every valid form and refuses what sscanf silently accepted.
+        struct Good { const char* text; unsigned s, a, b; };
+        const Good good[] = {{"S2 L4-L9", 2, 4, 9}, {"[S2 L4-L9]", 2, 4, 9}, {"S1 L3", 1, 3, 3}, {"[S1 L3]", 1, 3, 3},
+                             {"S12   L100-L300", 12, 100, 300}, {"S3\tL7", 3, 7, 7}, {"S02 L05-L05", 2, 5, 5},
+                             {"S999999999 L999999999", 999999999u, 999999999u, 999999999u}};
+        const char* bad[] = {"", "S", "S2", "S2 L", "S2 L4-", "S2 L4-L", "S2L4", "S2 L4 -L9", "S2 L4- L9", "S2 L4-9",
+                             "S0 L1", "S1 L0", "S1 L0-L3", "S1 L5-L4", "S-1 L1", "S1 L-1", "S1 L+1", "s1 l1", "S1 l1",
+                             "S1 L1-L2x", "S1 L1 extra", " S1 L1", "S1 L1 ", "[S1 L1", "S1 L1]", "[[S1 L1]]",
+                             "S1234567890 L1", "S1 L4294967296", "S1 L99999999999999999999", "S1 L1-L4294967297", "S\xD9\xA1 L1"};
+        bool ok = true;
+        for (const auto& g : good) {
+            LineRef r;
+            if (!parse_line_ref(g.text, r) || r.source != g.s || r.first != g.a || r.last != g.b) { std::cerr << "rejected or wrong: " << g.text << "\n"; ok = false; }
+        }
+        for (const char* b : bad) {
+            LineRef r{7, 7, 7};
+            if (parse_line_ref(b, r) || r.source || r.first || r.last) { std::cerr << "accepted or left output set: '" << b << "'\n"; ok = false; }
+        }
+        // Through the session: valid forms still print exact lines; malformed ones print usage.
+        const fs::path root = base() / "show";
+        put(root / "a.txt", "one\ntwo\nthree\n");
+        Harness h(cfg_for(root));
+        h.s->handle("/add a.txt");
+        h.s->handle("/staged what is in a?");
+        h.take();
+        h.s->handle("/show [S1 L2-L3]");
+        const std::string shown = h.take();
+        h.s->handle("/show S1 L-1");
+        h.s->handle("/show S1 L2-L3 junk");
+        h.s->handle("/show S1 L4");
+        const std::string refused = h.take();
+        std::size_t usages = 0;
+        for (std::size_t at = refused.find("usage: /show"); at != std::string::npos; at = refused.find("usage: /show", at + 1)) ++usages;
+        return ok && has(shown, "  L2| two") && has(shown, "  L3| three") && shown.find("L1|") == std::string::npos && usages == 3; }},
     {"ack_parser_strict", [] {
         rc::Ack a;
         a.manifest_id = 7; a.correlation = 9; a.outcome = "refused";
