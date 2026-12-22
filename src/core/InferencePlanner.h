@@ -18,17 +18,23 @@ struct IntentGrant {
     std::uint32_t total_tokens;
     std::uint64_t deadline_ms;   // relative maximum for the whole turn
 };
-// DOT candidate table: QuickChat 64/128/30 s, Explain 128/384/90 s, Code 256/768/180 s,
-// Analysis 192/640/180 s, Research 192/512/180 s.
+// Grants (first slice / total tokens / turn deadline). NANSHE-RESPONSE-DELIVERY-2X-M01 doubled
+// DOT's candidate table, which was QuickChat 64/128/30 s, Explain 128/384/90 s, Code
+// 256/768/180 s, Analysis 192/640/180 s, Research 192/512/180 s. Now: QuickChat 128/256/60 s,
+// Explain 256/768/180 s, Code 512/1536/360 s, Analysis 384/1280/360 s, Research 384/1024/360 s.
+// Tokens and deadline moved together: on measured ERIDU CPU decode (about 4 tok/s) the two bind
+// at nearly the same point, so doubling only one would not lengthen answers.
 IntentGrant candidate_grant(TaskIntent intent) noexcept;
 
 struct PlannerPolicy {
     std::uint32_t context_ceiling = 2048;     // policy context ceiling (tokens)
     std::uint32_t guard_tokens = 16;          // template/stop overhead reserve (candidate floor)
-    std::uint32_t max_total_tokens = 1024;    // hard per-turn ceiling across classes
+    std::uint32_t max_total_tokens = 2048;    // hard per-turn ceiling across classes (2x of 1024)
     std::uint32_t max_continuations = 2;      // same-turn slices after the first
-    std::uint64_t max_body_bytes = 65536;     // service hard byte ceiling
-    std::uint64_t hard_deadline_ms = 180000;  // service hard wall ceiling per turn
+    std::uint64_t max_body_bytes = 65536;     // service hard byte ceiling (not binding: see below)
+    std::uint64_t hard_deadline_ms = 360000;  // service hard wall ceiling per turn (2x of 180 s)
+    // context_ceiling stays 2048 = the runtime n_ctx: the doubled totals are still bounded by
+    // the room the prompt leaves, and the native context is not inflated.
 };
 
 struct PlanInput {

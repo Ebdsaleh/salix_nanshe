@@ -7,13 +7,15 @@ namespace nanshe::core {
 
 IntentGrant candidate_grant(TaskIntent intent) noexcept {
     switch (intent) {
-    case TaskIntent::QuickChat: return {64, 128, 30000};
-    case TaskIntent::Explain: return {128, 384, 90000};
-    case TaskIntent::Code: return {256, 768, 180000};
-    case TaskIntent::Analysis: return {192, 640, 180000};
-    case TaskIntent::Research: return {192, 512, 180000};
+    // NANSHE-RESPONSE-DELIVERY-2X-M01: exactly 2x the DOT candidate values (first slice, total
+    // and deadline together, so each grant keeps the same tokens-per-second assumption).
+    case TaskIntent::QuickChat: return {128, 256, 60000};
+    case TaskIntent::Explain: return {256, 768, 180000};
+    case TaskIntent::Code: return {512, 1536, 360000};
+    case TaskIntent::Analysis: return {384, 1280, 360000};
+    case TaskIntent::Research: return {384, 1024, 360000};
     }
-    return {64, 128, 30000};
+    return {128, 256, 60000};
 }
 
 namespace {

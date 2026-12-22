@@ -14,7 +14,7 @@ below is DOT's **unvalidated candidate** starting values, not measured device be
 | 01 Legacy compatibility | `predict_next_sequence`, `predict_granite_history` and `predict_qwen4_history` still return the historical strings. The legacy budget (`legacy_plan`) is exactly 128 tokens, with a refusal when prompt + 128 ≥ context, no continuation and no deadline. Chat-tools, the pipe and stdio keep their budget. | `Llama_Engine.cpp` |
 | 01 Worker seam | Optional `ITypedEngine`. `InferenceWorker::Result` carries `has_typed`/`typed`; `Completed` keeps its legacy meaning (text delivered). New `cancel_active(id)` sets a cooperative flag that the engine observes at token boundaries. | `src/core/ITypedEngine.h`, `InferenceWorker.*` |
 | 02 Full answer vs replay | `GraniteConversationEngine::generate` delivers the full body. History stores `replay_projection`, using the same `{4, 1024, 4096}` checkpoint format: an over-1,024-byte answer is kept as a marked excerpt (`[reply excerpted for context: first K of N bytes]`), a Partial answer is marked `[reply incomplete]`, and Cancelled/Failed/Refused turns are rolled back. **An over-1,024-byte answer is no longer discarded with `OutputTooLarge`** (this also applies to the legacy path). | `GraniteConversationEngine.*`, `replay_projection` |
-| 03 Planner | `classify_intent`: a trusted hint or cheap keyword signals over the operator's own text. Retrieved text never raises the class. `plan_turn`: `A = min(runtime, training, policy context) − (actual tokens + guard 16)`. Candidate grants: QuickChat 64/128, Explain 128/384, Code 256/768, Analysis 192/640, Research 192/512. Total = min(grant, A, 1024, governor ceiling). Deadlines: 30/90/180 s, capped by the client deadline. Byte cap: min(65,536, client). Zero room is a Refused result; it never silently drops the user text. | `src/core/InferencePlanner.*` |
+| 03 Planner | `classify_intent`: a trusted hint or cheap keyword signals over the operator's own text. Retrieved text never raises the class. `plan_turn`: `A = min(runtime, training, policy context) − (actual tokens + guard 16)`. Grants (doubled by RESPONSE-DELIVERY-2X-M01; DOT's candidates in brackets): QuickChat 128/256 [64/128], Explain 256/768 [128/384], Code 512/1536 [256/768], Analysis 384/1280 [192/640], Research 384/1024 [192/512]. Total = min(grant, A, 2048 [1024], governor ceiling). Deadlines: 60/180/360/360/360 s [30/90/180/180/180], hard ceiling 360 s [180], capped by the client deadline. Byte cap: min(65,536, client). Zero room is a Refused result; it never silently drops the user text. | `src/core/InferencePlanner.*` |
 | 04 Governor | `CapSample` (unknown ≠ zero; staleness 2 s) is kept separate from `ResourcePolicy`. Rules: RAM reserve max(256 MiB, 20%); GPU reserve max(512 MiB, 25%); threads max(1, min(4, ⌈affinity/2⌉, ceiling)), or 1 when unknown; `admit_model_load` dry-runs before any load (`ModelDoesNotFit` / `ResourceUnknown`; memory-mapped weights give a warning); GPU layers are never raised above the approved `--gpu-layers`; strict refusal vs permitted CPU fallback when GPU headroom is below reserve; cooperative memory-pressure stop; a single-lease registry. Host adapters: Linux `/proc/meminfo` + `sched_getaffinity` (verified here), Windows `GlobalMemoryStatusEx` + affinity (not compiled here). | `src/core/ResourceGovernor.*` |
 | 05 Same-turn continuation | `run_generation_turn` gives a first slice, then up to 2 slices of the **same** turn: the same KV, sampler and pending token, and no re-prompt. A continuation runs only after an internal step budget, when the last slice made progress (non-empty and not an exact repeat), and while total, context, deadline and byte room remain. The slice-boundary token is decoded exactly once. Exact appends only. The reason a continuation was declined is reported. | `src/core/GenerationTurn.*` |
 | 06 Response-integrity interfaces | NSH1 v1 is unchanged. Staged **NSH2 v2.0** portable codec with: 24-byte header; Hello/Caps negotiation; Body ≤ 16 KiB × 15; 80-byte Final (outcome, stop, check, backend, counters, turn id, SHA-256); a transcript assembler that rejects count/digest/sequence/state/enum violations and reports a missing Final as delivery-incomplete. Plus `legacy_v1_delivery`: a bounded v1 payload that marks partial or over-limit answers and is never a silent fragment. **Not advertised on any endpoint; VCCC is untouched.** | `src/transport/FrameProtocolV2.*` |
@@ -100,3 +100,51 @@ real stop reason and counts. The VCCC store/render layers need the separate cons
 - Configured stop sequences: the enum exists, but no configured stops are defined yet.
 - Tokenizer-accurate packing of research excerpts is still byte-bounded (≤ 1,024-byte grounded
   prompt). The planner already uses the real formatted token count for budgets.
+
+## Response delivery 2x (NANSHE-RESPONSE-DELIVERY-2X-M01, 22 December 2026)
+
+**Binding limit found.** Every adaptive answer ends at the first of: its token total, its turn
+deadline, the room the prompt leaves in the 2,048-token context, and the byte ceilings. On
+ERIDU, Granite 3.3 Q4_K_M decodes at 3.70-4.20 tokens/s on CPU (native run
+`NANSHE-20261220-001933-11d7d7a3`). At that rate each intent's token total and deadline bind
+at almost the same point: QuickChat could not exceed about 120 tokens in 30 s, Code about 720
+in 180 s. The byte ceilings never bound: 64 KiB in chat-tools and the NSH1 frame, 16 KiB in the
+VCCC v1 store, against at most about 4 KiB of text from 1,024 tokens. Raising a byte buffer
+would therefore not have lengthened any answer.
+
+**Change.** The per-intent grants were doubled together: first slice, total tokens and
+deadline. The hard per-turn ceilings needed for that were doubled too (2,048 tokens, 360 s).
+The native context (2,048), byte ceilings, continuation count (2), guard, legacy budget (128),
+BICP ledger and governor are unchanged.
+
+| Intent | First slice | Total tokens | Effective reach | Deadline |
+|---|---|---|---|---|
+| QuickChat | 64 → 128 | 128 → 256 | 128 → 256 | 30 → 60 s |
+| Explain | 128 → 256 | 384 → 768 | 384 → 768 | 90 → 180 s |
+| Code | 256 → 512 | 768 → 1536 | 768 → 1536 | 180 → 360 s |
+| Analysis | 192 → 384 | 640 → 1280 | 576 → 1152 | 180 → 360 s |
+| Research | 192 → 384 | 512 → 1024 | 512 → 1024 | 180 → 360 s |
+
+"Effective reach" is min(total, first + 2 × step). Analysis was already slice-limited before
+this change (576 of a nominal 640); its shape is kept, so its reach also doubles.
+
+**Limits that remain, stated honestly.**
+
+- Context: total tokens are still bounded by the room the prompt leaves. To reserve the larger
+  grant, adaptive turns leave older exchanges out of the prompt more often (Code reserves up to
+  1,536 tokens). The `context_pairs_omitted` note says when.
+- NSH1 pipe for VCCC: VCCC waits 300 s for the response header, so the pipe keeps a 240 s turn
+  deadline. QuickChat and Explain are fully doubled over the pipe. Code, Analysis and Research
+  get 240 s instead of 360 s (1.33x in time) until VCCC raises its header wait (VCCC-owned
+  requirement V5).
+- BICP staged answers: the synthesis stage now gets its full 768-token ledger grant (an Explain
+  synthesis was previously capped at 384 by the intent grant). The 180 s parent deadline of a
+  staged task is unchanged and may bind first on CPU.
+- A slower machine still stops at the deadline. That is reported as Partial (`stop=deadline`)
+  with the exact prefix, never as Completed.
+
+**Tests.** `nanshe.response_ceiling.*` (17 model-free cases) were RED on the unchanged source (12
+of 17 failed) and are GREEN after the change. The real llama.cpp continuation test uses
+SYNTHETIC Granite-format weights, not real Granite: it now reaches 1,536 tokens in 3 slices
+with an unbroken cycle (219 cycles). Real Granite answer quality and Windows behaviour are
+NOT RUN.

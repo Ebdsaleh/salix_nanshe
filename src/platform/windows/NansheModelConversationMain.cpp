@@ -926,6 +926,8 @@ int wmain(int argc, wchar_t** argv) {
         turn_options.adaptive = interactive_mode && !legacy_budget;
         turn_options.intent = actual_mode == "chat" ? nanshe::core::classify_intent(prompt)
                                                     : nanshe::core::TaskIntent::Research;
+        // Not the binding limit: the largest adaptive grant (2,048 tokens since
+        // RESPONSE-DELIVERY-2X-M01) is far below 64 KiB of text; hitting it reports Partial.
         turn_options.client_max_body_bytes = 65536;
         const auto ticket = worker.submit(submitted, turn_options);
         if (ticket.status !=

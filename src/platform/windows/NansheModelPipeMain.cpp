@@ -37,6 +37,10 @@ std::atomic<bool> stop_requested{false};
 // pipe bounds every answer to that store and plans within a 240 s turn deadline. Partial or
 // over-limit answers are visibly marked (never a silent fragment). NANSHE_BUDGET=legacy
 // restores the historical fixed 128-token turn.
+// RESPONSE-DELIVERY-2X-M01: the doubled grants fit the 16 KiB store (2,048 tokens at ~4 bytes
+// is ~8 KiB), but the Code/Analysis/Research deadlines (now 360 s) stay clamped to this 240 s
+// pipe deadline until VCCC's 300 s header wait is raised (VCCC-owned requirement V5). Raising
+// it here first would make VCCC abandon the whole answer, which is worse than a marked Partial.
 constexpr std::size_t VcccV1StoreBytes = 16384;
 constexpr std::uint64_t PipeTurnDeadlineMs = 240000;
 constexpr std::size_t LegacyMarkerReserveBytes = 192;   // "[Nanshe: response incomplete ...]" marker

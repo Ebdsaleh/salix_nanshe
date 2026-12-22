@@ -315,8 +315,9 @@ std::vector<Case> cases() { return {
         const TaskIntent i = classify_intent("Hi");
         PlanInput in; in.intent = i; in.input_tokens = 40; in.runtime_context = 2048; in.now_ms = 5000;
         const TurnPlan p = plan_turn(in, PlannerPolicy{});
-        return i == TaskIntent::QuickChat && p.admitted && p.first_tokens == 64 && p.total_tokens == 128 &&
-               p.max_continuations == 1 && p.deadline_ms == 35000; }},
+        // RESPONSE-DELIVERY-2X-M01: QuickChat doubled to 128/256/60 s (was 64/128/30 s).
+        return i == TaskIntent::QuickChat && p.admitted && p.first_tokens == 128 && p.total_tokens == 256 &&
+               p.max_continuations == 1 && p.deadline_ms == 65000; }},
     {"a01_intent_classifier", [] {
         return classify_intent("Write a minimal SDL2 C++ program that opens a window") == TaskIntent::Code &&
                classify_intent("Explain how photosynthesis works") == TaskIntent::Explain &&
@@ -329,7 +330,8 @@ std::vector<Case> cases() { return {
         const TurnPlan p = plan_turn(in, PlannerPolicy{});
         PlanInput near = in; near.input_tokens = 2000;
         const TurnPlan q = plan_turn(near, PlannerPolicy{});
-        return p.admitted && p.first_tokens == 256 && p.total_tokens == 768 && p.max_continuations == 2 &&
+        // RESPONSE-DELIVERY-2X-M01: Code doubled to 512/1536 (was 256/768); context still binds.
+        return p.admitted && p.first_tokens == 512 && p.total_tokens == 1536 && p.max_continuations == 2 &&
                q.admitted && q.total_tokens == 32 && q.first_tokens == 32 && q.max_continuations == 0; }},
     {"a04_zero_room_refused", [] {
         PlanInput in; in.intent = TaskIntent::Code; in.input_tokens = 2040; in.runtime_context = 2048;

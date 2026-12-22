@@ -1030,6 +1030,29 @@ foreach(scenario IN ITEMS
 endforeach()
 
 # Adaptive inference portable gate (DOT A01-A08, A10-A12 portable rows); scripted backend.
+# NANSHE-RESPONSE-DELIVERY-2X-M01: the doubled effective response ceiling (adaptive grant
+# tokens + deadline), exact delivery above the old ceiling, honest Partial above the new one,
+# UTF-8, cancellation, byte gate, NSH1 v1 reply and the worker path. Model-free.
+add_executable(nanshe_response_ceiling_test ResponseCeiling.test.cpp)
+target_link_libraries(nanshe_response_ceiling_test PRIVATE nanshe_core nanshe_transport_v2)
+if(MSVC)
+    target_compile_options(nanshe_response_ceiling_test PRIVATE /W4 /WX /utf-8)
+else()
+    target_compile_options(nanshe_response_ceiling_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS rd2x_grant_table_exactly_doubled rd2x_effective_reach_exactly_doubled
+        rd2x_same_tokens_per_second_assumption rd2x_context_not_inflated_and_still_binds
+        rd2x_quickchat_longer_than_old_ceiling_completes rd2x_explain_longer_than_old_ceiling_completes
+        rd2x_above_new_ceiling_is_partial_never_completed rd2x_utf8_split_across_continuation_and_at_ceiling
+        rd2x_eridu_cpu_throughput_code_answer_completes rd2x_deadline_still_reports_partial
+        rd2x_cancellation_past_old_ceiling rd2x_byte_ceiling_partial_not_silent
+        rd2x_chat_tools_byte_ceiling_not_binding rd2x_pipe_clamped_by_vccc_header_wait
+        rd2x_v1_reply_carries_doubled_answer rd2x_worker_delivers_long_answer_end_to_end
+        rd2x_legacy_budget_unchanged)
+    add_test(NAME "nanshe.response_ceiling.${scenario}" COMMAND nanshe_response_ceiling_test "${scenario}")
+    set_tests_properties("nanshe.response_ceiling.${scenario}" PROPERTIES TIMEOUT 60 LABELS "adaptive")
+endforeach()
+
 add_executable(nanshe_adaptive_test AdaptiveInference.test.cpp)
 target_link_libraries(nanshe_adaptive_test PRIVATE nanshe_core nanshe_transport_v2)
 if(MSVC)

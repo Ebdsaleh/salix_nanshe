@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 # Adaptive inference REAL llama.cpp evidence with SYNTHETIC weights (not a real model): a
 # never-EOG 7-token cycle model must stop on its own token budget with a truthful typed
-# outcome, legacy budget = 128 tokens/1 slice, adaptive Code plan = 3 same-turn slices whose
+# outcome, legacy budget = 128 tokens/1 slice, adaptive Code plan (1536 tokens) = 3 same-turn slices whose
 # output stays in perfect cycle order (proves the slice-boundary token is decoded exactly once
 # into the KV cache), and a reply larger than the 1,024-byte replay limit is delivered in full
 # while history keeps a bounded excerpt. All runs go through the NSH1 InferenceWorker (the
@@ -40,7 +40,8 @@ foreach(expect "outcome=partial stop=total-tokens" "accepted=128" "slices=1" "PA
     message(FATAL_ERROR "legacy budget run lacks '${expect}':\n${legacy_out}")
   endif()
 endforeach()
-foreach(expect "outcome=partial stop=total-tokens check=not-applicable intent=code" "accepted=768" "emitted=768" "slices=3" "history=committed-excerpt")
+# RESPONSE-DELIVERY-2X-M01: the Code grant doubled from 768 to 1536 tokens (still 3 slices).
+foreach(expect "outcome=partial stop=total-tokens check=not-applicable intent=code" "accepted=1536" "emitted=1536" "slices=3" "history=committed-excerpt")
   string(FIND "${adaptive_out}" "${expect}" at)
   if(at EQUAL -1)
     message(FATAL_ERROR "adaptive run lacks '${expect}':\n${adaptive_out}")
@@ -54,7 +55,7 @@ foreach(expect "outcome=partial stop=deadline" "PARTIAL ANSWER: the turn deadlin
   endif()
 endforeach()
 # CP08 history starvation: three long earlier exchanges would leave the Code turn far less
-# than its 768-token grant. The engine must leave older exchanges out of THIS turn's prompt
+# than its 1536-token grant (768 before RESPONSE-DELIVERY-2X-M01). The engine must leave older exchanges out of THIS turn's prompt
 # (newest user turn kept, stored history unchanged), get the full grant, and say so.
 set(note "Please remember these notes:")
 foreach(i RANGE 1 120)
@@ -68,7 +69,7 @@ if(NOT rc EQUAL 0)
   message(FATAL_ERROR "starved: CLI failed ${rc}\n${starved_out}")
 endif()
 string(REGEX MATCH "[^\n]*intent=code[^\n]*" code_line "${starved_out}")
-foreach(expect "accepted=768" "context_pairs_omitted=")
+foreach(expect "accepted=1536" "context_pairs_omitted=")
   string(FIND "${code_line}" "${expect}" at)
   if(at EQUAL -1)
     message(FATAL_ERROR "history-starved Code turn lacks '${expect}':\n${starved_out}")
@@ -90,8 +91,8 @@ foreach(bad "one one" "two two" "three three" "four four" "five five" "six six" 
 endforeach()
 string(REGEX MATCHALL " seven" sevens "${answer}")
 list(LENGTH sevens n)
-if(NOT n EQUAL 109)
-  message(FATAL_ERROR "expected 109 complete cycles in 768 tokens, got ${n}")
+if(NOT n EQUAL 219)
+  message(FATAL_ERROR "expected 219 complete cycles in 1536 tokens, got ${n}")
 endif()
 file(REMOVE_RECURSE "${work}")
 message(STATUS "synthetic-weights adaptive continuation smoke passed")
