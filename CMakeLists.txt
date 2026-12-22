@@ -173,6 +173,23 @@ else()
     target_compile_options(nanshe_bicp PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 
+# Nanshe side of the offline VCCC research-consignment exchange: VCCC-RCM 1 requests,
+# VCCC-RCR 1 report reading, verified SDP1 intake from an operator-named delivery folder,
+# idempotent request ledger, NANSHE-RCA 1 acknowledgement and the BICP bridge. Portable,
+# read-only; no network, no execution, no VCCC code linked.
+add_library(nanshe_consignment STATIC
+    src/consignment/Request.cpp
+    src/consignment/Report.cpp
+    src/consignment/Intake.cpp)
+target_include_directories(nanshe_consignment PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_features(nanshe_consignment PUBLIC cxx_std_17)
+target_link_libraries(nanshe_consignment PUBLIC nanshe_bicp salix_datapacket nanshe_core)
+if(MSVC)
+    target_compile_options(nanshe_consignment PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_consignment PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
 # Win32 quarantine/AMSI is a separately linked optional implementation.
 # This library does NOT install services or enable network downloads.
 if(WIN32)
@@ -527,7 +544,7 @@ if(NANSHE_ENABLE_NET)
     add_executable(nanshe-research
         src/cli/NansheResearchMain.cpp
         src/cli/LiveReadingPort.cpp)
-    target_link_libraries(nanshe-research PRIVATE nanshe_research nanshe_net nanshe_adaptive nanshe_bicp)
+    target_link_libraries(nanshe-research PRIVATE nanshe_research nanshe_net nanshe_adaptive nanshe_bicp nanshe_consignment)
     if(NANSHE_ENABLE_LLAMA)
         target_sources(nanshe-research PRIVATE src/engine/llama/GraniteConversationEngine.cpp)
         target_link_libraries(nanshe-research PRIVATE nanshe_llama_engine nanshe_core nanshe_gpu_policy)

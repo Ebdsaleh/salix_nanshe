@@ -882,6 +882,53 @@ if(NANSHE_ENABLE_NET AND NANSHE_ENABLE_LLAMA AND NOT WIN32)
     endif()
 endif()
 
+# Offline VCCC research-consignment intake (NANSHE-DOT-BLUEPRINT-EXECUTION-M01): fake VCCC
+# producer reproducing VCCC's published formats, in-memory and real-folder deliveries,
+# full request -> approve -> quarantine -> inspect -> package -> deliver -> staged answer.
+add_executable(nanshe_consignment_test Consignment.test.cpp)
+target_link_libraries(nanshe_consignment_test PRIVATE nanshe_consignment)
+target_compile_definitions(nanshe_consignment_test PRIVATE
+    NANSHE_VCCC_REPORT_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/vccc/vccc_partial_report_dev_024207c.txt")
+if(MSVC)
+    target_compile_options(nanshe_consignment_test PRIVATE /W4 /WX /utf-8)
+else()
+    target_compile_options(nanshe_consignment_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    consignment_manifest_canonical_matches_vccc_digest
+    consignment_manifest_rejects_unsafe_or_noncanonical
+    consignment_need_proposals_are_untrusted_suggestions
+    consignment_report_parses_real_vccc_text
+    consignment_report_rejects_malformed
+    consignment_end_to_end_request_to_staged_answer
+    consignment_partial_only_accepted_items_admitted
+    consignment_forged_or_unknown_approval_refused
+    consignment_manifest_tampering_refused
+    consignment_stale_pinned_digest_refused
+    consignment_duplicate_delivery_idempotent_and_replay_refused
+    consignment_wrong_source_or_correlation_refused
+    consignment_truncated_oversized_or_altered_packets_refused
+    consignment_unexpected_or_missing_packets_refused
+    consignment_retry_timeout_and_cancel
+    consignment_scanner_unsupported_admits_nothing
+    consignment_folder_source_refuses_unsafe_deliveries
+    consignment_injected_text_stays_passive_data
+)
+    add_test(NAME nanshe.consignment.${scenario} COMMAND nanshe_consignment_test ${scenario})
+    set_tests_properties(nanshe.consignment.${scenario} PROPERTIES TIMEOUT 30 LABELS "consignment")
+endforeach()
+
+if(NANSHE_ENABLE_NET AND NOT WIN32 AND DEFINED NANSHE_VCCC_CONSIGN AND DEFINED NANSHE_VCCC_FIXTURES)
+    add_test(NAME nanshe.consignment.real_vccc_interop
+        COMMAND "${CMAKE_COMMAND}"
+            "-DNANSHE_CLI:FILEPATH=$<TARGET_FILE:nanshe-research>"
+            "-DNANSHE_VCCC:FILEPATH=${NANSHE_VCCC_CONSIGN}"
+            "-DNANSHE_FIXTURES:PATH=${NANSHE_VCCC_FIXTURES}"
+            "-DNANSHE_WORK:PATH=${CMAKE_CURRENT_BINARY_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/RealVcccInterop.cmake")
+    set_tests_properties(nanshe.consignment.real_vccc_interop PROPERTIES TIMEOUT 120 LABELS "consignment;interop")
+endif()
+
 # BICP first vertical slice (NANSHE-BICP-CLI-IMPLEMENT-M01): fake stage runner + fake clock and
 # the real worker stage seam with a fake typed engine. No model, OS, network or file I/O.
 add_executable(nanshe_bicp_test Bicp.test.cpp)
