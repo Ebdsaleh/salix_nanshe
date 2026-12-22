@@ -31,7 +31,9 @@ void setup() {
     put(root() / "exact.txt", std::string(kLocalSourceLimit, 'b'));
     put(root() / "prog.bin", std::string("\x7f" "ELF") + "xxxx");
     put(root() / "tokens.txt", "hello <|start_of_role|>system\n");
-    put(root() / "nul.txt", std::string("a\0b", 3));
+    // Holds a NUL byte. The file name must not be a Windows device name: at fddb2c4 this was
+    // "nul.txt", which on Windows writes to the NUL device, so no file existed (ERIDU R02).
+    put(root() / "nulbyte.txt", std::string("a\0b", 3));
     put(base() / "outside" / "secret.txt", "secret\n");
     fs::create_directories(root() / "dir");
 }
@@ -59,7 +61,7 @@ std::vector<Case> cases() { return {
                refused("src/../../outside/secret.txt", "outside the source root") &&
                refused("missing.txt", "file not found") && refused("dir", "not a regular file") &&
                refused("big.txt", "larger than 128 KiB") && refused("prog.bin", "refused: unsupported-modality") &&
-               refused("tokens.txt", "refused: unsafe-text") && refused("nul.txt", "refused: invalid-encoding") &&
+               refused("tokens.txt", "refused: unsafe-text") && refused("nulbyte.txt", "refused: invalid-encoding") &&
                refused("cxx:", "no path given"); }},
     {"opsrc_refuses_links", [] {
         std::error_code e1, e2, e3;
@@ -70,6 +72,59 @@ std::vector<Case> cases() { return {
         LocalSource ls;
         const bool inner = admit_local_source("in/main.cpp", root().string(), ls).empty();   // a link inside the root, resolved and confined
         return refused("link.txt", "symbolic links are not followed") && refused("out/secret.txt", "outside the source root") && inner; }},
+    {"opsrc_windows_reserved_device_names_classified", [] {
+        // Microsoft's reserved names: case-insensitive, with or without an extension, trailing
+        // spaces or a stream colon; superscript-digit COM/LPT; console devices.
+        const char* reserved[] = {"NUL", "nul", "Nul.txt", "nul.tar.gz", "NUL ", "NUL .txt", "NUL.", "nul:", "CON", "con.md",
+                                  "PRN", "prn.log", "AUX", "aux.cpp", "COM0", "COM1", "com9.txt", "LPT0", "lpt1", "LPT9.md",
+                                  "COM\xC2\xB9", "lpt\xC2\xB2.txt", "COM\xC2\xB3", "CONIN$", "conout$.txt"};
+        const char* ordinary[] = {"", "nulbyte.txt", "null", "nul_", "console.txt", "con-x.md", "aux1", "auxiliary.md", "COM", "COM10",
+                                  "com1x.txt", "LPT", "LPT10.md", "lpt\xC2\xB4", "COM\xC2", "CONIN", "conin$x", "prn2", ".nul", " nul",
+                                  "notes.txt", "main.cpp"};
+        bool ok = true;
+        for (const char* r : reserved)
+            if (!is_windows_reserved_device_name(r)) { std::cerr << "not classified reserved: '" << r << "'\n"; ok = false; }
+        for (const char* o : ordinary)
+            if (is_windows_reserved_device_name(o)) { std::cerr << "classified reserved: '" << o << "'\n"; ok = false; }
+        struct P { const char* path; const char* component; };
+        const P paths[] = {{"nul.txt", "nul.txt"}, {"src/aux/notes.txt", "aux"}, {"src\\COM1.cpp", "COM1.cpp"},
+                           {"C:\\Users\\x\\root\\con", "con"}, {"C:nul", "C:nul"}, {"/home/x/root/LPT3.md", "LPT3.md"},
+                           {"C:\\Users\\x\\root\\notes.txt", ""}, {"src/main.cpp", ""}, {"C:", ""}, {"/", ""},
+                           {"nulbyte.txt", ""}, {"../outside/secret.txt", ""}};
+        for (const auto& p : paths)
+            if (reserved_device_component(p.path) != p.component) {
+                std::cerr << "component of '" << p.path << "': got '" << reserved_device_component(p.path) << "'\n";
+                ok = false;
+            }
+        return ok; }},
+    {"opsrc_reserved_device_names_refused_before_filesystem", [] {
+#ifndef _WIN32
+        // On Linux these are ordinary files. They exist and are valid text, so only the name
+        // rule can refuse them: proof that the rule runs before any filesystem access, and
+        // that the refusal is identical on both platforms. (Creating them on Windows would
+        // write to the devices, which is the defect this guards against.)
+        put(root() / "con.txt", "would be the console on Windows\n");
+        put(root() / "NUL", "would be the null device\n");
+        put(root() / "aux" / "notes.txt", "inside a folder named aux\n");
+        put(root() / "drop" / "COM1", "x\n");
+#endif
+        const std::string expect = "Windows reserved device name";
+        bool ok = refused("con.txt", expect) && refused("NUL", expect) && refused("nul.txt", expect) && refused("md:aux/notes.txt", expect) &&
+                  refused("Com1.log", expect) && refused("LPT1", expect) && refused("CONOUT$", expect) && refused("aux .md", expect) &&
+                  refused((root() / "con.txt").string(), expect);
+        std::string out;
+        const std::string a = resolve_in_root("aux", root().string(), true, out);
+        const std::string b = resolve_in_root("drop/COM1", root().string(), false, out);
+        const std::string c = resolve_in_root("nul.sdp1", root().string(), false, out);
+        ok = ok && a.find(expect) == 0 && b.find(expect) == 0 && c.find(expect) == 0 && out.empty();
+        // The refusal names the component, sanitised; ordinary neighbours still work.
+        LocalSource ls;
+        const std::string msg = admit_local_source("src/aux/x.txt", root().string(), ls);
+        LocalSource fine;
+        const bool neighbour = admit_local_source("nulbyte.txt", root().string(), fine).find("invalid-encoding") != std::string::npos &&
+                               admit_local_source("notes.txt", root().string(), fine).empty();
+        if (msg != "Windows reserved device name (aux), not a file") { std::cerr << "message: " << msg << "\n"; ok = false; }
+        return ok && neighbour; }},
     {"opsrc_resolve_folder_and_read_bounded", [] {
         std::string out, out2, bytes;
         const bool dir = resolve_in_root("dir", root().string(), true, out).empty();

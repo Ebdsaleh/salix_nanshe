@@ -191,6 +191,9 @@ std::vector<Case> cases() { return {
         h.s->handle("/add ../secret.txt");
         h.s->handle("/add bin.dat");
         h.s->handle("/consignment import ..");
+        h.s->handle("/add NUL");                       // ERIDU R02: Windows device names refused by name
+        h.s->handle("/consignment import aux");
+        h.s->handle("/consignment ack con.sdp1");
         h.s->handle("/staged anything?");
         const std::string out = h.take();
         Harness nomodel(cfg_for(root), false);
@@ -198,7 +201,10 @@ std::vector<Case> cases() { return {
         nomodel.s->handle("/staged anything?");
         const std::string nm = nomodel.take();
         return has(out, "cannot add ../secret.txt: outside the source root") && has(out, "cannot add bin.dat: refused: unsupported-modality") &&
-               has(out, "cannot import ..: outside the source root") && has(out, "nothing to read") &&
+               has(out, "cannot import ..: outside the source root") &&
+               has(out, "cannot add NUL: Windows reserved device name (NUL), not a file") &&
+               has(out, "cannot import aux: Windows reserved device name (aux), not a file") &&
+               has(out, "cannot read acknowledgement con.sdp1: Windows reserved device name (con.sdp1), not a file") && has(out, "nothing to read") &&
                has(nm, "no local model loaded") && h.engine->stages == 0; }},
     {"opsess_request_issue_manifest_only_and_consignment_flow", [] {
         const fs::path root = base() / "flow";

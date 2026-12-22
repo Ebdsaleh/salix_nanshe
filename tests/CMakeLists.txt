@@ -970,7 +970,8 @@ else()
     target_compile_options(nanshe_operator_sources_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 foreach(scenario IN ITEMS opsrc_admits_inside_root_with_modality opsrc_refuses_escape_size_type_and_content
-                          opsrc_refuses_links opsrc_resolve_folder_and_read_bounded)
+                          opsrc_refuses_links opsrc_resolve_folder_and_read_bounded
+                          opsrc_windows_reserved_device_names_classified opsrc_reserved_device_names_refused_before_filesystem)
     add_test(NAME nanshe.operator_sources.${scenario} COMMAND nanshe_operator_sources_test ${scenario})
     set_tests_properties(nanshe.operator_sources.${scenario} PROPERTIES TIMEOUT 30 LABELS "bicp;consignment")
 endforeach()
