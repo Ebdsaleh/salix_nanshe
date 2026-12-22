@@ -68,6 +68,9 @@ struct GenerationResult {
     bool history_committed = false;
     bool history_excerpted = false;      // replay holds a bounded excerpt, not the full body
     std::uint64_t history_bytes = 0;
+    std::string plan;                    // describe_plan() of the admitted plan (numbers only)
+    std::string replay_text;             // exact bytes committed to replay history (empty if none);
+                                         // checkpoint mirrors must store THIS, not the full body
 };
 
 const char* stop_reason_name(StopReason s) noexcept;
@@ -102,6 +105,12 @@ std::string replay_projection(std::string_view body, bool incomplete, std::size_
 
 // One-line, privacy-safe diagnostic summary (no body text).
 std::string describe_result(const GenerationResult& r);
+// Plain-language reason a delivered answer is NOT a completed answer (empty for Completed).
+// Shared by every user-facing path (CLI, chat-tools, pipe logs) so they label identically.
+std::string operator_outcome_note(const GenerationResult& r);
+// Machine-stable status token for transcript markers (e.g. chat-tools CHAT_RESULT):
+// "completed", "partial stop=<stop>", "cancelled", "failed stop=<stop>", "refused".
+std::string result_status_token(const GenerationResult& r);
 
 } // namespace nanshe::core
 #endif

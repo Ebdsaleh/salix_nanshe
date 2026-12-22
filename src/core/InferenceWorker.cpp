@@ -1,5 +1,6 @@
 #include <core/InferenceWorker.h>
 #include <core/ITypedEngine.h>
+#include <core/InferencePlanner.h>
 
 #include <chrono>
 #include <stdexcept>
@@ -21,6 +22,10 @@ InferenceWorker::~InferenceWorker() {
 }
 
 InferenceWorker::Ticket InferenceWorker::submit(std::string_view prompt) {
+    return submit(prompt, SubmitOptions{});
+}
+
+InferenceWorker::Ticket InferenceWorker::submit(std::string_view prompt, const SubmitOptions& options) {
     // Hold our lock while adding both the queue job and its completion promise.
     // The worker can acquire the queue job but cannot deliver before insertion.
     std::lock_guard<std::mutex> lock(mutex_);
@@ -34,6 +39,7 @@ InferenceWorker::Ticket InferenceWorker::submit(std::string_view prompt) {
     std::promise<Result> completion;
     auto future = completion.get_future().share();
     outstanding_.emplace(request.id, std::move(completion));
+    options_.emplace(request.id, options);
     return {request.status, request.id, std::move(future)};
 }
 
@@ -51,6 +57,7 @@ bool InferenceWorker::cancel_pending(std::uint64_t id) {
         it->second.set_value({ResultCode::Cancelled, {}});
         outstanding_.erase(it);
     }
+    options_.erase(id);
     return true;
 }
 
@@ -76,11 +83,25 @@ void InferenceWorker::run() noexcept {
         if (status == Queue::TakeStatus::Stopped) break;
         if (status != Queue::TakeStatus::Acquired) continue;
         Result outcome;
+        SubmitOptions options;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto found = options_.find(job.id);
+            if (found != options_.end()) { options = found->second; options_.erase(found); }
+        }
         active_cancel_.store(false);
         active_id_.store(job.id);
         try {
             if (auto* typed = dynamic_cast<ITypedEngine*>(engine_.get())) {
-                outcome.typed = typed->generate_turn(job.prompt, &active_cancel_);
+                TypedTurnOptions turn;
+                turn.adaptive = options.adaptive;
+                turn.intent = options.intent ? *options.intent
+                                             : (options.adaptive ? classify_intent(job.prompt) : TaskIntent::QuickChat);
+                turn.client_max_body_bytes = options.client_max_body_bytes;
+                turn.client_deadline_ms = options.client_deadline_ms;
+                turn.cancel = &active_cancel_;
+                turn.pressure = options.pressure;
+                outcome.typed = typed->generate_turn(job.prompt, turn);
                 outcome.has_typed = true;
                 switch (outcome.typed.outcome) {
                 case TurnOutcome::Completed:
@@ -130,6 +151,7 @@ void InferenceWorker::cancel_unresolved() noexcept {
         catch (...) {} // Cleanup path must never throw.
     }
     outstanding_.clear();
+    options_.clear();
 }
 
 } // namespace nanshe::core

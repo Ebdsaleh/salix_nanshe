@@ -4,7 +4,8 @@ cmake_minimum_required(VERSION 3.21)
 # outcome, legacy budget = 128 tokens/1 slice, adaptive Code plan = 3 same-turn slices whose
 # output stays in perfect cycle order (proves the slice-boundary token is decoded exactly once
 # into the KV cache), and a reply larger than the 1,024-byte replay limit is delivered in full
-# while history keeps a bounded excerpt.
+# while history keeps a bounded excerpt. All runs go through the NSH1 InferenceWorker (the
+# same worker the Windows pipe and chat-tools use); a client deadline stops truthfully.
 foreach(v NANSHE_CLI NANSHE_PYTHON NANSHE_VENDOR NANSHE_GENERATOR NANSHE_WORK)
   if(NOT DEFINED ${v})
     message(FATAL_ERROR "missing ${v}")
@@ -30,6 +31,8 @@ function(run_cli label extra)
 endfunction()
 run_cli(legacy "--legacy-budget")
 run_cli(adaptive "")
+file(MAKE_DIRECTORY "${work}/deadline")
+run_cli(deadline "--turn-deadline-ms;150")
 foreach(expect "outcome=partial stop=total-tokens" "accepted=128" "slices=1" "PARTIAL ANSWER: stopped at this turn's token budget (128 tokens)")
   string(FIND "${legacy_out}" "${expect}" at)
   if(at EQUAL -1)
@@ -40,6 +43,13 @@ foreach(expect "outcome=partial stop=total-tokens check=not-run intent=code" "ac
   string(FIND "${adaptive_out}" "${expect}" at)
   if(at EQUAL -1)
     message(FATAL_ERROR "adaptive run lacks '${expect}':\n${adaptive_out}")
+  endif()
+endforeach()
+# Real-backend deadline: a 150 ms client deadline ends the Code turn early, truthfully.
+foreach(expect "outcome=partial stop=deadline" "PARTIAL ANSWER: the turn deadline was reached")
+  string(FIND "${deadline_out}" "${expect}" at)
+  if(at EQUAL -1)
+    message(FATAL_ERROR "deadline run lacks '${expect}':\n${deadline_out}")
   endif()
 endforeach()
 # KV continuity across slices: the cycle never breaks (no repeated or skipped word).

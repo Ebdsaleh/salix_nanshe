@@ -306,4 +306,40 @@ std::string describe_result(const GenerationResult& r) {
     return o.str();
 }
 
+std::string result_status_token(const GenerationResult& r) {
+    switch (r.outcome) {
+    case TurnOutcome::Completed: return "completed";
+    case TurnOutcome::Partial: return std::string("partial stop=") + stop_reason_name(r.stop);
+    case TurnOutcome::Cancelled: return "cancelled";
+    case TurnOutcome::Refused: return "refused";
+    case TurnOutcome::Failed: return std::string("failed stop=") + stop_reason_name(r.stop);
+    }
+    return "unknown";
+}
+
+std::string operator_outcome_note(const GenerationResult& r) {
+    if (r.outcome == TurnOutcome::Completed) return std::string();
+    switch (r.stop) {
+    case StopReason::TotalTokens:
+        return "stopped at this turn's token budget (" + std::to_string(r.counters.accepted) + " tokens" +
+               (r.continuation_declined == StopReason::StepBudget ? ", continuation declined: no new progress" : "") + ")";
+    case StopReason::Context: return "the model context window is full";
+    case StopReason::OutputBytes: return "the answer reached the byte ceiling";
+    case StopReason::Deadline: return "the turn deadline was reached";
+    case StopReason::ResourcePressure: return "stopped early because available memory fell below the reserve";
+    case StopReason::DecodeError: return "a backend decode error occurred after partial output";
+    case StopReason::Cancelled: return "cancelled";
+    case StopReason::InvalidOutput: return "the model produced invalid or unsafe output";
+    case StopReason::AdmissionRefused: return "the request was not admitted";
+    case StopReason::ModelEog:
+    case StopReason::ConfiguredStop:
+        if (r.body.empty()) return "the model produced no text";
+        if (r.check == StructureCheck::Incomplete) return "the model ended but the code is structurally incomplete (open fence/bracket/string)";
+        if (r.check == StructureCheck::Invalid) return "the model ended but the code has mismatched brackets";
+        if (r.check == StructureCheck::NotRun) return "generated code without a fenced block: structure not verified";
+        return "the model ended";
+    default: return std::string("stop=") + stop_reason_name(r.stop);
+    }
+}
+
 } // namespace nanshe::core

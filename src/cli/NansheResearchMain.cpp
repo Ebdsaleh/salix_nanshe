@@ -18,6 +18,7 @@
 #include <datapacket/MonotonicClock.h>
 #include <datapacket/Sha256.h>
 #if NANSHE_RESEARCH_WITH_MODEL
+#include <core/InferenceWorker.h>
 #include <core/InferenceFailure.h>
 #include <engine/llama/GraniteConversationEngine.h>
 #include <engine/llama/GpuOffloadPolicy.h>
@@ -30,6 +31,7 @@
 #include <ctime>
 #include <cstdlib>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <sstream>
@@ -107,34 +109,15 @@ struct Options {
     bool legacy_budget = false, show_plan = false, require_known_memory = false;
     std::uint64_t max_answer_bytes = 65536;
     std::uint32_t thread_ceiling = 4;
+    std::uint64_t turn_deadline_ms = 0;        // 0 = planner default per intent
 };
 struct TurnReport {
     bool ok = false;                 // useful text to show (Completed, Partial, or labelled Cancelled prefix)
     std::string answer, error, plan;
     nanshe::core::GenerationResult result{};
 };
-// Plain-language reason for a non-Completed outcome (no body text, no paths).
-std::string outcome_note(const nanshe::core::GenerationResult& r) {
-    using nanshe::core::StopReason;
-    using nanshe::core::StructureCheck;
-    switch (r.stop) {
-    case StopReason::TotalTokens: return "stopped at this turn's token budget (" + std::to_string(r.counters.accepted) + " tokens" +
-                                         (r.continuation_declined == StopReason::StepBudget ? ", continuation declined: no new progress" : "") + ")";
-    case StopReason::Context: return "the model context window is full";
-    case StopReason::OutputBytes: return "the answer reached the byte ceiling";
-    case StopReason::Deadline: return "the turn deadline was reached";
-    case StopReason::ResourcePressure: return "stopped early because available memory fell below the reserve";
-    case StopReason::DecodeError: return "a backend decode error occurred after partial output";
-    case StopReason::Cancelled: return "cancelled by Ctrl+C";
-    case StopReason::ModelEog:
-    case StopReason::ConfiguredStop:
-        if (r.check == StructureCheck::Incomplete) return "the model ended but the code is structurally incomplete (open fence/bracket/string)";
-        if (r.check == StructureCheck::Invalid) return "the model ended but the code has mismatched brackets";
-        if (r.check == StructureCheck::NotRun) return "generated code without a fenced block: structure not verified";
-        return "the model ended";
-    default: return std::string("stop=") + nanshe::core::stop_reason_name(r.stop);
-    }
-}
+// Plain-language reason for a non-Completed outcome (shared core wording).
+std::string outcome_note(const nanshe::core::GenerationResult& r) { return nanshe::core::operator_outcome_note(r); }
 std::string typed_json(const nanshe::core::GenerationResult& r) {
     using namespace nanshe::core;
     const auto& c = r.counters;
@@ -152,7 +135,7 @@ void usage() {
         "                       [--provider wikipedia|brave] [--lang en] [--online]\n"
         "                       [--evidence DIR [--evidence-answers]] [--ca-file PEM]\n"
         "                       [--legacy-budget] [--max-answer-bytes N] [--threads N]\n"
-        "                       [--require-known-memory] [--show-plan]\n"
+        "                       [--require-known-memory] [--show-plan] [--turn-deadline-ms N]\n"
         "Answers are planned automatically per turn (bounded adaptive budget, same-turn\n"
         "continuation, typed stop reasons). --legacy-budget restores the fixed 128-token turn.\n"
         "Starts OFFLINE unless --online is given. Brave needs NANSHE_BRAVE_API_KEY or\n"
@@ -217,6 +200,12 @@ int main(int argc, char** argv) {
             const long long n = std::atoll(v.c_str());
             if (n < 256 || n > 65536) { std::cerr << "--max-answer-bytes must be 256..65536\n"; return 2; }
             o.max_answer_bytes = static_cast<std::uint64_t>(n);
+        }
+        else if (a == "--turn-deadline-ms") {
+            std::string v; need(v);
+            const long long n = std::atoll(v.c_str());
+            if (n < 100 || n > 180000) { std::cerr << "--turn-deadline-ms must be 100..180000\n"; return 2; }
+            o.turn_deadline_ms = static_cast<std::uint64_t>(n);
         }
         else if (a == "--threads") {
             std::string v; need(v);
@@ -307,6 +296,10 @@ int main(int argc, char** argv) {
         std::cout << "[Nanshe] backend: " << engine->backend_diagnostics() << "\n";
         journal.write("model_load", "\"ok\":true,\"model\":\"" + json_escape(model_label) + "\",\"load_ms\":" + std::to_string(now_ms() - t0));
     }
+    // The NSH1 inference worker owns the model from here on (the same worker the Windows pipe
+    // and chat-tools use); this CLI only submits typed adaptive requests to it.
+    std::unique_ptr<nanshe::core::InferenceWorker> worker;
+    if (engine) worker = std::make_unique<nanshe::core::InferenceWorker>(std::move(engine), 1, 1024);
     // Cooperative memory-pressure probe for the governor, rate-limited to one host sample per 250 ms.
     std::uint64_t pressure_checked = 0;
     bool pressure_state = false;
@@ -320,15 +313,25 @@ int main(int argc, char** argv) {
     auto infer = [&](const std::string& prompt, nanshe::core::TaskIntent intent, TurnReport& rep) -> bool {
         using nanshe::core::TurnOutcome;
         rep = TurnReport{};
-        if (!engine) { rep.error = "no local model loaded (start with --model MODEL.gguf)"; return false; }
-        nanshe::engine::llama::ConversationTurnOptions opt;
+        if (!worker) { rep.error = "no local model loaded (start with --model MODEL.gguf)"; return false; }
+        nanshe::core::InferenceWorker::SubmitOptions opt;
         opt.adaptive = !o.legacy_budget;
-        opt.intent = intent;
+        opt.intent = intent;                       // trusted: from the operator's text or /ask
         opt.client_max_body_bytes = o.max_answer_bytes;
-        opt.cancel = &g_cancel;
+        if (o.turn_deadline_ms) opt.client_deadline_ms = mono.now_ms() + o.turn_deadline_ms;
         opt.pressure = &pressure;
-        opt.plan_description = &rep.plan;
-        rep.result = engine->generate(prompt, opt);
+        const auto ticket = worker->submit(prompt, opt);
+        if (ticket.status != nanshe::core::InferenceDispatchQueue::SubmitStatus::Accepted) {
+            rep.error = "request refused at worker admission (busy or invalid)";
+            return false;
+        }
+        // Ctrl+C becomes a cooperative cancel of the ACTIVE worker job.
+        while (ticket.result.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready)
+            if (g_cancel.load()) worker->cancel_active(ticket.id);
+        const auto done = ticket.result.get();
+        if (!done.has_typed) { rep.error = "worker returned no typed result"; return false; }
+        rep.result = done.typed;
+        rep.plan = rep.result.plan;
         const auto& r = rep.result;
         rep.answer = r.body;
         rep.ok = !r.body.empty() && (r.outcome == TurnOutcome::Completed || r.outcome == TurnOutcome::Partial || r.outcome == TurnOutcome::Cancelled);
@@ -342,7 +345,7 @@ int main(int argc, char** argv) {
         }
         return rep.ok;
     };
-    auto engine_loaded = [&]() { return engine != nullptr; };
+    auto engine_loaded = [&]() { return worker != nullptr; };
 #else
     if (!o.model.empty()) std::cout << "[Nanshe] this build has no local model engine (configure with -DNANSHE_ENABLE_LLAMA=ON); research-only mode\n";
     auto infer = [&](const std::string&, nanshe::core::TaskIntent, TurnReport& rep) -> bool {
@@ -524,6 +527,9 @@ int main(int argc, char** argv) {
         std::cout << "[Nanshe] (" << ms << " ms, local model, offline knowledge only) " << answer << "\n";
         report_status(rep);
     }
+#if NANSHE_RESEARCH_WITH_MODEL
+    if (worker) worker->stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+#endif
     journal.write("exit", "");
     std::cout << "[Nanshe] bye\n";
     return 0;

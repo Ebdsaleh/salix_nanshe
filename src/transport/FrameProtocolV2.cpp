@@ -223,4 +223,13 @@ LegacyDelivery legacy_v1_delivery(const GenerationResult& r, std::size_t limit) 
     return out;
 }
 
+LegacyDelivery compose_v1_reply(const GenerationResult& r, std::string_view footer, std::size_t limit) {
+    // A footer that would leave no useful room for the answer is dropped, never truncated:
+    // a partial evidence block could misattribute a citation.
+    const bool keep_footer = !footer.empty() && footer.size() + 256 <= limit;
+    LegacyDelivery d = legacy_v1_delivery(r, keep_footer ? limit - footer.size() : limit);
+    if (!d.is_error && keep_footer) d.payload.append(footer.data(), footer.size());
+    return d;
+}
+
 } // namespace nanshe::transport::v2

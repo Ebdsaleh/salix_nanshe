@@ -76,7 +76,10 @@ struct TypedFake final : IEngine, ITypedEngine {
     std::string predict_next_sequence(const std::string&) override { return "legacy-path-must-not-run"; }
     std::size_t get_memory_footprint() const override { return 0; }
     void clear_compute_state() override {}
-    GenerationResult generate_turn(std::string_view, const std::atomic<bool>* cancel) override {
+    TypedTurnOptions seen{};
+    GenerationResult generate_turn(std::string_view, const TypedTurnOptions& options) override {
+        seen = options;
+        const std::atomic<bool>* cancel = options.cancel;
         GenerationResult r;
         r.backend = BackendKind::Mock;
         if (mode == Mode::WaitCancel) {
@@ -379,6 +382,48 @@ std::vector<Case> cases() { return {
         for (int i = 0; i < 300 && !hit; ++i) { hit = w.cancel_active(t.id); if (!hit) std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
         const auto r = t.result.get();
         return !wrong && hit && r.code == InferenceWorker::ResultCode::Cancelled && r.has_typed && r.typed.body == "pre"; }},
+    {"a07_worker_submit_options_reach_engine", [] {
+        auto e = std::make_unique<TypedFake>();
+        TypedFake* fake = e.get();
+        InferenceWorker w(std::move(e), 2, 1024);
+        InferenceWorker::SubmitOptions o;
+        o.adaptive = true; o.intent = TaskIntent::Research; o.client_max_body_bytes = 16000; o.client_deadline_ms = 99;
+        w.submit("grounded prompt with source text that mentions code and SDL", o).result.get();
+        const TypedTurnOptions first = fake->seen;
+        InferenceWorker::SubmitOptions classify; classify.adaptive = true;      // no trusted intent: classify own text
+        w.submit("Write a C++ function", classify).result.get();
+        const TypedTurnOptions second = fake->seen;
+        w.submit("Write a C++ function").result.get();                           // legacy submit
+        const TypedTurnOptions third = fake->seen;
+        return first.adaptive && first.intent == TaskIntent::Research && first.client_max_body_bytes == 16000 &&
+               first.client_deadline_ms == 99 && first.cancel != nullptr &&
+               second.adaptive && second.intent == TaskIntent::Code && !third.adaptive && third.intent == TaskIntent::QuickChat; }},
+    {"a08_v1_reply_with_verified_footer_bounded", [] {
+        const std::string footer = "\n\n[Verified read-only source, NOT model-generated]\n" + std::string(600, 'e');
+        GenerationResult done; done.outcome = TurnOutcome::Completed; done.stop = StopReason::ModelEog; done.body = "short answer";
+        const auto a = v2::compose_v1_reply(done, footer, 16384);
+        GenerationResult big = done; big.body = std::string(20000, 'b');
+        const auto b = v2::compose_v1_reply(big, footer, 16384);
+        GenerationResult part; part.outcome = TurnOutcome::Partial; part.stop = StopReason::TotalTokens; part.body = "cut";
+        const auto c = v2::compose_v1_reply(part, footer, 16384);
+        GenerationResult fail; fail.outcome = TurnOutcome::Failed; fail.stop = StopReason::DecodeError;
+        const auto d = v2::compose_v1_reply(fail, footer, 16384);
+        const auto e = v2::compose_v1_reply(done, footer, 700);                       // footer cannot fit: dropped whole
+        return a.payload == done.body + footer && !a.marked &&
+               b.marked && b.payload.size() <= 16384 && b.payload.size() > 16000 && b.payload.compare(b.payload.size() - footer.size(), footer.size(), footer) == 0 &&
+               c.marked && c.payload.find("stop=total-tokens") != std::string::npos && c.payload.size() == c.payload.find(footer) + footer.size() &&
+               d.is_error && d.payload.find(footer) == std::string::npos && e.payload == done.body; }},
+    {"a12_status_tokens_and_operator_notes", [] {
+        GenerationResult c; c.outcome = TurnOutcome::Completed; c.stop = StopReason::ModelEog; c.body = "x";
+        GenerationResult p; p.outcome = TurnOutcome::Partial; p.stop = StopReason::TotalTokens; p.body = "y"; p.counters.accepted = 128;
+        GenerationResult k; k.outcome = TurnOutcome::Cancelled; k.stop = StopReason::Cancelled;
+        GenerationResult f; f.outcome = TurnOutcome::Failed; f.stop = StopReason::ModelEog;
+        GenerationResult e; e.outcome = TurnOutcome::Partial; e.stop = StopReason::ModelEog; e.check = StructureCheck::Incomplete; e.body = "```";
+        return result_status_token(c) == "completed" && result_status_token(p) == "partial stop=total-tokens" &&
+               result_status_token(k) == "cancelled" && result_status_token(f) == "failed stop=model-eog" &&
+               operator_outcome_note(c).empty() && operator_outcome_note(p).find("token budget (128 tokens)") != std::string::npos &&
+               operator_outcome_note(f) == "the model produced no text" &&
+               operator_outcome_note(e).find("structurally incomplete") != std::string::npos; }},
     // ---- A08 transport byte boundaries --------------------------------------------------------
     {"a08_v1_codec_boundaries_unchanged", [] {
         nanshe::transport::FrameBytes fb{};

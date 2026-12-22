@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace nanshe::transport::v2 {
@@ -101,6 +102,12 @@ struct LegacyDelivery {
     bool marked = false;
 };
 LegacyDelivery legacy_v1_delivery(const nanshe::core::GenerationResult& r, std::size_t limit);
+// NSH1 v1 reply for a typed worker result plus an optional verified-source footer that is
+// NOT model output (e.g. "[Verified read-only source, NOT model-generated]" + evidence). The
+// footer is kept whole; the answer part is bounded/marked so the WHOLE payload fits `limit`
+// (VCCC's current complete store: 16,384 bytes including any footer).
+LegacyDelivery compose_v1_reply(const nanshe::core::GenerationResult& r, std::string_view verified_footer,
+                                std::size_t limit);
 
 } // namespace nanshe::transport::v2
 #endif

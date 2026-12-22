@@ -45,8 +45,9 @@ public:
     // (Completed: full or excerpt; Partial: marked incomplete; Cancelled/Failed/Refused:
     // rolled back). Never throws for model outcomes.
     nanshe::core::GenerationResult generate(const std::string& input, const ConversationTurnOptions& options);
-    // ITypedEngine (worker): legacy budget with typed outcome and cooperative cancellation.
-    nanshe::core::GenerationResult generate_turn(std::string_view prompt, const std::atomic<bool>* cancel) override;
+    // ITypedEngine (worker): typed outcome, adaptive or legacy budget, cooperative cancellation.
+    nanshe::core::GenerationResult generate_turn(std::string_view prompt,
+                                                 const nanshe::core::TypedTurnOptions& options) override;
     bool set_thread_count(std::uint32_t threads) noexcept { return model_.set_thread_count(threads); }
     std::string last_generation_summary() const { return model_.last_generation_summary(); }
     std::size_t get_memory_footprint() const override;

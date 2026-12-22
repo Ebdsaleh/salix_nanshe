@@ -43,13 +43,14 @@ nanshe::core::GenerationResult GraniteConversationEngine::generate(
         r.intent = options.intent;
         return r;
     }
+    std::string plan_text;
     TypedTurnRequest request;
     request.intent = options.intent;
     request.cancel = options.cancel;
     request.pressure = options.pressure;
     const SteadyMonoClock clock;
     if (options.adaptive) {
-        request.planner = [&options, &clock](std::uint32_t prompt, std::uint32_t runtime, std::uint32_t train) {
+        request.planner = [&options, &clock, &plan_text](std::uint32_t prompt, std::uint32_t runtime, std::uint32_t train) {
             PlanInput in;
             in.intent = options.intent;
             in.input_tokens = prompt;
@@ -60,13 +61,13 @@ nanshe::core::GenerationResult GraniteConversationEngine::generate(
             in.client_deadline_ms = options.client_deadline_ms;
             in.resource_token_ceiling = options.resource_token_ceiling;
             const TurnPlan p = plan_turn(in, options.policy);
-            if (options.plan_description && p.admitted) *options.plan_description = describe_plan(p);
+            if (p.admitted) plan_text = describe_plan(p);
             return p;
         };
     } else {
-        request.planner = [&options](std::uint32_t prompt, std::uint32_t runtime, std::uint32_t) {
+        request.planner = [&plan_text](std::uint32_t prompt, std::uint32_t runtime, std::uint32_t) {
             const TurnPlan p = legacy_plan(prompt, runtime, 65536);
-            if (options.plan_description && p.admitted) *options.plan_description = describe_plan(p);
+            if (p.admitted) plan_text = describe_plan(p);
             return p;
         };
     }
@@ -74,6 +75,8 @@ nanshe::core::GenerationResult GraniteConversationEngine::generate(
         ? model_.generate_qwen4_history(history_.snapshot(), request)
         : model_.generate_granite_history(history_.snapshot(), request);
     GenerationResult r = std::move(turn.result);
+    r.plan = plan_text;
+    if (options.plan_description) *options.plan_description = plan_text;
     // Only token counts/latency: never persist prompts, model replies,
     // local path contents or retrieved evidence in backend metrics.
     if (r.counters.sampled > 0)
@@ -96,6 +99,7 @@ nanshe::core::GenerationResult GraniteConversationEngine::generate(
             r.history_committed = true;
             r.history_excerpted = excerpted;
             r.history_bytes = projection.size();
+            r.replay_text = projection;
             return r;
         }
     }
@@ -120,9 +124,14 @@ std::string GraniteConversationEngine::predict_next_sequence(
 }
 
 nanshe::core::GenerationResult GraniteConversationEngine::generate_turn(
-    std::string_view prompt, const std::atomic<bool>* cancel) {
-    ConversationTurnOptions options;      // legacy budget: truthful stop reasons, no limit raise
-    options.cancel = cancel;
+    std::string_view prompt, const nanshe::core::TypedTurnOptions& typed) {
+    ConversationTurnOptions options;
+    options.adaptive = typed.adaptive;
+    options.intent = typed.intent;
+    options.client_max_body_bytes = typed.client_max_body_bytes;
+    options.client_deadline_ms = typed.client_deadline_ms;
+    options.cancel = typed.cancel;
+    options.pressure = typed.pressure;
     return generate(std::string(prompt), options);
 }
 
