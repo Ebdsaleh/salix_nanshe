@@ -84,3 +84,21 @@ file(WRITE "${work}/cmds.txt" "/add ../outside.txt\n/add nosuch.cpp\n/staged any
 execute_process(COMMAND "${NANSHE_CLI}" --model "${eog}" --profile granite --source-root "${work}/src"
   INPUT_FILE "${work}/cmds.txt" RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 120)
 expect("admission run" "${out}" "outside the source root" "file not found" "nothing to read")
+
+# 4. The finished staged exchange enters the conversation once (follow-ups see it: the next chat
+#    turn's prompt is longer than the same turn in a fresh session), and /show prints exact lines.
+file(WRITE "${work}/follow.txt" "/add math.cpp\n/add main.cpp\n/staged What does main print?\nhello\n/show S1 L3-L4\n/exit\n")
+execute_process(COMMAND "${NANSHE_CLI}" --model "${eog}" --profile granite --source-root "${work}/src"
+  INPUT_FILE "${work}/follow.txt" RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 120)
+expect("follow-up run" "${out}" "conversation: this question and a bounded excerpt of the answer were added as one exchange"
+  "  L3| int add(int a, int b) {" "  L4|     return a + b;")
+file(WRITE "${work}/fresh.txt" "hello\n/exit\n")
+execute_process(COMMAND "${NANSHE_CLI}" --model "${eog}" --profile granite
+  INPUT_FILE "${work}/fresh.txt" RESULT_VARIABLE rc OUTPUT_VARIABLE fresh ERROR_VARIABLE err TIMEOUT 120)
+string(REGEX MATCH "status: outcome=completed[^\n]*intent=quick-chat[^\n]*prompt_tokens=([0-9]+)" m1 "${out}")
+set(with_history "${CMAKE_MATCH_1}")
+string(REGEX MATCH "status: outcome=completed[^\n]*prompt_tokens=([0-9]+)" m2 "${fresh}")
+set(without_history "${CMAKE_MATCH_1}")
+if(with_history STREQUAL "" OR without_history STREQUAL "" OR NOT with_history GREATER without_history)
+  message(FATAL_ERROR "follow-up turn did not carry the staged exchange: ${with_history} vs ${without_history}\n${out}")
+endif()

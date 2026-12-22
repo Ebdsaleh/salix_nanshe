@@ -18,9 +18,11 @@ class InferenceDispatchQueue final {
 public:
     struct Job {
         std::uint64_t id = 0;
-        std::string prompt;          // public prompt, or the stage user message
-        std::string system{};        // stage only: trusted fixed instruction
-        bool stage = false;          // internal BICP stage turn (stateless, no history)
+        std::string prompt;          // public prompt, the stage user message, or the recorded user turn
+        std::string system{};        // stage: trusted fixed instruction; record: the assistant answer
+        enum class Kind : std::uint8_t { Prompt, Stage, Record };
+        Kind kind = Kind::Prompt;    // Stage: stateless BICP call; Record: append one finished exchange
+        bool partial = false;        // record only: the answer is marked incomplete in history
     };
     enum class SubmitStatus { Accepted, Invalid, Full, Closed };
     struct Submission {
@@ -37,6 +39,9 @@ public:
     // Internal BICP stage seam: bounded by kMaxStageSystemBytes / kMaxStageUserBytes, not by
     // the public max_prompt_bytes. Same FIFO, same single worker (no second scheduler).
     Submission submit_stage(std::string_view system, std::string_view user);
+    // Appends one finished logical exchange (a staged task's question and final answer) to the
+    // engine's conversation history, in FIFO order with model turns. No inference.
+    Submission submit_record(std::string_view user, std::string_view assistant, bool partial);
     TakeStatus wait_next(Job& result, std::chrono::milliseconds timeout);
     bool finish(std::uint64_t job_id);
     bool cancel_pending(std::uint64_t job_id);

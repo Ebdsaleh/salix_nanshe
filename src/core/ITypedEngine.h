@@ -37,6 +37,12 @@ public:
         r.intent = options.intent;
         return r;
     }
+    // Appends one finished exchange to the conversation history (bounded replay projection of
+    // `assistant`, marked incomplete when `partial`). No inference. Engines without history: false.
+    virtual bool record_turn(std::string_view user, std::string_view assistant, bool partial) {
+        (void)user; (void)assistant; (void)partial;
+        return false;
+    }
 };
 } // namespace nanshe::core
 #endif

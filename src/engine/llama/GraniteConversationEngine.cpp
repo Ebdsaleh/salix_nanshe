@@ -187,6 +187,18 @@ nanshe::core::GenerationResult GraniteConversationEngine::generate_stage(
     return r;
 }
 
+bool GraniteConversationEngine::record_turn(std::string_view user, std::string_view assistant, bool partial) {
+    using namespace nanshe::core;
+    if (!chat::safe_literal_text(user) || !chat::safe_literal_text(assistant)) return false;
+    bool excerpted = false;
+    const std::string projection = replay_projection(assistant, partial, 1024, excerpted);
+    if (projection.empty() || !chat::safe_literal_text(projection)) return false;
+    auto before = history_;
+    if (history_.append_user(user) && history_.append_assistant(projection)) return true;
+    history_ = std::move(before);
+    return false;
+}
+
 bool GraniteConversationEngine::restore_conversation(
     const nanshe::core::ConversationHistory& source) {
     if(source.has_pending_user() || source.complete_pairs()>4 ||

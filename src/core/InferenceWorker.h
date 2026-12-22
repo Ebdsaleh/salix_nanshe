@@ -71,6 +71,8 @@ public:
     // Internal BICP stage turn (core/StagePrompt.h). Requires a typed engine; never touches the
     // conversation history. Bounded separately from the public 1,024-byte prompt admission.
     Ticket submit_stage(std::string_view system, std::string_view user, const SubmitOptions& options);
+    // Records one finished exchange in the engine's history (Completed when stored).
+    Ticket submit_record(std::string_view user, std::string_view assistant, bool partial);
     bool cancel_pending(std::uint64_t id);
     // Cooperative cancellation of the ACTIVE job (typed engines only): observed at the next
     // token boundary; the result is Cancelled once the engine actually stops.

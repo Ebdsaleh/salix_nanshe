@@ -24,7 +24,16 @@ nanshe-research --model MODEL.gguf [--source-root DIR] [--source math.cpp --sour
 /add [cxx:|md:|text:]PATH   admit one local file under the source root (default: current directory)
 /files  /forget             list or forget admitted local files
 /staged QUESTION            staged answer over admitted files plus fetched (/open, /read) sources
+/show S<n> L<a>[-L<b>]      exact admitted lines from the last staged task, to check a citation
 ```
+
+After a model answer that is Completed or Partial, the question and a bounded replay excerpt
+of the answer are added to the conversation as **one** exchange. The excerpt is marked
+incomplete when the answer was Partial. Ordinary follow-up turns can then refer to it. Stage
+text and evidence tables never enter the conversation.
+
+When fetched text is much larger than one grounded `/ask` call can hold, `/ask` points to
+`/staged`.
 
 **Admission rules.**
 
@@ -32,8 +41,10 @@ nanshe-research --model MODEL.gguf [--source-root DIR] [--source math.cpp --sour
 - They must be regular files, not symbolic links, at most 128 KiB each, and at most 8 files.
 - Accepted content: UTF-8 text with no NUL or other C0 control bytes, no binary or container
   signature, and no model control-token text such as `<|…`.
-- Fetched research sources are the DataPacket-admitted page texts. They are cited by their own
-  line ranges plus URL and digest, and are never re-fetched.
+- Fetched research sources are the DataPacket-admitted page texts, in the same length-preserving,
+  model-safe form that `/ask` uses: control-token prefixes and control bytes are neutralised,
+  so line ranges still match the page text. They are read up to 128 KiB each, cited by their
+  own line ranges plus URL, fetch time and digest, and never re-fetched.
 
 **One-shot exit codes:** 0 completed, 1 partial, 3 cancelled, failed or refused.
 
@@ -83,6 +94,7 @@ credible counters is charged its full grant.
 |---|---|
 | Core | `InferenceWorker::submit_stage(system, user, options)` queues a stage job in the same FIFO. The trusted instruction is at most 512 bytes and the literal data at most 4,096 bytes. The public `submit()`, NSH1 and the pipe keep their 1,024-byte admission. |
 | Typed engine | `ITypedEngine::generate_stage` is stateless and never touches the conversation history. Engines without it refuse. |
+| Record | `submit_record(user, answer, partial)` and `ITypedEngine::record_turn` append one finished exchange (bounded projection) through the same FIFO, with no inference. |
 | Granite | Uses the pinned formatter `format_stage_turn`, cross-checked byte-for-byte against `llama_chat_apply_template("granite")`. |
 | Qwen | Uses the model-native template. |
 
@@ -93,6 +105,6 @@ does not fit the loaded context.
 
 | Status | Coverage |
 |---|---|
-| VERIFIED (Linux) | 28 `nanshe.bicp.*` portable cases. Positive: two-source C++ definition/use with recheck; long-document selection and coverage; larger-budget full read; research snapshot quotes; conflict qualified. Negative: admission (invalid UTF-8, NUL, binary, control tokens, limits); span stale, bounds and UTF-8 checks; artifact corruption, epoch, task and quota; ledger reserve and over-counter invariant; call and sample budget exhaustion; cancel before and during a stage; stale source; question refusals; rejected citations; partial and failed synthesis; deadline; literal source instructions; unverified answer citations; the worker stage seam and cancel propagation. |
-| SIMULATED weights, REAL llama.cpp | `nanshe.bicp.synthetic_granite_real_llama_cli`: two-source C++ gives 2 observe + 1 recheck + 1 synthesis, Completed, exit 0. A 30-section document on never-EOG weights reads 5 of 8 segments, Partial, exit 1. Admission refusals are checked. A Ctrl+C cancel was demonstrated manually. |
+| VERIFIED (Linux) | 29 `nanshe.bicp.*` portable cases, also run under ASan/UBSan. Positive: two-source C++ definition/use with recheck; long-document selection and coverage; larger-budget full read; research snapshot quotes; conflict qualified. Negative: admission (invalid UTF-8, NUL, binary, control tokens, limits); span stale, bounds and UTF-8 checks; artifact corruption, epoch, task and quota; ledger reserve and over-counter invariant; call and sample budget exhaustion; cancel before and during a stage; stale source; question refusals; rejected citations; partial and failed synthesis; deadline; literal source instructions; unverified answer citations; the worker stage seam, record seam and cancel propagation. |
+| SIMULATED weights, REAL llama.cpp | `nanshe.bicp.synthetic_granite_real_llama_cli`: two-source C++ gives 2 observe + 1 recheck + 1 synthesis, Completed, exit 0. A 30-section document on never-EOG weights reads 5 of 8 segments, Partial, exit 1. Admission refusals are checked. A follow-up chat turn carries the staged exchange, and `/show` prints exact lines. A Ctrl+C cancel was demonstrated manually. |
 | NOT RUN | Real Granite/Qwen answer quality, Windows/MSVC build of these files, CUDA, live network. |

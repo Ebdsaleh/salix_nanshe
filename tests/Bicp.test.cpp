@@ -169,6 +169,12 @@ struct StageEngine final : nanshe::core::IEngine, nanshe::core::ITypedEngine {
     std::string last_system, last_user;
     std::uint32_t last_ceiling = 0;
     bool block_until_cancel = false;
+    std::string rec_user, rec_answer;
+    bool rec_partial = false;
+    bool record_turn(std::string_view u, std::string_view a, bool partial) override {
+        rec_user = std::string(u); rec_answer = std::string(a); rec_partial = partial;
+        return true;
+    }
     bool load_model_asset(const std::string&) override { return true; }
     void unload_model_asset() override {}
     std::string predict_next_sequence(const std::string&) override { return "legacy"; }
@@ -644,6 +650,21 @@ std::vector<Case> cases() { return {
                e->last_system == "sys" && e->last_user == big && e->last_ceiling == 77 &&
                legacy_stage.code == nanshe::core::InferenceWorker::ResultCode::Failed &&
                legacy_stage.failure == nanshe::core::InferenceFailureCode::InvalidInput; }},
+    {"bicp_worker_records_one_finished_exchange", [] {
+        auto engine = std::make_unique<StageEngine>();
+        StageEngine* e = engine.get();
+        nanshe::core::InferenceWorker w(std::move(engine), 2, 1024);
+        const auto ok = w.submit_record("(staged reading of S1 a.cpp;) q", std::string(5000, 'a'), true).result.get();
+        const auto too_long = w.submit_record(std::string(1025, 'u'), "a", false);
+        const auto empty = w.submit_record("u", "", false);
+        w.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::Drain);
+        nanshe::core::InferenceWorker w2(std::make_unique<PlainEngine>(), 1, 1024);
+        const auto plain = w2.submit_record("u", "a", false).result.get();
+        return ok.code == nanshe::core::InferenceWorker::ResultCode::Completed && e->rec_user == "(staged reading of S1 a.cpp;) q" &&
+               e->rec_answer.size() == 5000 && e->rec_partial && e->stages == 0 && e->turns == 0 &&
+               too_long.status == nanshe::core::InferenceDispatchQueue::SubmitStatus::Invalid &&
+               empty.status == nanshe::core::InferenceDispatchQueue::SubmitStatus::Invalid &&
+               plain.code == nanshe::core::InferenceWorker::ResultCode::Failed; }},
     {"bicp_worker_runner_propagates_cancel", [] {
         auto engine = std::make_unique<StageEngine>();
         engine->block_until_cancel = true;

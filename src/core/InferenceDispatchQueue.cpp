@@ -40,7 +40,21 @@ InferenceDispatchQueue::Submission InferenceDispatchQueue::submit_stage(
     Job job;
     job.prompt = std::string(user);
     job.system = std::string(system);
-    job.stage = true;
+    job.kind = Job::Kind::Stage;
+    return enqueue(std::move(job));
+}
+
+InferenceDispatchQueue::Submission InferenceDispatchQueue::submit_record(
+    std::string_view user, std::string_view assistant, bool partial) {
+    if (user.empty() || assistant.empty() || user.size() > 1024 || assistant.size() > 65536 ||
+        user.find('\0') != std::string_view::npos || assistant.find('\0') != std::string_view::npos) {
+        return {SubmitStatus::Invalid, 0};
+    }
+    Job job;
+    job.prompt = std::string(user);
+    job.system = std::string(assistant);
+    job.kind = Job::Kind::Record;
+    job.partial = partial;
     return enqueue(std::move(job));
 }
 

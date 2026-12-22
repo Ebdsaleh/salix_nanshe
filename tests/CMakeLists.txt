@@ -919,6 +919,7 @@ foreach(scenario IN ITEMS
     bicp_source_instructions_stay_literal_data
     bicp_unverified_answer_citations_reported
     bicp_worker_stage_seam_bounds_and_routing
+    bicp_worker_records_one_finished_exchange
     bicp_worker_runner_propagates_cancel
 )
     add_test(NAME nanshe.bicp.${scenario} COMMAND nanshe_bicp_test ${scenario})

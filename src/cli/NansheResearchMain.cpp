@@ -232,6 +232,7 @@ void help() {
         "  /add [cxx:|md:|text:]PATH  admit one local file (under --source-root) for staged reading\n"
         "  /files                 list admitted local files\n"
         "  /forget                forget admitted local files\n"
+        "  /show S<n> L<a>-L<b>   exact lines from the last staged task (check a citation)\n"
         "  /staged QUESTION       staged multi-source answer over admitted files and fetched\n"
         "                         sources: one bounded reading call per selected segment, at most\n"
         "                         two re-examinations, one synthesis; exact line citations\n"
@@ -475,6 +476,7 @@ int main(int argc, char** argv) {
         return true;
     };
     for (const auto& src : o.sources) if (!add_local(src)) return 2;
+    std::unique_ptr<nanshe::bicp::SourceSet> last_staged_set;   // for /show after a staged task
     // Runs one staged task; returns 0 completed, 1 partial, 3 cancelled/failed/refused.
     auto run_staged = [&](const std::string& question) -> int {
 #if NANSHE_RESEARCH_WITH_MODEL
@@ -488,8 +490,16 @@ int main(int argc, char** argv) {
         }
         for (const auto& rs : session.sources()) {
             // Already admitted through the DataPacket reading lane: derived page text, cited by
-            // its own line ranges plus URL and retrieval digest. Never re-fetched here.
-            const auto e = set.admit(nanshe::bicp::Modality::PassiveResearchText, rs.title.empty() ? rs.host : rs.title, rs.final_url, rs.text);
+            // its own line ranges plus URL and retrieval digest. Never re-fetched here. The
+            // snapshot is the length-preserving model-safe form of that text (control-token
+            // prefixes and control bytes neutralised), so its line ranges match the page text.
+            std::string text = nanshe::research::sanitize_for_model(rs.text);
+            if (text.size() > kLocalSourceLimit) {
+                text.resize(nanshe::core::utf8_floor(text, static_cast<std::size_t>(kLocalSourceLimit)));
+                std::cout << "[Nanshe] note: fetched source [" << rs.number << "] is read from its first 128 KiB only\n";
+            }
+            const auto e = set.admit(nanshe::bicp::Modality::PassiveResearchText, rs.title.empty() ? rs.host : rs.title,
+                                     rs.final_url + " (fetched " + rs.fetched_utc + ", sha256 " + rs.digest_hex.substr(0, 16) + "...)", std::move(text));
             if (e != nanshe::bicp::Error::None) { std::cout << "[Nanshe] skipped fetched source [" << rs.number << "]: " << nanshe::bicp::error_name(e) << "\n"; continue; }
             paths.emplace_back();
         }
@@ -568,6 +578,20 @@ int main(int argc, char** argv) {
                                                    "\",\"sha256\":\"" + nanshe::bicp::hex(sp->digest) + "\",\"bytes\":" + std::to_string(sp->bytes.size()) + "}";
         if (journal.answers()) fields += ",\"question\":\"" + json_escape(question) + "\",\"answer\":\"" + json_escape(r.answer) + "\"";
         journal.write("staged", fields);
+        // One logical exchange enters the conversation (never stage text, never an evidence
+        // table), so ordinary follow-up turns can refer to it. Same worker FIFO, no inference.
+        if (!r.evidence_table && !r.answer.empty() && (r.outcome == TurnOutcome::Completed || r.outcome == TurnOutcome::Partial)) {
+            std::string user = "(staged reading of";
+            for (const auto& sp : set.all()) user += " S" + std::to_string(sp->id) + " " + sp->label + ";";
+            user += ") " + question;
+            user.resize(nanshe::core::utf8_floor(user, 1024));
+            const auto t = worker->submit_record(user, r.answer, r.outcome != TurnOutcome::Completed);
+            const bool stored = t.status == nanshe::core::InferenceDispatchQueue::SubmitStatus::Accepted &&
+                                t.result.get().code == nanshe::core::InferenceWorker::ResultCode::Completed;
+            std::cout << (stored ? "[Nanshe] conversation: this question and a bounded excerpt of the answer were added as one exchange; ask follow-ups normally.\n"
+                                 : "[Nanshe] conversation: the staged answer could not be added to the conversation (history limits); follow-ups will not see it.\n");
+        }
+        last_staged_set = std::make_unique<nanshe::bicp::SourceSet>(std::move(set));
         return r.outcome == TurnOutcome::Completed ? 0 : r.outcome == TurnOutcome::Partial ? 1 : 3;
 #else
         (void)question;
@@ -707,6 +731,24 @@ int main(int argc, char** argv) {
             continue;
         }
         if (line == "/forget") { local_sources.clear(); std::cout << "[Nanshe] local files forgotten\n"; continue; }
+        if (line.rfind("/show ", 0) == 0) {
+            // Exact lines from the last staged task's snapshots, to check a citation such as [S2 L4-L9].
+            std::string ref = trim(line.substr(6));
+            if (!ref.empty() && ref.front() == '[') ref.erase(0, 1);
+            if (!ref.empty() && ref.back() == ']') ref.pop_back();
+            unsigned src = 0, a = 0, b = 0;
+            const int got = std::sscanf(ref.c_str(), "S%u L%u-L%u", &src, &a, &b);
+            if (got == 2) b = a;
+            if (!last_staged_set) { std::cout << "[Nanshe] no staged task yet (/staged QUESTION)\n"; continue; }
+            const auto* snap = last_staged_set->find(src);
+            if (got < 2 || !snap || a == 0 || b < a || b > snap->line_count() || b - a > 200) {
+                std::cout << "[Nanshe] usage: /show S<n> L<a>[-L<b>] (at most 200 lines, from the last staged task)\n";
+                continue;
+            }
+            std::cout << "[S" << src << "] " << snap->label << " (sha256 " << nanshe::bicp::hex(snap->digest, 16) << "..., exact admitted bytes):\n"
+                      << nanshe::bicp::render_lines(*snap, last_staged_set->lines(src, a, b), "  ");
+            continue;
+        }
         if (line.rfind("/staged ", 0) == 0 || line.rfind("/bicp ", 0) == 0) {
             run_staged(trim(line.substr(line.find(' ') + 1)));
             continue;
@@ -736,6 +778,11 @@ int main(int argc, char** argv) {
             if (!ok) { std::cout << "[Nanshe] " << error << "\n"; if (engine_loaded()) report_status(rep); continue; }
             std::cout << "[Nanshe] grounded answer (local model, " << ms << " ms; NOT fact-verified):\n" << answer << "\n";
             report_status(rep);
+            std::size_t fetched_bytes = 0;
+            for (const auto& s : session.sources()) fetched_bytes += s.text.size();
+            if (fetched_bytes > 2 * g.text.size())
+                std::cout << "[Nanshe] tip: only short excerpts of " << fetched_bytes << " fetched bytes fit this single call; "
+                          << "/staged " << q << " reads them in separate cited calls.\n";
             std::cout << "Sources given to the model:\n";
             for (const auto n : g.used) for (const auto& s : session.sources()) if (s.number == n)
                 std::cout << "  [" << n << "] " << s.title << " - " << s.final_url << " (fetched " << s.fetched_utc << ", sha256 " << s.digest_hex.substr(0, 16) << "...)\n";

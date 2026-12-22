@@ -44,6 +44,14 @@ InferenceWorker::Ticket InferenceWorker::submit_stage(std::string_view system, s
     return admit(queue_.submit_stage(system, user), options);
 }
 
+InferenceWorker::Ticket InferenceWorker::submit_record(std::string_view user, std::string_view assistant, bool partial) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (outstanding_.size() >= max_outstanding_) {
+        return {InferenceDispatchQueue::SubmitStatus::Full, 0, {}};
+    }
+    return admit(queue_.submit_record(user, assistant, partial), SubmitOptions{});
+}
+
 // Caller holds mutex_.
 InferenceWorker::Ticket InferenceWorker::admit(InferenceDispatchQueue::Submission request,
                                                const SubmitOptions& options) {
@@ -106,7 +114,12 @@ void InferenceWorker::run() noexcept {
         active_cancel_.store(false);
         active_id_.store(job.id);
         try {
-            if (auto* typed = dynamic_cast<ITypedEngine*>(engine_.get())) {
+            if (job.kind == InferenceDispatchQueue::Job::Kind::Record) {
+                auto* typed = dynamic_cast<ITypedEngine*>(engine_.get());
+                const bool stored = typed && typed->record_turn(job.prompt, job.system, job.partial);
+                outcome.code = stored ? ResultCode::Completed : ResultCode::Failed;
+                outcome.failure = stored ? InferenceFailureCode::None : InferenceFailureCode::InvalidInput;
+            } else if (auto* typed = dynamic_cast<ITypedEngine*>(engine_.get())) {
                 TypedTurnOptions turn;
                 turn.adaptive = options.adaptive;
                 turn.intent = options.intent ? *options.intent
@@ -116,8 +129,9 @@ void InferenceWorker::run() noexcept {
                 turn.cancel = &active_cancel_;
                 turn.pressure = options.pressure;
                 turn.max_total_tokens = options.token_ceiling;
-                outcome.typed = job.stage ? typed->generate_stage(job.system, job.prompt, turn)
-                                          : typed->generate_turn(job.prompt, turn);
+                outcome.typed = job.kind == InferenceDispatchQueue::Job::Kind::Stage
+                                    ? typed->generate_stage(job.system, job.prompt, turn)
+                                    : typed->generate_turn(job.prompt, turn);
                 outcome.has_typed = true;
                 switch (outcome.typed.outcome) {
                 case TurnOutcome::Completed:
@@ -135,7 +149,7 @@ void InferenceWorker::run() noexcept {
                         ? InferenceFailureCode::BackendError : outcome.typed.failure;
                     break;
                 }
-            } else if (job.stage) {
+            } else if (job.kind == InferenceDispatchQueue::Job::Kind::Stage) {
                 outcome = {ResultCode::Failed, {}, InferenceFailureCode::InvalidInput};
             } else {
                 outcome.text = engine_->predict_next_sequence(job.prompt);
