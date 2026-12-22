@@ -1,5 +1,23 @@
 # Salix Nanshe
 
+**Runtime-first online research milestone (22 December 2026, M01, `test`):** opt-in,
+default-OFFLINE web research for the local model. Explicit `/search`, `/open`, `/read` and
+`/ask` commands go through Salix DataPacket (DPM1 manifest → attested HTTPS fetch → DPR1
+journal → SDP1 PassiveText). The fetch checks public DNS on every hop, dials only the pinned
+address, verifies the TLS chain and host name, follows checked redirects, and enforces byte,
+time and cancellation limits. Answers are grounded, bounded and cited by the existing
+Granite/Qwen engine. New portable CLI: `nanshe-research`. chat-tools `/web` uses the same lane
+when built with `-DNANSHE_ENABLE_NET=ON` (default OFF on Windows). See
+[Online research v1](docs/ONLINE_RESEARCH_V1.md).
+
+Status:
+
+- **Linux VERIFIED:** 645/645 registered CTests (643 passed, 2 pre-existing deferred skips),
+  including a real OpenSSL loopback TLS suite.
+- **Real llama.cpp smoke:** run with SIMULATED (synthetic) weights only.
+- **PENDING OWNER NATIVE:** live internet, real Granite/Qwen weights, CUDA and the WinHTTP
+  adapter on ERIDU.
+
 **Latest development direction (17 December 2026):** the existing
 `test` branch now carries an **opt-in CUDA acceleration source candidate**.
 See [CUDA Acceleration V1](docs/CUDA_ACCELERATION_V1.md) for private per-user

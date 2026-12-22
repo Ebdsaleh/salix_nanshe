@@ -362,3 +362,26 @@ scripted offline adapters; no live adapter exists and none is enabled.
   blocked resolve, open or read; internal deadline and pin outcomes can collapse into generic
   `ConnectFailed`/`FetchError` at the driver and pipeline. A trusted, deadline-aware native composition with
   typed failure outcomes remains a precondition for any live enablement.
+
+## Reading lane and first native adapters (M01)
+
+- **Reading lane (core, portable).** `ReadingConsignment` takes a DPM1 manifest whose items
+  expect readable text (`text/html`, `text/plain`, `application/json`). For each item it
+  re-verifies the fetcher's signed observation (`verify_attested_fetch`: HMAC, nonce ledger,
+  manifest/correlation/item identity, hop invariants), the signed response MIME and strict
+  UTF-8. It then journals `DeliveredForReading`/`ReadingOnly` and emits an SDP1
+  `PassiveText` packet, which it decodes again. `DeliveredForReading` is not `Admitted`. It
+  cannot carry a scanner verdict or an exact-hash approval, and binary content cannot reach
+  it. The file-admission path (`RetrievalPipeline`) is unchanged.
+- **Native composition (outside the core).** `src/net` (Nanshe) implements:
+  - the IResolver/IHopTransport adapters: real OS DNS; OpenSSL on POSIX; WinHTTP on Windows,
+    opt-in and not yet natively compiled;
+  - `LiveReadingFetcher`, which adds a default-OFF gate, host-name rules and typed failure
+    diagnosis.
+
+  The DataPacket core has no dependency on them. See
+  [ONLINE_RESEARCH_V1.md](ONLINE_RESEARCH_V1.md) for the requirement-by-requirement status of
+  NSH-ARCH-001. Live enablement is opt-in per operator command. The POSIX adapter meets the
+  socket-level requirements in local loopback TLS tests. Windows native validation and live
+  internet validation are pending owner-native runs. Asymmetric/out-of-process signing remains
+  deferred.
