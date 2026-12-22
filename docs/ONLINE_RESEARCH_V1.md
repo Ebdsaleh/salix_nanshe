@@ -116,9 +116,12 @@ nanshe-research [--model MODEL.gguf] [--profile granite|qwen] [--gpu-layers N]
 | `/ask Q` | Grounded answer from the local model. The numbered sources given to the model are listed separately. It is marked "NOT fact-verified". |
 | `/clear`, `/exit` | Forget fetched sources; quit. |
 
-Ctrl+C cancels a network operation. Model decoding cannot be interrupted (the existing
-engine contract). GPU layers are never silently moved to CPU: a CUDA request on a build
-without CUDA fails to load the model.
+Ctrl+C cancels a network operation. Since adaptive inference v1 it also stops model generation
+at the next token boundary; the partial text is labelled `CANCELLED`. A backend call that is
+already blocked is not pre-empted. Every answer is planned automatically
+([ADAPTIVE_INFERENCE_V1.md](ADAPTIVE_INFERENCE_V1.md)): `/ask` uses the Research grant, and
+each answer prints its typed status line. GPU layers are never silently moved to CPU: a CUDA
+request on a build without CUDA fails to load the model.
 
 The `--evidence DIR` journal is written as JSON lines. It records:
 

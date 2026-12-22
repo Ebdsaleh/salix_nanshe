@@ -1,5 +1,18 @@
 # Salix Nanshe
 
+**Adaptive inference (22 December 2026, `test`):** typed, truthful generation outcomes
+(model end-of-generation vs token budget, context, deadline, cancel, pressure). Full answers
+are delivered while history replays a bounded excerpt. Each turn gets a deterministic planner
+and resource governor (capacity is not permission). The CLI runs bounded same-turn
+continuation, and a staged NSH2 v2 integrity codec exists (NSH1 v1 unchanged; not activated).
+See [Adaptive inference v1](docs/ADAPTIVE_INFERENCE_V1.md).
+
+Status:
+
+- **VERIFIED (Linux):** the portable gate.
+- **Real llama.cpp continuation:** proven with SIMULATED (synthetic) weights.
+- **PENDING OWNER NATIVE:** Windows, real models and CUDA.
+
 **Runtime-first online research milestone (22 December 2026, M01, `test`):** opt-in,
 default-OFFLINE web research for the local model. Explicit `/search`, `/open`, `/read` and
 `/ask` commands go through Salix DataPacket (DPM1 manifest → attested HTTPS fetch → DPR1
