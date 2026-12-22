@@ -4,6 +4,8 @@
 #include <core/IEngine.h>
 #include <core/InferenceFailure.h>
 #include <core/InferenceDispatchQueue.h>
+#include <core/GenerationOutcome.h>
+#include <atomic>
 
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +30,11 @@ public:
         ResultCode code = ResultCode::Failed;
         std::string text;
         InferenceFailureCode failure = InferenceFailureCode::None;
+        // Present when the engine implements ITypedEngine: the truthful stop reason, outcome
+        // and counters. `code == Completed` keeps its legacy meaning (text delivered), so a
+        // Partial (e.g. token budget) result is Completed here with typed.outcome == Partial.
+        bool has_typed = false;
+        GenerationResult typed{};
     };
     struct Ticket {
         InferenceDispatchQueue::SubmitStatus status =
@@ -47,6 +54,9 @@ public:
 
     Ticket submit(std::string_view prompt);
     bool cancel_pending(std::uint64_t id);
+    // Cooperative cancellation of the ACTIVE job (typed engines only): observed at the next
+    // token boundary; the result is Cancelled once the engine actually stops.
+    bool cancel_active(std::uint64_t id);
     std::size_t request_stop(InferenceDispatchQueue::StopMode mode);
     void stop_and_join(InferenceDispatchQueue::StopMode mode);
     bool has_inflight() const;
@@ -60,6 +70,8 @@ private:
     const std::size_t max_outstanding_;
     mutable std::mutex mutex_;
     std::map<std::uint64_t, std::promise<Result>> outstanding_;
+    std::atomic<std::uint64_t> active_id_{0};
+    std::atomic<bool> active_cancel_{false};
     std::thread worker_;
 };
 

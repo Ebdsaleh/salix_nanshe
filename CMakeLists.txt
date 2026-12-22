@@ -6,6 +6,22 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# Adaptive inference (DOT NANSHE-ADAPTIVE-DOT-DESIGN-M01 _002): typed outcomes, the portable
+# generation-turn loop, planner and governor. Portable C++17, no model/OS/network code
+# (except the thin host-capability sampler).
+add_library(nanshe_adaptive STATIC
+    src/core/GenerationOutcome.cpp
+    src/core/GenerationTurn.cpp
+    src/core/InferencePlanner.cpp
+    src/core/ResourceGovernor.cpp)
+target_include_directories(nanshe_adaptive PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_features(nanshe_adaptive PUBLIC cxx_std_17)
+if(MSVC)
+    target_compile_options(nanshe_adaptive PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_adaptive PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
 # Keep warnings local: do not turn third-party llama.cpp warnings into app errors.
 add_library(nanshe_core STATIC
     src/core/PromptRequestProcessor.cpp
@@ -23,7 +39,7 @@ target_compile_features(nanshe_core PUBLIC cxx_std_17)
 
 # Portable std::mutex, condition_variable and future worker contracts.
 find_package(Threads REQUIRED)
-target_link_libraries(nanshe_core PUBLIC Threads::Threads)
+target_link_libraries(nanshe_core PUBLIC Threads::Threads nanshe_adaptive)
 
 # Pure formatting contract is vendor-independent and available in both builds.
 add_library(nanshe_granite_text_chat STATIC
@@ -107,6 +123,18 @@ if(NANSHE_ENABLE_NET)
     else()
         target_compile_options(nanshe_net PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
+endif()
+
+# Staged NSH2 v2 response-integrity codec (adaptive checkpoint 06). Not advertised on any
+# endpoint; NSH1 v1 (src/transport/FrameProtocol.*) is unchanged.
+add_library(nanshe_transport_v2 STATIC src/transport/FrameProtocolV2.cpp)
+target_include_directories(nanshe_transport_v2 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_features(nanshe_transport_v2 PUBLIC cxx_std_17)
+target_link_libraries(nanshe_transport_v2 PUBLIC nanshe_adaptive salix_datapacket)
+if(MSVC)
+    target_compile_options(nanshe_transport_v2 PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_transport_v2 PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 
 # Portable research core (M01): bounded JSON, HTML->text, search providers, grounded
@@ -480,7 +508,7 @@ if(NANSHE_ENABLE_NET)
     add_executable(nanshe-research
         src/cli/NansheResearchMain.cpp
         src/cli/LiveReadingPort.cpp)
-    target_link_libraries(nanshe-research PRIVATE nanshe_research nanshe_net)
+    target_link_libraries(nanshe-research PRIVATE nanshe_research nanshe_net nanshe_adaptive)
     if(NANSHE_ENABLE_LLAMA)
         target_sources(nanshe-research PRIVATE src/engine/llama/GraniteConversationEngine.cpp)
         target_link_libraries(nanshe-research PRIVATE nanshe_llama_engine nanshe_core nanshe_gpu_policy)

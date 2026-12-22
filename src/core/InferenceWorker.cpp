@@ -1,4 +1,5 @@
 #include <core/InferenceWorker.h>
+#include <core/ITypedEngine.h>
 
 #include <chrono>
 #include <stdexcept>
@@ -36,6 +37,12 @@ InferenceWorker::Ticket InferenceWorker::submit(std::string_view prompt) {
     return {request.status, request.id, std::move(future)};
 }
 
+bool InferenceWorker::cancel_active(std::uint64_t id) {
+    if (id == 0 || active_id_.load() != id) return false;
+    active_cancel_.store(true);
+    return true;
+}
+
 bool InferenceWorker::cancel_pending(std::uint64_t id) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!queue_.cancel_pending(id)) return false;
@@ -69,9 +76,32 @@ void InferenceWorker::run() noexcept {
         if (status == Queue::TakeStatus::Stopped) break;
         if (status != Queue::TakeStatus::Acquired) continue;
         Result outcome;
+        active_cancel_.store(false);
+        active_id_.store(job.id);
         try {
-            outcome.text = engine_->predict_next_sequence(job.prompt);
-            outcome.code = ResultCode::Completed;
+            if (auto* typed = dynamic_cast<ITypedEngine*>(engine_.get())) {
+                outcome.typed = typed->generate_turn(job.prompt, &active_cancel_);
+                outcome.has_typed = true;
+                switch (outcome.typed.outcome) {
+                case TurnOutcome::Completed:
+                case TurnOutcome::Partial:
+                    outcome.code = ResultCode::Completed;
+                    outcome.text = outcome.typed.body;
+                    break;
+                case TurnOutcome::Cancelled:
+                    outcome.code = ResultCode::Cancelled;
+                    break;
+                case TurnOutcome::Refused:
+                case TurnOutcome::Failed:
+                    outcome.code = ResultCode::Failed;
+                    outcome.failure = outcome.typed.failure == InferenceFailureCode::None
+                        ? InferenceFailureCode::BackendError : outcome.typed.failure;
+                    break;
+                }
+            } else {
+                outcome.text = engine_->predict_next_sequence(job.prompt);
+                outcome.code = ResultCode::Completed;
+            }
         } catch (const InferenceFailure& failure) {
             // Only a fixed enum crosses the worker; no exception text.
             outcome = {ResultCode::Failed, {}, failure.code()};
@@ -79,6 +109,7 @@ void InferenceWorker::run() noexcept {
             // Backend exception details are never sent to callers.
             outcome = {ResultCode::Failed, {}, InferenceFailureCode::BackendError};
         }
+        active_id_.store(0);
         {
             std::lock_guard<std::mutex> lock(mutex_);
             const auto it = outstanding_.find(job.id);
