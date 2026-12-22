@@ -62,6 +62,10 @@ struct TurnPlan {
 };
 
 TurnPlan plan_turn(const PlanInput& in, const PlannerPolicy& policy) noexcept;
+// Output tokens an intent's turn can actually reach with ample context: min(total,
+// first + max_continuations x first). Used to size the history window, so a prompt is not
+// trimmed for output room the turn could never use.
+std::uint32_t output_reserve(TaskIntent intent, const PlannerPolicy& policy) noexcept;
 // Exact legacy semantics (128 tokens, refuse when prompt + 128 >= context, no continuation),
 // used by legacy IEngine callers so their behaviour does not change silently.
 TurnPlan legacy_plan(std::uint32_t input_tokens, std::uint32_t runtime_context, std::uint64_t max_body_bytes) noexcept;

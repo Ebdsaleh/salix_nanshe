@@ -44,6 +44,7 @@ CONVERSATION = (
     "/consignments",
     "/staged How much did sample 4 grow, according to the field notes?",
     "In one sentence, what did your previous staged answer say about main?",
+    "Explain in detail how photosynthesis works, step by step.",
     "/exit",
 )
 
@@ -65,6 +66,9 @@ CHECKS = (
     ("consignment items listed", "item 1 local:notes.txt (text/plain"),
     ("staged reading over consignment items", "VCCC consignment 17979547671"),
     ("ordinary chat turn still completes afterwards", "[Nanshe] CHAT_RESULT mode=chat status="),
+    # RESPONSE-DELIVERY-2X-M01: the long Explain turn is planned with the doubled grant. Whether
+    # it completes or stops (and why) is recorded for review, not graded here.
+    ("long explain turn planned with the doubled grant (one status line)", ("[Nanshe] CHAT_STATUS", "intent=explain", "total=768")),
 )
 
 
@@ -92,11 +96,22 @@ def stage_root(nanshe_root: Path, run: Path) -> tuple[Path, Path]:
     return root, store
 
 
+def present(text: str, marker) -> bool:
+    """A string marker anywhere, or a tuple of markers that must share one line."""
+    if isinstance(marker, str):
+        return marker in text
+    return any(all(m in line for m in marker) for line in text.splitlines())
+
+
+def canned_line(marker) -> str:
+    return marker if isinstance(marker, str) else " ".join(marker)
+
+
 def evaluate(text: str, root_unchanged: bool, manifests: int, rc: int, timed_out: bool) -> tuple[bool, list[str]]:
     rows = []
     ok = True
     for label, marker in CHECKS:
-        hit = marker in text
+        hit = present(text, marker)
         ok = ok and hit
         rows.append(f"FUNCTIONAL {'PASS' if hit else 'FAIL'} {label}")
     extra = (
@@ -170,12 +185,12 @@ def self_test() -> int:
         if (root / "vccc" / f"ack-{MC}.sdp1").read_bytes() != fixture_bytes:
             failures.append("fixture copied byte for byte")
         digest = tree_digest(root)
-        canned = "\n".join(marker for _, marker in CHECKS) + "\n"
+        canned = "\n".join(canned_line(marker) for _, marker in CHECKS) + "\n"
         ok, _ = evaluate(canned, True, 1, 0, False)
         if not ok:
             failures.append("all markers present passes")
         for drop in range(len(CHECKS)):
-            partial = "\n".join(m for i, (_, m) in enumerate(CHECKS) if i != drop)
+            partial = "\n".join(canned_line(m) for i, (_, m) in enumerate(CHECKS) if i != drop)
             if evaluate(partial, True, 1, 0, False)[0]:
                 failures.append(f"missing marker {drop} must fail")
         if evaluate(canned, False, 1, 0, False)[0]:
@@ -190,6 +205,9 @@ def self_test() -> int:
         sample = "[Nanshe] staged answer (local model, 4 separate calls; NOT fact-verified):\nA [S1 L1].\n[Nanshe] staged status: outcome=completed\nNanshe> hi\n[Nanshe] CHAT_STATUS x\n"
         if "A [S1 L1]." not in answers(sample) or "Nanshe> hi" not in answers(sample):
             failures.append("answers extracted")
+        split = "[Nanshe] CHAT_STATUS x intent=explain\nplan total=768\n"
+        if present(split, CHECKS[-1][1]):
+            failures.append("tuple markers must share one line")
         if len(CONVERSATION) < 10 or CONVERSATION[-1] != "/exit" or any(len(l.encode()) > 1024 for l in CONVERSATION):
             failures.append("conversation lines within the 1,024-byte chat-tools limit")
     for f in failures:

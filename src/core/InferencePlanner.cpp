@@ -57,12 +57,23 @@ TurnPlan plan_turn(const PlanInput& in, const PlannerPolicy& policy) noexcept {
         const std::uint32_t remaining = total - p.first_tokens;
         const std::uint32_t needed = (remaining + p.step_tokens - 1) / p.step_tokens;
         p.max_continuations = std::min(policy.max_continuations, needed);
+        // The plan states what the turn can actually deliver: a total beyond first + all
+        // continuation slices is unreachable (Analysis: 384 + 2 x 384 = 1152 of 1280).
+        p.total_tokens = std::min<std::uint32_t>(p.total_tokens, p.first_tokens + p.step_tokens * p.max_continuations);
     }
     p.max_body_bytes = policy.max_body_bytes;
     if (in.client_max_body_bytes != 0) p.max_body_bytes = std::min(p.max_body_bytes, in.client_max_body_bytes);
     p.deadline_ms = sat_add(in.now_ms, std::min(g.deadline_ms, policy.hard_deadline_ms));
     if (in.client_deadline_ms != 0) p.deadline_ms = std::min(p.deadline_ms, in.client_deadline_ms);
     return p;
+}
+
+std::uint32_t output_reserve(TaskIntent intent, const PlannerPolicy& policy) noexcept {
+    const IntentGrant g = candidate_grant(intent);
+    const std::uint32_t total = std::min(g.total_tokens, policy.max_total_tokens);
+    const std::uint32_t first = std::min(g.first_tokens, total);
+    const std::uint64_t reach = first + static_cast<std::uint64_t>(first) * policy.max_continuations;
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(total, reach));
 }
 
 TurnPlan legacy_plan(std::uint32_t input_tokens, std::uint32_t runtime_context, std::uint64_t max_body_bytes) noexcept {

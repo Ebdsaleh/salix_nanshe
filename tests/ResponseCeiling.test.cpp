@@ -158,7 +158,8 @@ std::vector<Case> cases() { return {
     {"rd2x_effective_reach_exactly_doubled", [] {
         // What a turn can actually deliver is min(total, first + max_continuations * step).
         // Analysis was already slice-limited before (192 + 2*192 = 576 of a nominal 640); that
-        // shape is kept, so its effective reach doubles too (1152 of a nominal 1280).
+        // shape is kept, so its effective reach doubles too (1152 of a nominal 1280). The plan now
+        // states that reachable total, and the history window reserves exactly it.
         bool ok = true;
         for (const auto& b : kBefore) {
             Clock c;
@@ -166,7 +167,8 @@ std::vector<Case> cases() { return {
             const std::uint64_t reach = std::min<std::uint64_t>(p.total_tokens, p.first_tokens + static_cast<std::uint64_t>(p.step_tokens) * p.max_continuations);
             const std::uint64_t needed = (b.total - b.first + b.first - 1) / b.first;
             const std::uint64_t before = std::min<std::uint64_t>(b.total, b.first + static_cast<std::uint64_t>(b.first) * std::min<std::uint64_t>(2, needed));
-            ok = say(p.admitted && p.total_tokens == 2 * b.total && reach == 2 * before && p.deadline_ms - c.now_ms() == 2 * b.deadline_ms,
+            ok = say(p.admitted && p.total_tokens == reach && reach == 2 * before && output_reserve(b.intent, PlannerPolicy{}) == reach &&
+                     p.deadline_ms - c.now_ms() == 2 * b.deadline_ms,
                      std::string("effective 2x for ") + intent_name(b.intent) + " (" + std::to_string(before) + " -> " + std::to_string(reach) + ")") && ok;
         }
         return ok; }},
@@ -300,6 +302,19 @@ std::vector<Case> cases() { return {
         w.stop_and_join(InferenceDispatchQueue::StopMode::DiscardPending);
         return say(res.code == InferenceWorker::ResultCode::Completed && res.has_typed && res.typed.outcome == TurnOutcome::Completed &&
                    res.text == expect && res.typed.body == expect, "worker returns the whole 700-token answer"); }},
+    {"rd2x_analysis_plan_states_reachable_total", [] {
+        // Before: the plan said total=640 for Analysis while 576 was the most it could deliver.
+        Clock c; Backend b; b.pieces = distinct(1200);
+        const TurnPlan p = plan(TaskIntent::Analysis, 60, c);
+        const GenerationResult r = run(b, c, p, 60);
+        return inv(r) && say(p.total_tokens == 1152 && describe_plan(p).find("total=1152") != std::string::npos, "plan states 1152") &&
+               say(r.outcome == TurnOutcome::Partial && r.stop == StopReason::TotalTokens && r.counters.accepted == 1152 &&
+                   r.body == join(b.pieces, 1152), "stops exactly at the stated total"); }},
+    {"rd2x_native_probe_prompt_is_explain", [] {
+        // scripts/windows/nanshe_operator_probe.py checks for "intent=explain ... total=768".
+        Clock c;
+        const TaskIntent i = classify_intent("Explain in detail how photosynthesis works, step by step.");
+        return say(i == TaskIntent::Explain && plan(i, 900, c).total_tokens == 768, "probe prompt plans Explain 768 with 900 prompt tokens"); }},
     {"rd2x_legacy_budget_unchanged", [] {
         const TurnPlan p = legacy_plan(100, 2048, 65536);
         return say(p.admitted && p.total_tokens == 128 && p.max_continuations == 0 && p.deadline_ms == 0, "NANSHE_BUDGET=legacy keeps 128"); }},

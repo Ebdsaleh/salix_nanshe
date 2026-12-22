@@ -126,7 +126,10 @@ BICP ledger and governor are unchanged.
 | Research | 192 → 384 | 512 → 1024 | 512 → 1024 | 180 → 360 s |
 
 "Effective reach" is min(total, first + 2 × step). Analysis was already slice-limited before
-this change (576 of a nominal 640); its shape is kept, so its reach also doubles.
+this change (576 of a nominal 640); its shape is kept, so its reach also doubles. Since this
+milestone the plan states the reachable total (`total=1152` for Analysis, previously a nominal
+640 that could not be reached), and the history window reserves exactly that much output
+(`output_reserve`), so a prompt is no longer trimmed for output room the turn cannot use.
 
 **Limits that remain, stated honestly.**
 
@@ -143,8 +146,9 @@ this change (576 of a nominal 640); its shape is kept, so its reach also doubles
 - A slower machine still stops at the deadline. That is reported as Partial (`stop=deadline`)
   with the exact prefix, never as Completed.
 
-**Tests.** `nanshe.response_ceiling.*` (17 model-free cases) were RED on the unchanged source (12
+**Tests.** `nanshe.response_ceiling.*` (17 model-free cases at the first checkpoint, 19 now) were RED on the unchanged source (12
 of 17 failed) and are GREEN after the change. The real llama.cpp continuation test uses
 SYNTHETIC Granite-format weights, not real Granite: it now reaches 1,536 tokens in 3 slices
 with an unbroken cycle (219 cycles). Real Granite answer quality and Windows behaviour are
-NOT RUN.
+NOT RUN. The ERIDU `accept-pinned` operator probe adds one long Explain turn and checks that its
+status line shows `intent=explain` and `total=768`.

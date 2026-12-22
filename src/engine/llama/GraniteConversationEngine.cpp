@@ -52,8 +52,7 @@ nanshe::core::GenerationResult GraniteConversationEngine::generate(
     // Adaptive: prefer leaving older exchanges out of this prompt over starving the answer
     // (e.g. a complete C++ program) of output room. Legacy keeps the first admitted window.
     if (options.adaptive)
-        request.desired_output_tokens = std::min(candidate_grant(options.intent).total_tokens,
-                                                 options.policy.max_total_tokens);
+        request.desired_output_tokens = output_reserve(options.intent, options.policy);
     const SteadyMonoClock clock;
     if (options.adaptive) {
         request.planner = [&options, &clock, &plan_text](std::uint32_t prompt, std::uint32_t runtime, std::uint32_t train) {
