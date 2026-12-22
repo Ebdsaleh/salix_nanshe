@@ -19,6 +19,8 @@
 #include <atomic>
 #include <cli/TopicLookup.h>
 #endif
+#include <cli/OperatorSession.h>
+#include <atomic>
 
 #include <algorithm>
 #include <cstddef>
@@ -54,11 +56,17 @@ std::string delivered_status(const nanshe::core::InferenceWorker::Result& r) {
 // default console behaviour (terminate) is unchanged.
 std::atomic<std::uint64_t> active_chat_ticket{0};
 std::atomic<nanshe::core::InferenceWorker*> active_chat_worker{nullptr};
+std::atomic<bool> active_operator_task{false};
+std::atomic<bool> operator_cancel{false};
 BOOL WINAPI chat_ctrl_handler(DWORD type) {
     if (type != CTRL_C_EVENT && type != CTRL_BREAK_EVENT) return FALSE;
     auto* worker = active_chat_worker.load();
     const std::uint64_t id = active_chat_ticket.load();
-    return (worker && id != 0 && worker->cancel_active(id)) ? TRUE : FALSE;
+    if (worker && id != 0 && worker->cancel_active(id)) return TRUE;
+    // A staged multi-call task (/staged) runs several worker jobs; Ctrl+C stops the task at its
+    // next boundary through the session's cooperative flag (the running stage is cancelled too).
+    if (active_operator_task.load()) { operator_cancel.store(true); return TRUE; }
+    return FALSE;
 }
 } // namespace
 
@@ -680,6 +688,46 @@ int wmain(int argc, wchar_t** argv) {
                   << "\n[Nanshe] Ctrl+C during an answer stops that answer; prior context is kept.\n";
         SetConsoleCtrlHandler(chat_ctrl_handler, TRUE);
     }
+    // Shared operator commands (the same library as nanshe-research): staged multi-call reading
+    // of operator-named files under the launch root, offline VCCC research requests and
+    // consignment import/status. RAM-only request ledger here: chat-tools has no evidence
+    // folder, so replay detection lasts for this process only. Manifests are written to the
+    // private checkpoint directory when one was selected at launch, never into the source root.
+    std::unique_ptr<nanshe::operator_session::OperatorSession> operator_cmds;
+    if (chat_tools_mode) {
+        nanshe::operator_session::OperatorConfig ocfg;
+        std::string root_utf8, manifest_utf8;
+        if (!to_utf8(argv[3], root_utf8)) {
+            std::cerr << "[Nanshe] Source root is not valid UTF-16.\n";
+            worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+            return 2;
+        }
+        ocfg.source_root = root_utf8;
+        if (session_enabled && to_utf8(session_root, manifest_utf8)) ocfg.manifest_dir = manifest_utf8;
+        ocfg.model_label = "local Granite 3.3 GGUF";
+        ocfg.nothing_to_read = "[Nanshe] nothing to read: /add a file under the launch root or /consignment import a delivery first";
+        nanshe::operator_session::OperatorHooks ohooks;
+        ohooks.recorded = [&](const std::string& user, const std::string& answer, bool partial) {
+            // Mirror EXACTLY what GraniteConversationEngine::record_turn stored.
+            if (!session_enabled || !checkpoint_consistent) return;
+            bool excerpted = false;
+            const std::string replay = nanshe::core::replay_projection(answer, partial, 1024, excerpted);
+            const auto before = observed_history;
+            if (!observed_history.append_user(user) || !observed_history.append_assistant(replay)) {
+                observed_history = before;
+                checkpoint_consistent = false;
+                std::cerr << "[Nanshe] Checkpoint mirror failed; session saving disabled for safety.\n";
+            }
+        };
+        operator_cmds = std::make_unique<nanshe::operator_session::OperatorSession>(
+            ocfg, ohooks, &worker, std::cout, operator_cancel);
+        std::string start_error;
+        if (!operator_cmds->start(start_error)) {
+            std::cerr << start_error << "\n";
+            worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+            return 2;
+        }
+    }
     if (chat_tools_mode) {
         std::cout << "[Nanshe] Interactive bounded READ and RESEARCH commands.\n"
                   << "[Nanshe] Allowed local root chosen at launch.\n"
@@ -688,6 +736,9 @@ int wmain(int argc, wchar_t** argv) {
                   << "[Nanshe] /where literal (verified path, no model call)\n"
                   << "[Nanshe] /github owner|repo|40HEX|path|literal|question\n"
                   << "[Nanshe] /web topic\n"
+                  << "[Nanshe] /add FILE, /staged QUESTION (multi-call reading under the launch root)\n"
+                  << "[Nanshe] /request new|add|propose|accept|issue, /consignment import FOLDER, /consignments\n"
+                  << "[Nanshe] /ophelp lists every staged, request and consignment command.\n"
                   << "[Nanshe] Ordinary text chats with the same resident model.\n";
         if (session_enabled) {
             std::cout << "[Nanshe] Checkpoint directory explicitly selected; "
@@ -738,6 +789,20 @@ int wmain(int argc, wchar_t** argv) {
             continue;
         }
 
+        if (chat_tools_mode && prompt == "/ophelp") {
+            std::cout << nanshe::operator_session::OperatorSession::help_text();
+            continue;
+        }
+        if (chat_tools_mode && operator_cmds) {
+            active_operator_task.store(true);
+            const bool consumed = operator_cmds->handle(prompt);
+            active_operator_task.store(false);
+            if (consumed) {
+                std::cout << std::flush;
+                if (std::cin.eof()) break;
+                continue;
+            }
+        }
         if (prompt.empty() || prompt.size() > 1024) {
             std::cerr << "[Nanshe] Enter 1..1024 UTF-8 bytes.\n";
             if (std::cin.eof()) break;
@@ -936,6 +1001,7 @@ int wmain(int argc, wchar_t** argv) {
     active_chat_ticket.store(0);
     active_chat_worker.store(nullptr);
     if (interactive_mode) SetConsoleCtrlHandler(chat_ctrl_handler, FALSE);
+    operator_cmds.reset();
     worker.stop_and_join(
         nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
     return 0;

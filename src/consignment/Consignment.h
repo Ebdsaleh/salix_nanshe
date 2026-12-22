@@ -114,11 +114,15 @@ private:
     std::map<Digest, Entry> entries_;
 };
 
-// ---- Persistent ledger (owner decision N1, option B) -------------------------------------
+// ---- Persistent ledger (N1 option B: developer-implemented; owner option selection not
+// established; final owner acceptance pending) ---------------------------------------------
 // Append-only "NANSHE-RCL 1" text file in the operator's evidence folder, beside the issued
-// manifests (request-<id>-<correlation>.rcm), so one-admission-per-request and replay refusal
-// hold across sessions. Lines: "issued <manifest-sha256> <manifest file>" and
-// "admitted <manifest-sha256> <fingerprint>". Loading fails closed on any inconsistency.
+// manifests (request-<id>-<correlation>.rcm). Lines: "issued <manifest-sha256> <manifest file>"
+// and "admitted <manifest-sha256> <fingerprint>". Loading fails closed on any inconsistency it
+// can see. Cross-session replay detection is CONDITIONAL on this local ledger staying intact
+// and trustworthy: it is not signed, not tamper-proof and not rollback-resistant. Anyone who
+// can write the evidence folder can delete or roll it back, and a deleted ledger is
+// indistinguishable from first use. Without an evidence folder the ledger is RAM-only.
 inline constexpr const char* kLedgerFileName = "nanshe-requests.rcl";
 std::string manifest_file_name(const ResearchRequest& r);
 bool load_ledger(const std::string& dir, RequestLedger& ledger, std::string& error);
@@ -188,6 +192,7 @@ struct IntakeResult {
     std::vector<NotAdmittedItem> not_admitted;
     std::uint32_t retries = 0;
     std::string receipt;                             // NANSHE-RCA 1 acknowledgement text
+    Digest report_packet_sha256{};                   // SHA-256 of the report.sdp1 bytes read (zero if none)
 };
 // Verifies one delivery against the request this Nanshe issued, then records the result in
 // the ledger. Admitted: every item Accepted and verified. Partial: some items Rejected or
@@ -198,6 +203,42 @@ struct IntakeResult {
 IntakeResult intake(IConsignmentSource& source, RequestLedger& ledger, const core::IMonoClock& clock,
                     const std::atomic<bool>& cancel, const IntakeLimits& limits = {});
 std::string make_receipt(const IntakeResult& r);
+
+// ---- VCCC acknowledgement reader ("VCCC-RCA 1", VCCC dev@3c73867) ----------------------
+// VCCC writes outbox/ack-<manifest>-<correlation>.sdp1 (SDP1 kind ConsignmentReport, MIME
+// text/vnd.vccc.rca) once per request. Nanshe reads it as VCCC's STATUS statement only: an
+// acknowledgement admits nothing, changes no ledger state and is not authentication. Items
+// are admitted only by intake() of the delivery folder itself.
+inline constexpr const char* kAckMime = "text/vnd.vccc.rca";
+inline constexpr std::size_t kMaxAckTextBytes = 8192;
+struct Ack {
+    std::uint64_t manifest_id = 0, correlation = 0;
+    std::string outcome;                             // delivered | refused | cancelled | delivery-failed
+    std::string request_sha256, manifest_sha256;     // lowercase hex
+    std::string approver, delivery, report_sha256;   // delivery/report "-" unless delivered
+    std::uint64_t accepted = 0, rejected = 0, indeterminate = 0;
+    std::string detail;
+};
+// Strict: exactly VCCC's canonical text (field order, single spaces, LF, printable ASCII).
+bool parse_ack(const std::string& text, Ack& out, std::string& error);
+std::string canonical_ack(const Ack& a);
+// Verifies SDP1 framing and content digest, kind, MIME and packet/ack correlation.
+bool decode_ack_packet(const std::vector<std::uint8_t>& wire, Ack& out, std::string& error);
+bool parse_ack_file_name(const std::string& name, std::uint64_t& manifest_id, std::uint64_t& correlation);
+enum class AckVerdict : std::uint8_t { Bound, Unknown, Mismatch };
+const char* ack_verdict_name(AckVerdict v) noexcept;
+struct AckCheck {
+    AckVerdict verdict = AckVerdict::Unknown;
+    std::string detail;
+    bool request_is_nanshe_rcm = false;              // VCCC received Nanshe's .rcm bytes unchanged
+    const ResearchRequest* request = nullptr;
+};
+// Binds an acknowledgement to a request in the ledger: Unknown when this Nanshe did not issue
+// that manifest digest; Mismatch when ids, file name, delivery folder or (when the delivery
+// was imported) the report digest disagree. `imported_report` is the report.sdp1 digest of
+// the matching delivery imported in this session, if any.
+AckCheck check_ack(const Ack& a, const std::string& file_name, const RequestLedger& ledger,
+                   const std::optional<Digest>& imported_report);
 
 // ---- BICP bridge ----------------------------------------------------------------------
 // Admits verified TEXT items as passive snapshots (markdown -> Markdown, other text ->

@@ -946,6 +946,25 @@ foreach(scenario IN ITEMS opsrc_admits_inside_root_with_modality opsrc_refuses_e
     set_tests_properties(nanshe.operator_sources.${scenario} PROPERTIES TIMEOUT 30 LABELS "bicp;consignment")
 endforeach()
 
+# Shared operator commands used by nanshe-research and the Windows chat-tools adapter: the real
+# InferenceWorker with a fake typed engine, real temporary folders, a fake VCCC delivery.
+add_executable(nanshe_operator_session_test OperatorSession.test.cpp)
+target_link_libraries(nanshe_operator_session_test PRIVATE nanshe_operator_session salix_datapacket)
+target_compile_definitions(nanshe_operator_session_test PRIVATE
+    NANSHE_VCCC_EXCHANGE_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/vccc/exchange_dev_3c73867")
+if(MSVC)
+    target_compile_options(nanshe_operator_session_test PRIVATE /W4 /WX /utf-8)
+else()
+    target_compile_options(nanshe_operator_session_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS opsess_staged_over_local_files_records_once opsess_only_its_commands_are_consumed
+                          opsess_refusals_fail_closed opsess_request_issue_manifest_only_and_consignment_flow
+                          opsess_persistent_ledger_mode opsess_cancel_during_staged_task
+                          opsess_real_vccc_exchange_ack opsess_ack_forgeries_refused ack_parser_strict)
+    add_test(NAME nanshe.operator_session.${scenario} COMMAND nanshe_operator_session_test ${scenario})
+    set_tests_properties(nanshe.operator_session.${scenario} PROPERTIES TIMEOUT 60 LABELS "bicp;consignment")
+endforeach()
+
 # BICP first vertical slice (NANSHE-BICP-CLI-IMPLEMENT-M01): fake stage runner + fake clock and
 # the real worker stage seam with a fake typed engine. No model, OS, network or file I/O.
 add_executable(nanshe_bicp_test Bicp.test.cpp)

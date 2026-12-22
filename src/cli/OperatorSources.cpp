@@ -1,5 +1,6 @@
 // Operator-named local sources: see OperatorSources.h.
 #include <cli/OperatorSources.h>
+#include <core/Utf8Path.h>
 #include <cstring>
 #include <fstream>
 #include <optional>
@@ -11,9 +12,9 @@ namespace nanshe::operator_sources {
 std::string resolve_in_root(const std::string& arg, const std::string& root_opt, bool want_dir, std::string& out) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    const fs::path root = fs::canonical(root_opt.empty() ? fs::current_path(ec) : fs::path(root_opt), ec);
+    const fs::path root = fs::canonical(root_opt.empty() ? fs::current_path(ec) : nanshe::core::utf8_path(root_opt), ec);
     if (ec) return "source root is not accessible";
-    fs::path p(arg);
+    fs::path p = nanshe::core::utf8_path(arg);
     if (p.is_relative()) p = root / p;
     const auto ls = fs::symlink_status(p, ec);
     if (ec || !fs::exists(ls)) return "not found";
@@ -21,9 +22,9 @@ std::string resolve_in_root(const std::string& arg, const std::string& root_opt,
     const fs::path canon = fs::canonical(p, ec);
     if (ec) return "not accessible";
     const fs::path rel = canon.lexically_relative(root);
-    if (rel.empty() || *rel.begin() == "..") return "outside the source root (" + root.string() + ")";
+    if (rel.empty() || *rel.begin() == "..") return "outside the source root (" + nanshe::core::path_utf8(root) + ")";
     if (want_dir ? !fs::is_directory(canon, ec) : !fs::is_regular_file(canon, ec)) return want_dir ? "not a folder" : "not a regular file";
-    out = canon.string();
+    out = nanshe::core::path_utf8(canon);
     return {};
 }
 
@@ -48,9 +49,9 @@ std::string admit_local_source(const std::string& arg, const std::string& root_o
         if (spec.rfind(pre.first, 0) == 0) { forced = pre.second; spec = spec.substr(std::strlen(pre.first)); }
     if (spec.empty()) return "no path given";
     std::error_code ec;
-    const fs::path root = fs::canonical(root_opt.empty() ? fs::current_path(ec) : fs::path(root_opt), ec);
+    const fs::path root = fs::canonical(root_opt.empty() ? fs::current_path(ec) : nanshe::core::utf8_path(root_opt), ec);
     if (ec) return "source root is not accessible";
-    fs::path p(spec);
+    fs::path p = nanshe::core::utf8_path(spec);
     if (p.is_relative()) p = root / p;
     const auto ls = fs::symlink_status(p, ec);
     if (ec || !fs::exists(ls)) return "file not found";
@@ -58,18 +59,18 @@ std::string admit_local_source(const std::string& arg, const std::string& root_o
     const fs::path canon = fs::canonical(p, ec);
     if (ec) return "file not accessible";
     const fs::path rel = canon.lexically_relative(root);
-    if (rel.empty() || *rel.begin() == "..") return "outside the source root (" + root.string() + ")";
+    if (rel.empty() || *rel.begin() == "..") return "outside the source root (" + nanshe::core::path_utf8(root) + ")";
     if (!fs::is_regular_file(canon, ec)) return "not a regular file";
     const auto size = fs::file_size(canon, ec);
     if (ec || size > kLocalSourceLimit) return "larger than 128 KiB";
     std::string bytes;
     if (!read_bounded(canon, kLocalSourceLimit, bytes)) return "cannot read (or grew past 128 KiB)";
-    const auto modality = forced ? *forced : nanshe::bicp::modality_from_name(canon.filename().string());
+    const auto modality = forced ? *forced : nanshe::bicp::modality_from_name(nanshe::core::path_utf8(canon.filename()));
     nanshe::bicp::SourceSet probe;
-    const auto e = probe.admit(modality, canon.filename().string(), "local file", bytes);
+    const auto e = probe.admit(modality, nanshe::core::path_utf8(canon.filename()), "local file", bytes);
     if (e != nanshe::bicp::Error::None) return std::string("refused: ") + nanshe::bicp::error_name(e);
-    out.path = canon.string();
-    out.label = nanshe::bicp::sanitize_label(canon.filename().string());
+    out.path = nanshe::core::path_utf8(canon);
+    out.label = nanshe::bicp::sanitize_label(nanshe::core::path_utf8(canon.filename()));
     out.modality = modality;
     out.digest = probe.find(1)->digest;
     out.bytes = std::move(bytes);

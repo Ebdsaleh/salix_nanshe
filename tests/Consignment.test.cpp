@@ -430,6 +430,7 @@ std::vector<Case> cases() { return {
         const bool corr_reuse = f.ledger.issue(same_corr, e);
         return first.outcome == IntakeOutcome::Admitted && again.outcome == IntakeOutcome::AlreadyAdmitted && again.admitted.size() == 2 &&
                again.admitted[0].payload == first.admitted[0].payload &&
+               again.receipt.find(" admitted sha256=") == std::string::npos && first.receipt.find("item 1 admitted sha256=") != std::string::npos &&
                again.fingerprint == first.fingerprint && replay.error == IntakeError::Replay && replay.admitted.empty() &&
                !reissue && !corr_reuse; }},
     {"consignment_ledger_persists_across_sessions", [] {

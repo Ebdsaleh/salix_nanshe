@@ -1,6 +1,7 @@
 // Consignment intake: delivery folder source, binding/integrity verification, idempotent
 // ledger update, NANSHE-RCA 1 acknowledgement and the BICP bridge.
 #include <consignment/Consignment.h>
+#include <core/Utf8Path.h>
 #include <datapacket/DataPacket.h>
 #include <filesystem>
 #include <fstream>
@@ -94,7 +95,7 @@ ReadStatus FolderConsignmentSource::read(const std::string& name, std::uint64_t 
                                          std::vector<std::uint8_t>& bytes, std::string& error) {
     bytes.clear();
     if (!valid_delivery_name(name, nullptr)) { error = "unexpected file name"; return ReadStatus::Refused; }
-    const fs::path p = fs::path(folder_) / name;
+    const fs::path p = nanshe::core::utf8_path(folder_) / name;
     std::error_code ec;
     const auto st = fs::symlink_status(p, ec);
     if (ec || !fs::exists(st)) { error = "missing"; return ReadStatus::Missing; }
@@ -173,6 +174,7 @@ IntakeResult intake(IConsignmentSource& source, RequestLedger& ledger, const cor
         std::vector<std::uint8_t> report_wire;
         if (const auto e = run.fetch("report.sdp1", kPacketOverhead + 256 * 1024, report_wire, why); e != IntakeError::None)
             return run.fail(e == IntakeError::MissingItemPacket ? IntakeError::MissingReport : e, why);
+        r.report_packet_sha256 = salix::datapacket::sha256(report_wire);
         Packet rp;
         if (!salix::datapacket::decode_packet(report_wire, rp)) return run.fail(IntakeError::BadPacket, "report.sdp1 is not a valid SDP1 packet");
         if (rp.kind != PacketKind::ConsignmentReport || rp.mime != "text/plain")
@@ -290,7 +292,7 @@ bool regular_file(const fs::path& p) {
     return !ec && fs::is_regular_file(st) && !fs::is_symlink(st);
 }
 bool append_line(const std::string& dir, const std::string& line, std::string& error) {
-    const fs::path p = fs::path(dir) / kLedgerFileName;
+    const fs::path p = nanshe::core::utf8_path(dir) / kLedgerFileName;
     std::error_code ec;
     const bool fresh = !fs::exists(fs::symlink_status(p, ec));
     if (!fresh && !regular_file(p)) { error = "ledger file is not a regular file"; return false; }
@@ -309,7 +311,7 @@ std::string slurp(const fs::path& p) {
 } // namespace
 
 bool load_ledger(const std::string& dir, RequestLedger& ledger, std::string& error) {
-    const fs::path p = fs::path(dir) / kLedgerFileName;
+    const fs::path p = nanshe::core::utf8_path(dir) / kLedgerFileName;
     std::error_code ec;
     if (!fs::exists(fs::symlink_status(p, ec))) return true;            // no ledger yet
     if (!regular_file(p)) { error = "ledger file is not a regular file"; return false; }
@@ -336,7 +338,7 @@ bool load_ledger(const std::string& dir, RequestLedger& ledger, std::string& err
         if ((in >> extra) || !from_hex(hex, d) || third.empty()) { error = where + "malformed"; return false; }
         if (kind == "issued") {
             if (!valid_manifest_file_name(third)) { error = where + "bad manifest file name"; return false; }
-            const fs::path m = fs::path(dir) / third;
+            const fs::path m = nanshe::core::utf8_path(dir) / third;
             if (!regular_file(m) || fs::file_size(m, ec) > kMaxManifestTextBytes) { error = where + "manifest file missing or not a regular file"; return false; }
             ResearchRequest r;
             std::string why;
@@ -363,7 +365,7 @@ bool load_ledger(const std::string& dir, RequestLedger& ledger, std::string& err
 
 bool record_issue(const std::string& dir, const ResearchRequest& r, std::string& error) {
     if (!validate_request(r, error)) return false;
-    const fs::path m = fs::path(dir) / manifest_file_name(r);
+    const fs::path m = nanshe::core::utf8_path(dir) / manifest_file_name(r);
     const std::string text = canonical_manifest(r);
     std::error_code ec;
     if (fs::exists(fs::symlink_status(m, ec))) {
@@ -389,7 +391,11 @@ std::string make_receipt(const IntakeResult& r) {
       << ((r.outcome == IntakeOutcome::Admitted || r.outcome == IntakeOutcome::Partial || r.outcome == IntakeOutcome::AlreadyAdmitted)
               ? to_hex(r.fingerprint) : std::string("-"))
       << "\n";
-    for (const auto& a : r.admitted) s << "item " << a.id << " admitted sha256=" << to_hex(a.sha256) << "\n";
+    // An already-admitted receipt admits nothing new, so it lists no "admitted" lines (the
+    // receipt contract VCCC's consumer checks since dev@3c73867), even though the result still
+    // carries the verified items so this session can read them again.
+    if (r.outcome != IntakeOutcome::AlreadyAdmitted)
+        for (const auto& a : r.admitted) s << "item " << a.id << " admitted sha256=" << to_hex(a.sha256) << "\n";
     for (const auto& n : r.not_admitted) s << "item " << n.id << " not-admitted " << n.state << ' ' << n.reason << "\n";
     s << "end\n";
     return s.str();

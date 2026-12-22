@@ -180,7 +180,8 @@ endif()
 add_library(nanshe_consignment STATIC
     src/consignment/Request.cpp
     src/consignment/Report.cpp
-    src/consignment/Intake.cpp)
+    src/consignment/Intake.cpp
+    src/consignment/Ack.cpp)
 target_include_directories(nanshe_consignment PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_features(nanshe_consignment PUBLIC cxx_std_17)
 target_link_libraries(nanshe_consignment PUBLIC nanshe_bicp salix_datapacket nanshe_core)
@@ -200,6 +201,18 @@ if(MSVC)
     target_compile_options(nanshe_operator_sources PRIVATE /W4 /WX)
 else()
     target_compile_options(nanshe_operator_sources PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
+# Operator commands shared by console front ends (nanshe-research, Windows chat-tools):
+# /add /staged /show /request /consignment over the caller's existing InferenceWorker.
+add_library(nanshe_operator_session STATIC src/cli/OperatorSession.cpp)
+target_include_directories(nanshe_operator_session PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_features(nanshe_operator_session PUBLIC cxx_std_17)
+target_link_libraries(nanshe_operator_session PUBLIC nanshe_operator_sources nanshe_consignment nanshe_bicp nanshe_core)
+if(MSVC)
+    target_compile_options(nanshe_operator_session PRIVATE /W4 /WX /utf-8)
+else()
+    target_compile_options(nanshe_operator_session PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 
 # Win32 quarantine/AMSI is a separately linked optional implementation.
@@ -438,7 +451,9 @@ if(NANSHE_ENABLE_LLAMA)
         target_link_libraries(nanshe-model-conversation PRIVATE
             nanshe_llama_engine nanshe_core nanshe_local_read_core
             nanshe_github_read_core nanshe_web_research_core
-            nanshe_checkpoint_store)
+            nanshe_checkpoint_store
+            # B02-W: /add /staged /request /consignment via the shared operator session.
+            nanshe_operator_session)
         if(NANSHE_ENABLE_NET)
             # M01 opt-in: chat-tools `/web` uses the DataPacket reading lane.
             target_sources(nanshe-model-conversation PRIVATE
@@ -556,7 +571,7 @@ if(NANSHE_ENABLE_NET)
     add_executable(nanshe-research
         src/cli/NansheResearchMain.cpp
         src/cli/LiveReadingPort.cpp)
-    target_link_libraries(nanshe-research PRIVATE nanshe_research nanshe_net nanshe_adaptive nanshe_bicp nanshe_consignment nanshe_operator_sources)
+    target_link_libraries(nanshe-research PRIVATE nanshe_research nanshe_net nanshe_adaptive nanshe_bicp nanshe_consignment nanshe_operator_sources nanshe_operator_session)
     if(NANSHE_ENABLE_LLAMA)
         target_sources(nanshe-research PRIVATE src/engine/llama/GraniteConversationEngine.cpp)
         target_link_libraries(nanshe-research PRIVATE nanshe_llama_engine nanshe_core nanshe_gpu_policy)
