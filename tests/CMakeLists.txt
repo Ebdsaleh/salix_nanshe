@@ -777,3 +777,89 @@ add_test(NAME nanshe.datapacket.redirect.registered_scenarios_complete
     COMMAND nanshe_redirect_revalidation_test --expect-list ${NANSHE_REDIRECT_SCENARIOS})
 set_tests_properties(nanshe.datapacket.redirect.registered_scenarios_complete
     PROPERTIES TIMEOUT 10 LABELS "datapacket;redirect;registry")
+
+# M01 portable research core (JSON, HTML text, providers, grounded prompt). No network.
+add_executable(nanshe_research_core_test ResearchCore.test.cpp)
+target_link_libraries(nanshe_research_core_test PRIVATE nanshe_research nanshe_granite_text_chat)
+if(MSVC)
+    target_compile_options(nanshe_research_core_test PRIVATE /W4 /WX /utf-8)
+else()
+    target_compile_options(nanshe_research_core_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    json_basic json_duplicate_key_refused json_depth_limit json_bad_utf8_refused
+    json_lone_surrogate_refused json_nul_escape_refused json_trailing_refused
+    json_control_char_refused json_size_limit
+    html_drops_script_style_nav html_entities_and_blocks html_unclosed_script_drops_rest
+    html_comment_and_cdata_dropped html_truncates_on_utf8_boundary utf8_prefix_boundary
+    url_encode_rfc3986 query_bounds wikipedia_request_keyless wikipedia_bad_language_refused
+    wikipedia_parse_fixture wikipedia_error_reported brave_unconfigured_builds_nothing
+    brave_request_header_bound brave_parse_fixture_marks_unfetchable brave_error_response
+    prompt_requires_sources prompt_bounded_1024 prompt_selects_relevant_sentence
+    prompt_neutralises_control_tokens prompt_question_too_long injection_heuristic)
+    add_test(NAME "nanshe.research.core.${scenario}"
+        COMMAND nanshe_research_core_test "${scenario}")
+endforeach()
+
+# M01 network-layer tests need the native adapter library (NANSHE_ENABLE_NET).
+if(NANSHE_ENABLE_NET)
+    # Offline end-to-end DataPacket reading lane with scripted DNS and in-memory hops.
+    add_executable(nanshe_research_lane_test ResearchLane.test.cpp
+        ${PROJECT_SOURCE_DIR}/src/cli/LiveReadingPort.cpp
+        ${PROJECT_SOURCE_DIR}/src/cli/TopicLookup.cpp)
+    target_link_libraries(nanshe_research_lane_test PRIVATE nanshe_research nanshe_net nanshe_granite_text_chat)
+    if(MSVC)
+        target_compile_options(nanshe_research_lane_test PRIVATE /W4 /WX /utf-8)
+    else()
+        target_compile_options(nanshe_research_lane_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    foreach(scenario IN ITEMS
+        e2e_search_read_prompt offline_no_dns_no_dial private_dns_refused_before_dial
+        mixed_public_private_dns_refused metadata_dns_refused internal_names_refused_before_dns
+        literal_ip_and_http_refused binary_content_refused invalid_utf8_refused
+        redirect_to_private_refused redirect_downgrade_refused redirect_followed_and_recorded
+        peer_mismatch_refused tls_unverified_refused declared_oversize_refused
+        cancelled_before_fetch credential_bound_to_provider_host_only
+        credential_cleared_after_failed_search foreign_signer_evidence_refused
+        injection_page_is_data chat_tools_topic_lookup_evidence_block
+        chat_tools_topic_lookup_failure_is_honest at_most_three_pages)
+        add_test(NAME "nanshe.research.lane.${scenario}"
+            COMMAND nanshe_research_lane_test "${scenario}")
+    endforeach()
+
+    if(NOT WIN32)
+        # REAL OpenSSL transport against an in-process loopback TLS server with runtime certs.
+        add_executable(nanshe_net_transport_test NetTransport.test.cpp)
+        target_link_libraries(nanshe_net_transport_test PRIVATE nanshe_net OpenSSL::SSL OpenSSL::Crypto)
+        target_compile_options(nanshe_net_transport_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        foreach(scenario IN ITEMS
+            tls_ok_content_length tls_untrusted_ca_sends_no_request tls_hostname_mismatch_sends_no_request
+            chunked_body gzip_refused length_and_chunked_refused conflicting_lengths_refused
+            obs_fold_refused header_too_large interim_100_then_200 redirect_location_reported
+            close_delimited_with_close_notify truncation_without_close_notify_refused
+            short_content_length_refused response_stall_times_out total_deadline_bounds_slow_drip
+            cancel_interrupts_wait connect_refused bad_dial_refused header_binding_scoped_to_host
+            header_binding_validation driver_declared_oversize_refused driver_streamed_oversize_refused
+            driver_ok_real_bytes system_resolver_real_os_lookup production_fetcher_refuses_loopback_dns)
+            add_test(NAME "nanshe.net.transport.${scenario}"
+                COMMAND nanshe_net_transport_test "${scenario}")
+            set_tests_properties("nanshe.net.transport.${scenario}" PROPERTIES TIMEOUT 30)
+        endforeach()
+    endif()
+endif()
+
+# M01 real llama.cpp decode through the operator CLI, SYNTHETIC weights (POSIX dev builds).
+if(NANSHE_ENABLE_NET AND NANSHE_ENABLE_LLAMA AND NOT WIN32)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME nanshe.research.synthetic_granite_llama_smoke
+            COMMAND "${CMAKE_COMMAND}"
+                "-DNANSHE_CLI:FILEPATH=$<TARGET_FILE:nanshe-research>"
+                "-DNANSHE_PYTHON:FILEPATH=${Python3_EXECUTABLE}"
+                "-DNANSHE_VENDOR:PATH=${PROJECT_SOURCE_DIR}/vendor/llama-cpp"
+                "-DNANSHE_GENERATOR:FILEPATH=${CMAKE_CURRENT_SOURCE_DIR}/tools/make_synthetic_granite_gguf.py"
+                "-DNANSHE_WORK:PATH=${CMAKE_CURRENT_BINARY_DIR}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/SyntheticGraniteSmoke.cmake")
+        set_tests_properties(nanshe.research.synthetic_granite_llama_smoke PROPERTIES TIMEOUT 300)
+    endif()
+endif()
