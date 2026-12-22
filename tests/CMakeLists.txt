@@ -861,5 +861,45 @@ if(NANSHE_ENABLE_NET AND NANSHE_ENABLE_LLAMA AND NOT WIN32)
                 "-DNANSHE_WORK:PATH=${CMAKE_CURRENT_BINARY_DIR}"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/SyntheticGraniteSmoke.cmake")
         set_tests_properties(nanshe.research.synthetic_granite_llama_smoke PROPERTIES TIMEOUT 300)
+        add_test(NAME nanshe.adaptive.synthetic_granite_real_llama_continuation
+            COMMAND "${CMAKE_COMMAND}"
+                "-DNANSHE_CLI:FILEPATH=$<TARGET_FILE:nanshe-research>"
+                "-DNANSHE_PYTHON:FILEPATH=${Python3_EXECUTABLE}"
+                "-DNANSHE_VENDOR:PATH=${PROJECT_SOURCE_DIR}/vendor/llama-cpp"
+                "-DNANSHE_GENERATOR:FILEPATH=${CMAKE_CURRENT_SOURCE_DIR}/tools/make_synthetic_granite_gguf.py"
+                "-DNANSHE_WORK:PATH=${CMAKE_CURRENT_BINARY_DIR}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/SyntheticGraniteAdaptive.cmake")
+        set_tests_properties(nanshe.adaptive.synthetic_granite_real_llama_continuation PROPERTIES TIMEOUT 300)
     endif()
 endif()
+
+# Adaptive inference portable gate (DOT A01-A08, A10-A12 portable rows); scripted backend.
+add_executable(nanshe_adaptive_test AdaptiveInference.test.cpp)
+target_link_libraries(nanshe_adaptive_test PRIVATE nanshe_core nanshe_transport_v2)
+if(MSVC)
+    target_compile_options(nanshe_adaptive_test PRIVATE /W4 /WX /utf-8)
+else()
+    target_compile_options(nanshe_adaptive_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS
+    a02_eog_before_cap_completed a02_cap_without_eog_partial_total_tokens a02_context_limit_partial
+    a02_empty_eog_failed a02_mid_decode_failure_partial_prefix a02_sample_failure_failed
+    a02_invalid_utf8_clean_abort a02_invalid_token_clean_abort a02_split_utf8_committed_exactly
+    a02_torn_utf8_at_cap_withheld a02_output_bytes_cap_on_code_point_boundary a02_deadline_partial
+    a02_eog_with_incomplete_code_is_partial a03_continuation_completes_exactly
+    a03_slice_boundary_token_decoded_once a03_max_continuations_bounded
+    a03_no_continuation_after_eog a03_no_continuation_at_deadline a03_unproductive_repeat_declined
+    a03_empty_slice_declined a05_cancel_before_first_sample a05_cancel_at_continuation_gate
+    a05_pressure_stops_cooperatively structure_checks projection_short_unchanged
+    projection_long_excerpt_fits_history projection_incomplete_marked a01_hi_is_cheap_quick_chat
+    a01_intent_classifier a04_plan_code_and_near_limit a04_zero_room_refused a04_ceilings_bind
+    legacy_plan_semantics a06_thread_targets a06_reserves_and_room
+    a06_stale_or_unknown_is_not_headroom a06_model_does_not_fit_refused_before_load
+    a06_unknown_memory_admits_with_warning_or_refuses_by_policy a07_gpu_layers_never_raised
+    a07_gpu_headroom_strict_vs_fallback a11_single_lease_busy a05_worker_typed_partial_reported a05_worker_cancel_active_observed a08_v1_codec_boundaries_unchanged
+    a08_v2_roundtrip_sizes a08_v2_negotiated_low_cap_enforced a08_v2_split_multibyte_staged
+    a08_v2_rejects_tampering_and_missing_final a08_v2_final_combinations
+    a08_legacy_v1_delivery_bounded_and_marked a12_sdl2_fixture_layer_trace)
+    add_test(NAME "nanshe.adaptive.${scenario}"
+        COMMAND nanshe_adaptive_test "${scenario}")
+endforeach()
