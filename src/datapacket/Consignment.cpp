@@ -4,14 +4,16 @@
 namespace salix::datapacket {
 namespace {
 bool terminal(ItemState s) noexcept {
-    return s==ItemState::Admitted||s==ItemState::Rejected||s==ItemState::Held;
+    return s==ItemState::Admitted||s==ItemState::Rejected||s==ItemState::Held||
+           s==ItemState::DeliveredForReading;
 }
 bool next(ItemState from,ItemState to) noexcept {
     if(terminal(from))return false;
     if(from==ItemState::Planned)
         return to==ItemState::Downloading||to==ItemState::Rejected||to==ItemState::Held;
     if(from==ItemState::Downloading)
-        return to==ItemState::Quarantined||to==ItemState::Rejected||to==ItemState::Held;
+        return to==ItemState::Quarantined||to==ItemState::Rejected||to==ItemState::Held||
+               to==ItemState::DeliveredForReading;
     if(from==ItemState::Quarantined)
         return to==ItemState::Scanning||to==ItemState::Rejected||to==ItemState::Held;
     if(from==ItemState::Scanning)
@@ -59,6 +61,15 @@ bool ConsignmentReport::transition(std::uint64_t id,ItemState to,Decision reason
            std::all_of(snapshot.digest.begin(),snapshot.digest.end(),
                        [](std::uint8_t b){return b==0;}))return false;
     } else if(reason==Decision::Approved)return false;
+    if(to==ItemState::DeliveredForReading) {
+        // Reading-only delivery: attested bytes with an identified text MIME and digest,
+        // never scanned/approved (that would be an admission) and never a file.
+        if(reason!=Decision::ReadingOnly||snapshot.scan!=ScanResult::NotRun||
+           snapshot.exact_hash_approved||snapshot.content_bytes==0||
+           snapshot.detected_mime.empty()||snapshot.final_url.empty()||
+           std::all_of(snapshot.digest.begin(),snapshot.digest.end(),
+                       [](std::uint8_t b){return b==0;}))return false;
+    } else if(reason==Decision::ReadingOnly)return false;
     if(to==ItemState::Rejected && reason==Decision::Pending)return false;
     if(to==ItemState::Scanning && last->state!=ItemState::Quarantined)
         return false;

@@ -113,4 +113,13 @@ private:
 };
 bool detect_passive_mime(const std::vector<std::uint8_t>& bytes,
                          std::string& mime) noexcept;
+// Shared by RetrievalPipeline and ReadingConsignment (M01): verifies the attestation
+// MAC, re-applies the URL/redirect/DNS-pin/peer/TLS/ID/size/hash policy to the SIGNED
+// observation (never the untrusted claim fields), fills provenance and consumes the
+// nonce last. False on any failure.
+bool verify_attested_fetch(const DataPacketManifest& manifest,const ManifestItem& item,
+                           const FetchEvidence& evidence,const IAttestationVerifier& verifier,
+                           NonceLedger& ledger,Provenance& provenance);
+// Strict UTF-8 text with only TAB/LF/CR controls and no NUL.
+bool passive_utf8_text(const std::vector<std::uint8_t>& bytes) noexcept;
 }

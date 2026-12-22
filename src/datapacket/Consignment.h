@@ -7,12 +7,17 @@
 namespace salix::datapacket {
 enum class ItemState : std::uint8_t {
     Planned=1,Downloading=2,Quarantined=3,Scanning=4,
-    Admitted=5,Rejected=6,Held=7
+    Admitted=5,Rejected=6,Held=7,
+    // Reading lane (M01): attested, validated UTF-8 text delivered to a reader for
+    // display/summarising ONLY. It is NOT an admission: no file is staged, scanned or
+    // approved, and the bytes confer no command, tool or filesystem authority.
+    DeliveredForReading=8
 };
 enum class ScanResult : std::uint8_t {NotRun=0,Clean=1,Malicious=2,Error=3,Unavailable=4};
 enum class Decision : std::uint8_t {
     Pending=0,Policy=1,FetchError=2,MimeMismatch=3,
-    ScannerFailure=4,Malware=5,OperatorRefused=6,Approved=7,Cancelled=8
+    ScannerFailure=4,Malware=5,OperatorRefused=6,Approved=7,Cancelled=8,
+    ReadingOnly=9   // the only decision allowed for DeliveredForReading
 };
 struct Provenance {
     std::string requested_url,final_url,declared_mime,detected_mime;

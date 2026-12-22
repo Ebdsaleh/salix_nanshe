@@ -98,6 +98,14 @@ bool attested_evidence(const DataPacketManifest& m,const ManifestItem& item,
     return ledger.consume(a.nonce,a.issued_at_ms)==ReplayVerdict::Accepted;
 }
 }
+bool verify_attested_fetch(const DataPacketManifest& manifest,const ManifestItem& item,
+                           const FetchEvidence& evidence,const IAttestationVerifier& verifier,
+                           NonceLedger& ledger,Provenance& provenance) {
+    return attested_evidence(manifest,item,evidence,verifier,ledger,provenance);
+}
+bool passive_utf8_text(const std::vector<std::uint8_t>& bytes) noexcept {
+    return !bytes.empty()&&utf8(bytes);
+}
 bool detect_passive_mime(const std::vector<std::uint8_t>& bytes,
                          std::string& mime) noexcept {
     if(bytes.empty()||bytes.size()>MaxItemBytes)return false;

@@ -58,7 +58,8 @@ add_library(salix_datapacket STATIC
     src/datapacket/ConnectionAttestation.cpp
     src/datapacket/RedirectPolicy.cpp
     src/datapacket/RedirectingStream.cpp
-    src/datapacket/RetrievalPipeline.cpp)
+    src/datapacket/RetrievalPipeline.cpp
+    src/datapacket/ReadingConsignment.cpp)
 target_include_directories(salix_datapacket PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_features(salix_datapacket PUBLIC cxx_std_17)
 target_link_libraries(salix_datapacket PUBLIC Threads::Threads)
@@ -66,6 +67,63 @@ if(MSVC)
     target_compile_options(salix_datapacket PRIVATE /W4 /WX)
 else()
     target_compile_options(salix_datapacket PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
+# Nanshe native network adapters (M01): real DNS + TLS hop transports implementing the
+# DataPacket IResolver/IHopTransport ports. DataPacket core never links them. POSIX uses
+# OpenSSL (built when found); the Windows WinHTTP adapter is opt-in until it has passed an
+# owner-native MSVC build (NANSHE_ENABLE_NET=ON).
+if(WIN32)
+    set(_nanshe_net_default OFF)
+else()
+    find_package(OpenSSL 3.0 QUIET)
+    if(OpenSSL_FOUND)
+        set(_nanshe_net_default ON)
+    else()
+        set(_nanshe_net_default OFF)
+    endif()
+endif()
+option(NANSHE_ENABLE_NET "Build Nanshe native HTTPS adapters and online research" ${_nanshe_net_default})
+if(NANSHE_ENABLE_NET)
+    add_library(nanshe_net STATIC
+        src/net/NetTypes.cpp
+        src/net/SecureRandom.cpp
+        src/net/SystemResolver.cpp
+        src/net/LiveFetcher.cpp)
+    target_include_directories(nanshe_net PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_features(nanshe_net PUBLIC cxx_std_17)
+    target_link_libraries(nanshe_net PUBLIC salix_datapacket Threads::Threads)
+    if(WIN32)
+        target_sources(nanshe_net PRIVATE src/net/WinHttpHopTransport.cpp)
+        target_link_libraries(nanshe_net PUBLIC winhttp ws2_32 bcrypt crypt32)
+        target_compile_definitions(nanshe_net PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    else()
+        find_package(OpenSSL 3.0 REQUIRED)
+        target_sources(nanshe_net PRIVATE src/net/PosixTlsHopTransport.cpp)
+        target_link_libraries(nanshe_net PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+    endif()
+    if(MSVC)
+        target_compile_options(nanshe_net PRIVATE /W4 /WX)
+    else()
+        target_compile_options(nanshe_net PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+endif()
+
+# Portable research core (M01): bounded JSON, HTML->text, search providers, grounded
+# prompt and the DataPacket reading-lane session. No network, OS, model or NSH1 code.
+add_library(nanshe_research STATIC
+    src/research/Json.cpp
+    src/research/HtmlText.cpp
+    src/research/SearchProvider.cpp
+    src/research/GroundedPrompt.cpp
+    src/research/ResearchSession.cpp)
+target_include_directories(nanshe_research PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_features(nanshe_research PUBLIC cxx_std_17)
+target_link_libraries(nanshe_research PUBLIC salix_datapacket)
+if(MSVC)
+    target_compile_options(nanshe_research PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_research PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 
 # Win32 quarantine/AMSI is a separately linked optional implementation.
@@ -305,6 +363,13 @@ if(NANSHE_ENABLE_LLAMA)
             nanshe_llama_engine nanshe_core nanshe_local_read_core
             nanshe_github_read_core nanshe_web_research_core
             nanshe_checkpoint_store)
+        if(NANSHE_ENABLE_NET)
+            # M01 opt-in: chat-tools `/web` uses the DataPacket reading lane.
+            target_sources(nanshe-model-conversation PRIVATE
+                src/cli/TopicLookup.cpp src/cli/LiveReadingPort.cpp)
+            target_link_libraries(nanshe-model-conversation PRIVATE nanshe_research nanshe_net)
+            target_compile_definitions(nanshe-model-conversation PRIVATE NANSHE_ONLINE_RESEARCH=1)
+        endif()
         target_compile_options(nanshe-model-conversation PRIVATE /W4 /WX)
         if(BUILD_TESTING)
             add_test(NAME nanshe.granite_conversation.unavailable_model
@@ -406,6 +471,27 @@ if(NANSHE_ENABLE_LLAMA)
             add_test(NAME nanshe.windows_model_loopback.unavailable_model
                 COMMAND nanshe-model-loopback --self-test-no-model)
         endif()
+    endif()
+endif()
+
+# Operator research CLI (M01): local model chat + explicit opt-in online research.
+# Reuses GraniteConversationEngine when NANSHE_ENABLE_LLAMA=ON; research-only otherwise.
+if(NANSHE_ENABLE_NET)
+    add_executable(nanshe-research
+        src/cli/NansheResearchMain.cpp
+        src/cli/LiveReadingPort.cpp)
+    target_link_libraries(nanshe-research PRIVATE nanshe_research nanshe_net)
+    if(NANSHE_ENABLE_LLAMA)
+        target_sources(nanshe-research PRIVATE src/engine/llama/GraniteConversationEngine.cpp)
+        target_link_libraries(nanshe-research PRIVATE nanshe_llama_engine nanshe_core nanshe_gpu_policy)
+        target_compile_definitions(nanshe-research PRIVATE NANSHE_RESEARCH_WITH_MODEL=1)
+    else()
+        target_compile_definitions(nanshe-research PRIVATE NANSHE_RESEARCH_WITH_MODEL=0)
+    endif()
+    if(MSVC)
+        target_compile_options(nanshe-research PRIVATE /W4 /WX /utf-8)
+    else()
+        target_compile_options(nanshe-research PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
 endif()
 
