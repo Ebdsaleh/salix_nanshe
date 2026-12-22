@@ -7,6 +7,9 @@
 #include <consignment/Consignment.h>
 #include <datapacket/DataPacket.h>
 #include <bicp/Bicp.h>
+#include <bicp/WorkerStageRunner.h>
+#include <core/InferenceWorker.h>
+#include <core/ITypedEngine.h>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -184,6 +187,34 @@ struct Runner final : nanshe::bicp::StageRunner {
     }
 };
 
+// Typed engine behind the REAL InferenceWorker: stateless stages only, history recorded once.
+struct StageOnlyEngine final : nanshe::core::IEngine, nanshe::core::ITypedEngine {
+    std::atomic<int> stages{0}, turns{0}, records{0};
+    std::string recorded_user;
+    bool load_model_asset(const std::string&) override { return true; }
+    void unload_model_asset() override {}
+    std::string predict_next_sequence(const std::string&) override { return "legacy"; }
+    std::size_t get_memory_footprint() const override { return 0; }
+    void clear_compute_state() override {}
+    GenerationResult generate_turn(std::string_view, const nanshe::core::TypedTurnOptions&) override { ++turns; return {}; }
+    GenerationResult generate_stage(std::string_view system, std::string_view user, const nanshe::core::TypedTurnOptions& o) override {
+        ++stages;
+        nanshe::bicp::StageRequest r;
+        r.system = std::string(system);
+        r.user = std::string(user);
+        r.phase = system == nanshe::bicp::stage_system(nanshe::bicp::Phase::Observe) ? nanshe::bicp::Phase::Observe
+                : system == nanshe::bicp::stage_system(nanshe::bicp::Phase::Recheck) ? nanshe::bicp::Phase::Recheck
+                                                                                    : nanshe::bicp::Phase::Synthesize;
+        std::atomic<bool> no{false};
+        Runner script;
+        GenerationResult g = script.run(r, no);
+        g.intent = o.intent;
+        if (o.max_total_tokens && g.counters.sampled > o.max_total_tokens) g.counters.sampled = o.max_total_tokens;
+        return g;
+    }
+    bool record_turn(std::string_view u, std::string_view, bool) override { ++records; recorded_user = std::string(u); return true; }
+};
+
 std::string tmpdir(const std::string& name) {
     static const std::string run = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const fs::path p = fs::temp_directory_path() / ("nanshe_consignment_" + name + "_" + run);
@@ -284,6 +315,27 @@ std::vector<Case> cases() { return {
                r.receipt.rfind("NANSHE-RCA 1\nmanifest 200\ncorrelation 2026122301\nmanifest-sha256 " + to_hex(manifest_digest(f.req)) +
                                "\noutcome admitted\nerror none\nfingerprint ", 0) == 0 &&
                r.receipt.find("item 2 admitted sha256=") != std::string::npos; }},
+    {"consignment_end_to_end_through_real_worker", [] {
+        Flow f;
+        f.req = lichen_request();
+        f.vccc = lichen_vccc();
+        if (!f.produce()) return false;
+        const auto r = f.take();
+        nanshe::bicp::SourceSet set;
+        admit_to_sources(r, set);
+        auto engine = std::make_unique<StageOnlyEngine>();
+        StageOnlyEngine* e = engine.get();
+        nanshe::core::InferenceWorker worker(std::move(engine), 1, 1024);
+        nanshe::bicp::WorkerStageRunner runner(worker);
+        const nanshe::core::SteadyMonoClock clock;
+        nanshe::bicp::Pipeline p(set, runner, clock);
+        std::atomic<bool> cancel{false};
+        const auto t = p.run({"How much did the lichen samples grow?", "fake-worker"}, cancel);
+        const auto rec = worker.submit_record("(staged reading) How much did the lichen samples grow?", t.answer, false).result.get();
+        worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::Drain);
+        return r.outcome == IntakeOutcome::Admitted && t.outcome == TurnOutcome::Completed && t.used.calls == 3 && e->stages == 3 &&
+               e->turns == 0 && t.verified_citations == 2 && rec.code == nanshe::core::InferenceWorker::ResultCode::Completed &&
+               e->records == 1 && e->recorded_user.find("lichen") != std::string::npos; }},
     {"consignment_partial_only_accepted_items_admitted", [] {
         Flow f;
         f.req = lichen_request();

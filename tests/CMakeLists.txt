@@ -901,6 +901,7 @@ foreach(scenario IN ITEMS
     consignment_report_parses_real_vccc_text
     consignment_report_rejects_malformed
     consignment_end_to_end_request_to_staged_answer
+    consignment_end_to_end_through_real_worker
     consignment_partial_only_accepted_items_admitted
     consignment_forged_or_unknown_approval_refused
     consignment_manifest_tampering_refused
