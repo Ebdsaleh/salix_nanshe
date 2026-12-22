@@ -20,6 +20,17 @@ below is DOT's **unvalidated candidate** starting values, not measured device be
 | 06 Response-integrity interfaces | NSH1 v1 is unchanged. Staged **NSH2 v2.0** portable codec with: 24-byte header; Hello/Caps negotiation; Body ≤ 16 KiB × 15; 80-byte Final (outcome, stop, check, backend, counters, turn id, SHA-256); a transcript assembler that rejects count/digest/sequence/state/enum violations and reports a missing Final as delivery-incomplete. Plus `legacy_v1_delivery`: a bounded v1 payload that marks partial or over-limit answers and is never a silent fragment. **Not advertised on any endpoint; VCCC is untouched.** | `src/transport/FrameProtocolV2.*` |
 | CLI | `nanshe-research` plans every turn automatically, prints the typed status and a plain-language PARTIAL/CANCELLED label, and runs the governor dry-run before load (`threads=1` on this 2-core host). Ctrl+C now also stops generation at the next token. Options: `--legacy-budget`, `--max-answer-bytes`, `--threads`, `--require-known-memory`, `--show-plan`. The evidence journal records the typed fields, never text (unless `--evidence-answers`). | `src/cli/NansheResearchMain.cpp` |
 
+## Checkpoint 07: the NSH1 worker and every user-facing path
+
+| Path | Budget | Truthful status | Notes |
+|---|---|---|---|
+| `InferenceWorker` (NSH1 worker) | `submit(prompt, SubmitOptions)` with `adaptive`, trusted `intent` (classified from the prompt only when none is given), `client_max_body_bytes`, `client_deadline_ms` and `pressure` | `Result::typed`, including `plan` and the exact `replay_text` | `cancel_active(id)` is cooperative; `submit(prompt)` is unchanged (legacy) |
+| `nanshe-research` | Adaptive by default, through the worker; `--legacy-budget`, `--turn-deadline-ms` | Status line plus PARTIAL/CANCELLED label | Ctrl+C becomes `cancel_active`. Real-backend deadline and cancel are verified with synthetic weights. |
+| chat-tools (Windows) | **Adaptive by default** for interactive turns. Intent comes from the operator's own line for chat, and is Research for `/file`, `/repo`, `/github` and `/web`, because composed prompts contain retrieved text. `NANSHE_BUDGET=legacy` disables it. | `CHAT_RESULT mode=… status=completed` only when Completed. Otherwise it prints `status=partial stop=…`, a `PARTIAL ANSWER` note and a `CHAT_STATUS` line. Grounded mode prints `GROUND STATUS`. The replay summary counts `partial=` separately. | The checkpoint mirror now stores the engine's `replay_text`, so an over-1,024-byte answer no longer disables saving (this fixes a regression from checkpoint 02). The replay/smoke and grounded launch modes keep the legacy budget. |
+| NSH1 pipe for VCCC (Windows) | **Adaptive by default**, bounded to the **16,384-byte** v1 client store and a **240 s** turn deadline. VCCC's client waits 300 s for the response header (read-only check of VCCC `dev@4f885ad`, `nanshe_windows.cpp`). `NANSHE_BUDGET=legacy` disables it. | `compose_v1_reply`: Completed is delivered as-is. Partial or over-limit answers are marked inside the payload, and the verified-source footer is kept whole. Failures remain an Error frame. Each turn's typed status is logged to stderr (no text). | NSH1 v1 framing is unchanged |
+| NSH1 stdio (Windows) | Legacy budget (unchanged) | Partial answers are marked through `compose_v1_reply`; the typed status is logged | — |
+| `scripts/windows/nanshe_chat_tools_probe.py` | — | Parses the status token. Only `completed` satisfies the gate; other outcomes are listed as `CHAT-TOOLS NOT-COMPLETED`. | Segments still close on partial results |
+
 ## SDL2 cut-off diagnosis (deterministic fixture, `a12_sdl2_fixture_layer_trace`)
 
 A complete 667-byte SDL2 C++ program, split into 167 tokens, was traced layer by layer:
@@ -62,9 +73,9 @@ real stop reason and counts. The VCCC store/render layers need the separate cons
 
 ## Not done here (by design or authorisation)
 
-- Chat-tools, the named pipe and stdio keep the legacy 128-token budget. They get typed
-  outcomes and full-answer delivery, but no adaptive budget. Enabling the adaptive budget
-  there is a separate step after native validation.
+- The Windows integrations above (chat-tools, pipe, stdio) are **NOT compiled in the portable
+  sandbox**. They are PENDING OWNER NATIVE in the ERIDU block. `NANSHE_BUDGET=legacy` is the
+  rollback.
 - NSH2 v2 activation needs endpoint negotiation and the VCCC consumer. VCCC source is not
   modified; a separate ownership ticket is filed in VirtualCompany.
 - Context and batch reconfiguration at idle, and calibration of the starting values.
