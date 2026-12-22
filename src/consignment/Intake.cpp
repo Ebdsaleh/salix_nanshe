@@ -251,8 +251,7 @@ IntakeResult intake(IConsignmentSource& source, RequestLedger& ledger, const cor
         if (const auto st = ledger.state(rep.manifest_sha256); st && *st == RequestState::Admitted) {
             if (ledger.admitted_fingerprint(rep.manifest_sha256) == r.fingerprint) {
                 r.outcome = IntakeOutcome::AlreadyAdmitted;
-                r.detail = "this exact delivery was already admitted; nothing new was admitted";
-                r.admitted.clear();
+                r.detail = "this exact delivery was already admitted; nothing new was admitted (verified items available for reading)";
                 r.receipt = make_receipt(r);
                 return std::move(r);
             }
@@ -268,6 +267,118 @@ IntakeResult intake(IConsignmentSource& source, RequestLedger& ledger, const cor
     } catch (...) {
         return run.fail(IntakeError::ReadFailed, "unexpected failure while reading the delivery");
     }
+}
+
+// ---- Persistent ledger ------------------------------------------------------------------
+std::string manifest_file_name(const ResearchRequest& r) {
+    return "request-" + std::to_string(r.manifest_id) + "-" + std::to_string(r.correlation) + ".rcm";
+}
+
+namespace {
+bool valid_manifest_file_name(const std::string& n) {
+    if (n.size() < 13 || n.compare(0, 8, "request-") != 0 || n.compare(n.size() - 4, 4, ".rcm") != 0) return false;
+    const std::string mid = n.substr(8, n.size() - 12);
+    const auto dash = mid.find('-');
+    if (dash == std::string::npos || dash == 0 || dash + 1 == mid.size()) return false;
+    for (std::size_t i = 0; i < mid.size(); ++i)
+        if (i != dash && (mid[i] < '0' || mid[i] > '9')) return false;
+    return mid[0] != '0' && mid[dash + 1] != '0';
+}
+bool regular_file(const fs::path& p) {
+    std::error_code ec;
+    const auto st = fs::symlink_status(p, ec);
+    return !ec && fs::is_regular_file(st) && !fs::is_symlink(st);
+}
+bool append_line(const std::string& dir, const std::string& line, std::string& error) {
+    const fs::path p = fs::path(dir) / kLedgerFileName;
+    std::error_code ec;
+    const bool fresh = !fs::exists(fs::symlink_status(p, ec));
+    if (!fresh && !regular_file(p)) { error = "ledger file is not a regular file"; return false; }
+    std::ofstream f(p, std::ios::binary | std::ios::app);
+    if (!f) { error = "cannot open the request ledger for appending"; return false; }
+    if (fresh) f << "NANSHE-RCL 1\n";
+    f << line << '\n';
+    f.flush();
+    if (!f) { error = "cannot write the request ledger"; return false; }
+    return true;
+}
+std::string slurp(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+} // namespace
+
+bool load_ledger(const std::string& dir, RequestLedger& ledger, std::string& error) {
+    const fs::path p = fs::path(dir) / kLedgerFileName;
+    std::error_code ec;
+    if (!fs::exists(fs::symlink_status(p, ec))) return true;            // no ledger yet
+    if (!regular_file(p)) { error = "ledger file is not a regular file"; return false; }
+    const auto size = fs::file_size(p, ec);
+    if (ec || size > 4 * 1024 * 1024) { error = "ledger file is unreadable or too large"; return false; }
+    const std::string text = slurp(p);
+    if (text.empty() || text.back() != '\n') { error = "ledger file is truncated"; return false; }
+    RequestLedger loaded;
+    std::size_t at = 0, number = 0;
+    while (at < text.size()) {
+        const std::size_t end = text.find('\n', at);
+        const std::string line = text.substr(at, end - at);
+        at = end + 1;
+        ++number;
+        const std::string where = "ledger line " + std::to_string(number) + ": ";
+        if (number == 1) {
+            if (line != "NANSHE-RCL 1") { error = where + "expected \"NANSHE-RCL 1\""; return false; }
+            continue;
+        }
+        std::istringstream in(line);
+        std::string kind, hex, third, extra;
+        in >> kind >> hex >> third;
+        Digest d{};
+        if ((in >> extra) || !from_hex(hex, d) || third.empty()) { error = where + "malformed"; return false; }
+        if (kind == "issued") {
+            if (!valid_manifest_file_name(third)) { error = where + "bad manifest file name"; return false; }
+            const fs::path m = fs::path(dir) / third;
+            if (!regular_file(m) || fs::file_size(m, ec) > kMaxManifestTextBytes) { error = where + "manifest file missing or not a regular file"; return false; }
+            ResearchRequest r;
+            std::string why;
+            if (!parse_manifest(slurp(m), r, why)) { error = where + "manifest refused: " + why; return false; }
+            if (manifest_digest(r) != d || manifest_file_name(r) != third) { error = where + "manifest file does not match its recorded digest"; return false; }
+            if (!loaded.issue(r, why)) { error = where + why; return false; }
+        } else if (kind == "admitted") {
+            Digest fp{};
+            if (!from_hex(third, fp) || loaded.state(d) != RequestState::Issued) { error = where + "admission without a matching issued request"; return false; }
+            loaded.mark_admitted(d, fp);
+        } else {
+            error = where + "unknown record";
+            return false;
+        }
+    }
+    for (const auto& d : loaded.digests()) {
+        if (ledger.find(d)) continue;
+        std::string why;
+        if (!ledger.issue(*loaded.find(d), why)) { error = "ledger conflicts with this session: " + why; return false; }
+        if (const auto fp = loaded.admitted_fingerprint(d)) ledger.mark_admitted(d, *fp);
+    }
+    return true;
+}
+
+bool record_issue(const std::string& dir, const ResearchRequest& r, std::string& error) {
+    if (!validate_request(r, error)) return false;
+    const fs::path m = fs::path(dir) / manifest_file_name(r);
+    const std::string text = canonical_manifest(r);
+    std::error_code ec;
+    if (fs::exists(fs::symlink_status(m, ec))) {
+        if (!regular_file(m) || slurp(m) != text) { error = "a different manifest file with this name already exists"; return false; }
+    } else {
+        std::ofstream f(m, std::ios::binary);
+        f << text;
+        f.flush();
+        if (!f) { error = "cannot write the manifest file"; return false; }
+    }
+    return append_line(dir, "issued " + to_hex(manifest_digest(r)) + " " + manifest_file_name(r), error);
+}
+
+bool record_admission(const std::string& dir, const Digest& manifest, const Digest& fingerprint, std::string& error) {
+    return append_line(dir, "admitted " + to_hex(manifest) + " " + to_hex(fingerprint), error);
 }
 
 std::string make_receipt(const IntakeResult& r) {

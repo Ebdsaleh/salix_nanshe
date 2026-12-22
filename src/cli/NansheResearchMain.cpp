@@ -524,6 +524,18 @@ int main(int argc, char** argv) {
     std::vector<rc::Proposal> proposals;
     std::vector<rc::IntakeResult> consigned;                     // admitted deliveries, read by /staged
     std::uint64_t request_seq = 0;
+    // Owner decision N1 (B): with --evidence, the request ledger persists beside the issued
+    // manifests, so one-admission-per-request and replay refusal hold across sessions.
+    const bool ledger_persistent = journal.enabled();
+    if (ledger_persistent) {
+        std::string err;
+        if (!rc::load_ledger(journal.dir(), request_ledger, err)) {
+            std::cerr << "[Nanshe] request ledger refused (" << err << "); fix or move " << rc::kLedgerFileName << " in the evidence folder\n";
+            return 2;
+        }
+        if (request_ledger.size())
+            std::cout << "[Nanshe] request ledger: " << request_ledger.size() << " request(s) loaded from the evidence folder\n";
+    }
     auto issue_manifest_file = [&](const std::string& arg) -> bool {
         std::string path;
         const std::string why = resolve_in_root(arg, o.source_root, false, path);
@@ -535,6 +547,7 @@ int main(int argc, char** argv) {
         if (!rc::parse_manifest(text, req, err)) { std::cout << "[Nanshe] manifest " << arg << " refused: " << err << "\n"; return false; }
         const auto d = rc::manifest_digest(req);
         if (request_ledger.find(d)) return true;
+        if (ledger_persistent && !rc::record_issue(journal.dir(), req, err)) { std::cout << "[Nanshe] manifest " << arg << " not recorded: " << err << "\n"; return false; }
         if (!request_ledger.issue(req, err)) { std::cout << "[Nanshe] manifest " << arg << " refused: " << err << "\n"; return false; }
         std::cout << "[Nanshe] request bound from " << nanshe::bicp::sanitize_label(arg) << ": manifest " << req.manifest_id << " correlation " << req.correlation
                   << " sha256 " << rc::to_hex(d) << "\n";
@@ -570,9 +583,19 @@ int main(int argc, char** argv) {
                              std::to_string(r.correlation) + ",\"admitted\":" + std::to_string(r.admitted.size()) + ",\"not_admitted\":" +
                              std::to_string(r.not_admitted.size()) + ",\"retries\":" + std::to_string(r.retries) + ",\"receipt\":\"" + json_escape(r.receipt) + "\"";
         journal.write("consignment_import", fields);
-        const bool ok = r.outcome == rc::IntakeOutcome::Admitted || r.outcome == rc::IntakeOutcome::Partial || r.outcome == rc::IntakeOutcome::AlreadyAdmitted;
-        if ((r.outcome == rc::IntakeOutcome::Admitted || r.outcome == rc::IntakeOutcome::Partial) && !r.admitted.empty()) consigned.push_back(r);
-        return ok;
+        const bool fresh = r.outcome == rc::IntakeOutcome::Admitted || r.outcome == rc::IntakeOutcome::Partial;
+        if (fresh && ledger_persistent) {
+            std::string err;
+            if (!rc::record_admission(journal.dir(), r.manifest_sha256, r.fingerprint, err))
+                std::cout << "[Nanshe] WARNING: admission not saved to the request ledger (" << err << "); a later session may admit it again\n";
+        }
+        bool loaded = false;
+        for (const auto& c : consigned) loaded = loaded || c.fingerprint == r.fingerprint;
+        if ((fresh || r.outcome == rc::IntakeOutcome::AlreadyAdmitted) && !r.admitted.empty() && !loaded) {
+            consigned.push_back(r);
+            if (r.outcome == rc::IntakeOutcome::AlreadyAdmitted) std::cout << "[Nanshe]   verified items loaded again for reading in this session\n";
+        }
+        return fresh || r.outcome == rc::IntakeOutcome::AlreadyAdmitted;
     };
     for (const auto& m : o.manifests) if (!issue_manifest_file(m)) return 2;
     for (const auto& c : o.consignments) if (!import_consignment(c)) return 2;
@@ -900,17 +923,17 @@ int main(int argc, char** argv) {
                 const std::string hex = rc::to_hex(rc::manifest_digest(*draft));
                 std::cout << text << "[Nanshe] manifest-sha256 " << hex << "\n";
                 if (sub == "issue") {
-                    if (!request_ledger.issue(*draft, err)) { std::cout << "[Nanshe] cannot issue: " << err << "\n"; continue; }
+                    if (request_ledger.find(rc::manifest_digest(*draft))) { std::cout << "[Nanshe] cannot issue: this exact manifest was already issued\n"; continue; }
                     std::string saved;
-                    if (journal.enabled()) {
-                        saved = journal.dir() + "/request-" + std::to_string(draft->manifest_id) + "-" + std::to_string(draft->correlation) + ".rcm";
-                        std::ofstream f(saved, std::ios::binary);
-                        f << text;
-                        if (!f) saved.clear();
+                    if (ledger_persistent) {
+                        if (!rc::record_issue(journal.dir(), *draft, err)) { std::cout << "[Nanshe] cannot issue: " << err << "\n"; continue; }
+                        saved = journal.dir() + "/" + rc::manifest_file_name(*draft);
                     }
+                    if (!request_ledger.issue(*draft, err)) { std::cout << "[Nanshe] cannot issue: " << err << "\n"; continue; }
                     std::cout << "[Nanshe] issued. Nanshe never approves its own request: a VCCC operator must review it and approve exactly\n"
                               << "[Nanshe] this digest, e.g. vccc_consign run <manifest> --approve " << hex << " --approver <name> ...\n";
-                    if (!saved.empty()) std::cout << "[Nanshe] manifest written to the evidence folder: " << saved << "\n";
+                    if (!saved.empty()) std::cout << "[Nanshe] manifest and request ledger entry written to the evidence folder: " << saved << "\n";
+                    else std::cout << "[Nanshe] note: no --evidence folder, so this request is remembered for this session only\n";
                     journal.write("request_issue", "\"manifest\":" + std::to_string(draft->manifest_id) + ",\"correlation\":" +
                                                    std::to_string(draft->correlation) + ",\"manifest_sha256\":\"" + hex + "\",\"items\":" +
                                                    std::to_string(draft->items.size()));

@@ -36,6 +36,28 @@ if(NOT delivery)
 endif()
 file(RELATIVE_PATH rel_m "${w}" "${manifest}")
 file(RELATIVE_PATH rel_d "${w}" "${delivery}")
+# Session A: the persistent request ledger in the evidence folder binds the delivery (no
+# manifest argument needed) and records the admission.
+file(WRITE "${w}/import_a.txt" "/consignment import ${rel_d}\n/exit\n")
+execute_process(COMMAND "${NANSHE_CLI}" --source-root "${w}" --evidence "${w}/ev" INPUT_FILE "${w}/import_a.txt"
+  RESULT_VARIABLE rc OUTPUT_VARIABLE out_a ERROR_VARIABLE err TIMEOUT 60)
+# Session B: a new process; the ledger says it was admitted, so the same delivery is
+# idempotent and its verified items are loaded again for reading.
+execute_process(COMMAND "${NANSHE_CLI}" --source-root "${w}" --evidence "${w}/ev" INPUT_FILE "${w}/import_a.txt"
+  RESULT_VARIABLE rc OUTPUT_VARIABLE out_b ERROR_VARIABLE err TIMEOUT 60)
+foreach(e "request ledger: 1 request(s) loaded" "partial - 2 of 3 item(s) accepted by VCCC and verified")
+  string(FIND "${out_a}" "${e}" at)
+  if(at EQUAL -1)
+    message(FATAL_ERROR "session A lacks '${e}':\n${out_a}")
+  endif()
+endforeach()
+foreach(e "already-admitted" "verified items loaded again for reading")
+  string(FIND "${out_b}" "${e}" at)
+  if(at EQUAL -1)
+    message(FATAL_ERROR "session B lacks '${e}':\n${out_b}")
+  endif()
+endforeach()
+# Session C: no evidence folder; the operator binds the issued manifest explicitly.
 file(WRITE "${w}/import.txt" "/consignment import ${rel_d} ${rel_m}\n/consignment import ${rel_d}\n/consignments\n/exit\n")
 execute_process(COMMAND "${NANSHE_CLI}" --source-root "${w}" INPUT_FILE "${w}/import.txt"
   RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 60)

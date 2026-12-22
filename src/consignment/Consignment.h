@@ -114,6 +114,17 @@ private:
     std::map<Digest, Entry> entries_;
 };
 
+// ---- Persistent ledger (owner decision N1, option B) -------------------------------------
+// Append-only "NANSHE-RCL 1" text file in the operator's evidence folder, beside the issued
+// manifests (request-<id>-<correlation>.rcm), so one-admission-per-request and replay refusal
+// hold across sessions. Lines: "issued <manifest-sha256> <manifest file>" and
+// "admitted <manifest-sha256> <fingerprint>". Loading fails closed on any inconsistency.
+inline constexpr const char* kLedgerFileName = "nanshe-requests.rcl";
+std::string manifest_file_name(const ResearchRequest& r);
+bool load_ledger(const std::string& dir, RequestLedger& ledger, std::string& error);
+bool record_issue(const std::string& dir, const ResearchRequest& r, std::string& error);
+bool record_admission(const std::string& dir, const Digest& manifest, const Digest& fingerprint, std::string& error);
+
 // ---- Delivery source (the transport seam) ---------------------------------------------
 enum class ReadStatus : std::uint8_t { Ok, Transient, Refused, TooLarge, Missing, Cancelled };
 class IConsignmentSource {
@@ -181,7 +192,8 @@ struct IntakeResult {
 // Verifies one delivery against the request this Nanshe issued, then records the result in
 // the ledger. Admitted: every item Accepted and verified. Partial: some items Rejected or
 // Indeterminate (only Accepted, verified items are admitted). AlreadyAdmitted: the identical
-// delivery was admitted before (idempotent: nothing new is admitted). Rejected: any binding
+// delivery was admitted before (idempotent: the ledger is unchanged; the same verified items
+// are returned so a later session can read them again). Rejected: any binding
 // or integrity failure; nothing from the delivery is admitted. Never throws.
 IntakeResult intake(IConsignmentSource& source, RequestLedger& ledger, const core::IMonoClock& clock,
                     const std::atomic<bool>& cancel, const IntakeLimits& limits = {});

@@ -907,6 +907,8 @@ foreach(scenario IN ITEMS
     consignment_manifest_tampering_refused
     consignment_stale_pinned_digest_refused
     consignment_duplicate_delivery_idempotent_and_replay_refused
+    consignment_ledger_persists_across_sessions
+    consignment_ledger_tampering_fails_closed
     consignment_wrong_source_or_correlation_refused
     consignment_truncated_oversized_or_altered_packets_refused
     consignment_unexpected_or_missing_packets_refused

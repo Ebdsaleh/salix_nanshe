@@ -428,9 +428,65 @@ std::vector<Case> cases() { return {
         ResearchRequest same_corr = lichen_request();
         same_corr.manifest_id = 201;
         const bool corr_reuse = f.ledger.issue(same_corr, e);
-        return first.outcome == IntakeOutcome::Admitted && again.outcome == IntakeOutcome::AlreadyAdmitted && again.admitted.empty() &&
+        return first.outcome == IntakeOutcome::Admitted && again.outcome == IntakeOutcome::AlreadyAdmitted && again.admitted.size() == 2 &&
+               again.admitted[0].payload == first.admitted[0].payload &&
                again.fingerprint == first.fingerprint && replay.error == IntakeError::Replay && replay.admitted.empty() &&
                !reissue && !corr_reuse; }},
+    {"consignment_ledger_persists_across_sessions", [] {
+        const std::string dir = tmpdir("ledger");
+        Flow f;
+        f.req = lichen_request();
+        f.vccc = lichen_vccc();
+        std::string e;
+        if (!f.produce() || !record_issue(dir, f.req, e)) return false;
+        RequestLedger s1;                                             // session 1 restarts from disk
+        if (!load_ledger(dir, s1, e) || s1.state(manifest_digest(f.req)) != RequestState::Issued) return false;
+        const auto a = intake(f.src, s1, f.clock, f.cancel);
+        if (a.outcome != IntakeOutcome::Admitted || !record_admission(dir, a.manifest_sha256, a.fingerprint, e)) return false;
+        RequestLedger s2;                                             // session 2
+        const bool loaded = load_ledger(dir, s2, e);
+        const auto again = intake(f.src, s2, f.clock, f.cancel);
+        f.vccc.files["notes.txt"] = "Different notes.\n";
+        f.vccc.run(canonical_manifest(f.req), to_hex(manifest_digest(f.req)), "nadir");
+        MemorySource other;
+        other.files = f.vccc.delivered;
+        const auto replay = intake(other, s2, f.clock, f.cancel);
+        std::ifstream m(fs::path(dir) / manifest_file_name(f.req), std::ios::binary);
+        const std::string mt((std::istreambuf_iterator<char>(m)), std::istreambuf_iterator<char>());
+        return loaded && s2.state(manifest_digest(f.req)) == RequestState::Admitted && again.outcome == IntakeOutcome::AlreadyAdmitted &&
+               again.admitted.size() == 2 && replay.error == IntakeError::Replay && mt == canonical_manifest(f.req) &&
+               record_issue(dir, f.req, e); }},                       // re-recording the same manifest is harmless
+    {"consignment_ledger_tampering_fails_closed", [] {
+        const ResearchRequest req = lichen_request();
+        std::string e;
+        auto fresh = [&](const std::string& name) {
+            const std::string dir = tmpdir(name);
+            record_issue(dir, req, e);
+            return dir;
+        };
+        auto loads = [&](const std::string& dir) { RequestLedger l; return load_ledger(dir, l, e); };
+        auto append = [](const std::string& dir, const std::string& text) {
+            std::ofstream f(fs::path(dir) / kLedgerFileName, std::ios::binary | std::ios::app);
+            f << text;
+        };
+        const std::string ok = fresh("ok");
+        const std::string edited = fresh("edited");
+        { std::ofstream f(fs::path(edited) / manifest_file_name(req), std::ios::binary | std::ios::app); f << "item 9 10 text/plain local x\n"; }
+        const std::string missing = fresh("missing");
+        fs::remove(fs::path(missing) / manifest_file_name(req));
+        const std::string junk = fresh("junk");
+        append(junk, "admitted zz zz\n");
+        const std::string orphan = fresh("orphan");
+        append(orphan, "admitted " + std::string(64, 'a') + " " + std::string(64, 'b') + "\n");
+        const std::string twice = fresh("twice");
+        append(twice, "admitted " + to_hex(manifest_digest(req)) + " " + std::string(64, 'b') + "\nadmitted " +
+                      to_hex(manifest_digest(req)) + " " + std::string(64, 'c') + "\n");
+        const std::string cut = fresh("cut");
+        append(cut, "admitted " + to_hex(manifest_digest(req)));
+        const std::string header = tmpdir("header");
+        append(header, "NANSHE-RCL 2\n");
+        return loads(ok) && loads(tmpdir("empty")) && !loads(edited) && !loads(missing) && !loads(junk) && !loads(orphan) &&
+               !loads(twice) && !loads(cut) && !loads(header); }},
     {"consignment_wrong_source_or_correlation_refused", [] {
         Flow f;
         f.req = lichen_request();

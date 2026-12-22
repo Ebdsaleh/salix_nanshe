@@ -29,8 +29,24 @@ NSH1 v1 is unchanged and does **not** carry consignments. No new wire protocol i
 --manifest FILE  --consignment FOLDER       the same, at start-up (one-shot use with --staged-ask)
 ```
 
-`/request issue` records the request in the ledger. It writes the manifest to the evidence
-folder only when one is configured. **Nanshe never approves its own request.**
+`/request issue` records the request in the ledger. **Nanshe never approves its own request.**
+
+**Persistent request ledger (owner decision N1, option B).** With `--evidence DIR`, issued
+manifests are written as `request-<id>-<correlation>.rcm`, and an append-only
+`nanshe-requests.rcl` (`NANSHE-RCL 1`) records `issued` and `admitted` lines.
+
+At start-up the ledger is reloaded:
+
+- every manifest is re-parsed strictly and must match its recorded digest;
+- an admission must follow its own issue;
+- any inconsistency stops the CLI (fail closed).
+
+So one admission per request, and replay refusal, hold across sessions. The ledger also binds
+a delivery without a manifest argument. Importing an already-admitted delivery in a later
+session is idempotent: the ledger is unchanged, and its verified items are loaded again for
+reading.
+
+Without `--evidence`, the ledger lasts for the session only, and the CLI says so.
 
 Admitted text items become passive sources for `/staged`:
 
@@ -76,7 +92,7 @@ approver and inspector.
 |---|---|
 | `admitted` | Every item was Accepted and verified. |
 | `partial` | Only Accepted, verified items are admitted. Rejected and Indeterminate items are listed with VCCC's reason. |
-| `already-admitted` | The identical delivery was admitted before. |
+| `already-admitted` | The identical delivery was admitted before. The ledger is unchanged, and the verified items are returned for reading. |
 | `rejected` | A check failed. The error is one of `unsafe-delivery`, `missing-report`, `bad-packet`, `bad-report`, `unknown-request`, `manifest-mismatch`, `correlation-mismatch`, `approval-missing`, `item-set-mismatch`, `wrong-source`, `pinned-digest-mismatch`, `missing-item-packet`, `unexpected-packet`, `packet-mismatch`, `too-large`, `replay` or `read-failed`. |
 | `cancelled` | Intake was cancelled. |
 | `timed-out` | The intake deadline passed. |
@@ -91,6 +107,6 @@ Payload SHA-256 is integrity metadata, not authentication. The trust anchors are
 
 | Status | Coverage |
 |---|---|
-| VERIFIED (Linux) | 18 `nanshe.consignment.*` cases, also run under ASan/UBSan. One case checks VCCC's canonical digest for its own fixture manifest, and one parses a real VCCC report. A full request-to-staged-answer flow runs against a fake VCCC producer. The negative cases are forged/unknown approval, manifest tampering, stale pinned digest, duplicate delivery and replay, wrong source/MIME/correlation/item set, truncated, oversized, altered or resealed packets, unexpected and missing packets, retry, timeout, cancellation, scanner unsupported, partial consignment, unsafe folders (links, extra files, subfolders) and injected text. |
-| VERIFIED (cross-repository, optional) | `nanshe.consignment.real_vccc_interop`, with `-DNANSHE_VCCC_CONSIGN=... -DNANSHE_VCCC_FIXTURES=...`. Nanshe issues a request; VCCC's real `vccc_consign` computes the same digest and delivers; Nanshe imports it as `partial` (the instruction-like item is held), and a re-import gives `already-admitted`. |
+| VERIFIED (Linux) | 21 `nanshe.consignment.*` cases (including the persistent ledger across sessions and ledger tampering, which fails closed), also run under ASan/UBSan. One case checks VCCC's canonical digest for its own fixture manifest, and one parses a real VCCC report. A full request-to-staged-answer flow runs against a fake VCCC producer. The negative cases are forged/unknown approval, manifest tampering, stale pinned digest, duplicate delivery and replay, wrong source/MIME/correlation/item set, truncated, oversized, altered or resealed packets, unexpected and missing packets, retry, timeout, cancellation, scanner unsupported, partial consignment, unsafe folders (links, extra files, subfolders) and injected text. |
+| VERIFIED (cross-repository, optional) | `nanshe.consignment.real_vccc_interop`, with `-DNANSHE_VCCC_CONSIGN=... -DNANSHE_VCCC_FIXTURES=...`. Nanshe issues a request; VCCC's real `vccc_consign` computes the same digest and delivers; Nanshe imports it as `partial` (the instruction-like item is held), and a re-import gives `already-admitted`. Persistent-ledger sessions are checked too: session A admits and records; a new session B sees `already-admitted` and reloads the items. |
 | NOT RUN | Windows/MSVC, real-model answer quality, any live network |
