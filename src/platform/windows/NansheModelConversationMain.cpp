@@ -460,6 +460,10 @@ int wmain(int argc, wchar_t** argv) {
         std::wstring(argv[1]) == L"--chat-tools" &&
         (argc != 7 || std::wstring(argv[5]) == L"--resume");
     const bool legacy_budget = legacy_budget_requested();
+    // CP08: the plain interactive conversation (`nanshe.bat model-conversation`) is a real
+    // user path too, so it gets the same adaptive budget and Ctrl+C cancel as chat-tools.
+    // Scripted replay/smoke and one-shot grounded modes keep the legacy budget.
+    const bool interactive_mode = chat_tools_mode || argc == 2;
     if (!replay_mode && !smoke_mode && !ground_mode && !github_mode && !web_mode && !chat_tools_mode && argc != 2) {
         std::cerr << "Usage: nanshe-model-conversation MODEL.gguf\n"
                      "   or: nanshe-model-conversation --replay MODEL.gguf PRIVATE_PROMPTS.txt\n"
@@ -567,7 +571,9 @@ int wmain(int argc, wchar_t** argv) {
     nanshe::core::InferenceWorker worker(std::move(engine), 1, 1024);
     bool checkpoint_consistent=true;
     std::cout << "[Nanshe] Up to four recent conversation pairs in memory.\n"
-              << "[Nanshe] No automatic disk memory, no autonomous tools or in-flight cancellation.\n"
+              << (interactive_mode
+                      ? "[Nanshe] No automatic disk memory or autonomous tools.\n"
+                      : "[Nanshe] No automatic disk memory, no autonomous tools or in-flight cancellation.\n")
               << "[Nanshe] Type /exit to finish.\n";
     if (ground_mode || github_mode || web_mode) {
         std::cout << "GROUNDING: deterministic, operator-allowed "
@@ -667,12 +673,14 @@ int wmain(int argc, wchar_t** argv) {
         // requires independent review of the actual generated answers.
         return failed == 0 ? 0 : 5;
     }
-    if (chat_tools_mode) {
+    if (interactive_mode) {
         std::cout << "[Nanshe] Answer budget: "
                   << (legacy_budget ? "legacy fixed 128 tokens (NANSHE_BUDGET=legacy)"
                                     : "adaptive per turn (typed stop reasons; NANSHE_BUDGET=legacy to disable)")
                   << "\n[Nanshe] Ctrl+C during an answer stops that answer; prior context is kept.\n";
         SetConsoleCtrlHandler(chat_ctrl_handler, TRUE);
+    }
+    if (chat_tools_mode) {
         std::cout << "[Nanshe] Interactive bounded READ and RESEARCH commands.\n"
                   << "[Nanshe] Allowed local root chosen at launch.\n"
                   << "[Nanshe] /file relative.txt|literal|question\n"
@@ -850,7 +858,7 @@ int wmain(int argc, wchar_t** argv) {
         // Trusted intent: the operator's own line for chat, Research for grounded tools (the
         // composed prompt contains retrieved text, which must never raise the budget).
         nanshe::core::InferenceWorker::SubmitOptions turn_options;
-        turn_options.adaptive = chat_tools_mode && !legacy_budget;
+        turn_options.adaptive = interactive_mode && !legacy_budget;
         turn_options.intent = actual_mode == "chat" ? nanshe::core::classify_intent(prompt)
                                                     : nanshe::core::TaskIntent::Research;
         turn_options.client_max_body_bytes = 65536;
@@ -863,7 +871,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         // Cancellation is cooperative at token boundaries (Ctrl+C below); a backend call that
         // is already blocked is not pre-empted. Pipe-response timeouts are not cancellation.
-        if (chat_tools_mode) {
+        if (interactive_mode) {
             active_chat_worker.store(&worker);
             active_chat_ticket.store(ticket.id);
         }
@@ -927,7 +935,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     active_chat_ticket.store(0);
     active_chat_worker.store(nullptr);
-    if (chat_tools_mode) SetConsoleCtrlHandler(chat_ctrl_handler, FALSE);
+    if (interactive_mode) SetConsoleCtrlHandler(chat_ctrl_handler, FALSE);
     worker.stop_and_join(
         nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
     return 0;
