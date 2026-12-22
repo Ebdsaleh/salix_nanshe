@@ -932,6 +932,20 @@ if(NANSHE_ENABLE_NET AND NOT WIN32 AND DEFINED NANSHE_VCCC_CONSIGN AND DEFINED N
     set_tests_properties(nanshe.consignment.real_vccc_interop PROPERTIES TIMEOUT 120 LABELS "consignment;interop")
 endif()
 
+# Operator-named local sources: root confinement, link refusal, size/type/content rules.
+add_executable(nanshe_operator_sources_test OperatorSources.test.cpp)
+target_link_libraries(nanshe_operator_sources_test PRIVATE nanshe_operator_sources)
+if(MSVC)
+    target_compile_options(nanshe_operator_sources_test PRIVATE /W4 /WX /utf-8)
+else()
+    target_compile_options(nanshe_operator_sources_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS opsrc_admits_inside_root_with_modality opsrc_refuses_escape_size_type_and_content
+                          opsrc_refuses_links opsrc_resolve_folder_and_read_bounded)
+    add_test(NAME nanshe.operator_sources.${scenario} COMMAND nanshe_operator_sources_test ${scenario})
+    set_tests_properties(nanshe.operator_sources.${scenario} PROPERTIES TIMEOUT 30 LABELS "bicp;consignment")
+endforeach()
+
 # BICP first vertical slice (NANSHE-BICP-CLI-IMPLEMENT-M01): fake stage runner + fake clock and
 # the real worker stage seam with a fake typed engine. No model, OS, network or file I/O.
 add_executable(nanshe_bicp_test Bicp.test.cpp)

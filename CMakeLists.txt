@@ -190,6 +190,18 @@ else()
     target_compile_options(nanshe_consignment PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 
+# Operator-named local sources (root-confined, no links, bounded, read-only), shared by
+# nanshe-research and future operator front ends.
+add_library(nanshe_operator_sources STATIC src/cli/OperatorSources.cpp)
+target_include_directories(nanshe_operator_sources PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_features(nanshe_operator_sources PUBLIC cxx_std_17)
+target_link_libraries(nanshe_operator_sources PUBLIC nanshe_bicp)
+if(MSVC)
+    target_compile_options(nanshe_operator_sources PRIVATE /W4 /WX)
+else()
+    target_compile_options(nanshe_operator_sources PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
 # Win32 quarantine/AMSI is a separately linked optional implementation.
 # This library does NOT install services or enable network downloads.
 if(WIN32)
@@ -544,7 +556,7 @@ if(NANSHE_ENABLE_NET)
     add_executable(nanshe-research
         src/cli/NansheResearchMain.cpp
         src/cli/LiveReadingPort.cpp)
-    target_link_libraries(nanshe-research PRIVATE nanshe_research nanshe_net nanshe_adaptive nanshe_bicp nanshe_consignment)
+    target_link_libraries(nanshe-research PRIVATE nanshe_research nanshe_net nanshe_adaptive nanshe_bicp nanshe_consignment nanshe_operator_sources)
     if(NANSHE_ENABLE_LLAMA)
         target_sources(nanshe-research PRIVATE src/engine/llama/GraniteConversationEngine.cpp)
         target_link_libraries(nanshe-research PRIVATE nanshe_llama_engine nanshe_core nanshe_gpu_policy)
