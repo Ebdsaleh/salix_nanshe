@@ -39,6 +39,7 @@ std::atomic<bool> stop_requested{false};
 // restores the historical fixed 128-token turn.
 constexpr std::size_t VcccV1StoreBytes = 16384;
 constexpr std::uint64_t PipeTurnDeadlineMs = 240000;
+constexpr std::size_t LegacyMarkerReserveBytes = 192;   // "[Nanshe: response incomplete ...]" marker
 bool legacy_budget_requested() {
     wchar_t value[16]{};
     const DWORD count = GetEnvironmentVariableW(L"NANSHE_BUDGET", value, 16);
@@ -220,11 +221,18 @@ public:
         }
         // Trusted intent: the client's own text for chat, Research for grounded commands
         // (the composed prompt contains retrieved data, which must never raise the budget).
+        std::string footer;
+        if(!evidence.empty()) {
+            footer="\n\n[Verified read-only source, NOT model-generated]\n";
+            footer+=evidence;
+        }
         nanshe::core::InferenceWorker::SubmitOptions turn;
         turn.adaptive = adaptive_;
         turn.intent = evidence.empty() ? nanshe::core::classify_intent(original)
                                        : nanshe::core::TaskIntent::Research;
-        turn.client_max_body_bytes = VcccV1StoreBytes;
+        // CP08: the answer budget leaves room for the verified-source footer and a possible
+        // incomplete marker, so a complete answer is never cut just to fit the 16 KiB store.
+        turn.client_max_body_bytes = VcccV1StoreBytes - footer.size() - LegacyMarkerReserveBytes;
         turn.client_deadline_ms = nanshe::core::SteadyMonoClock().now_ms() + PipeTurnDeadlineMs;
         auto ticket=worker_.submit(request, turn);
         if(ticket.status !=
@@ -235,11 +243,6 @@ public:
             std::cerr<<"[Nanshe] NSH1 turn "<<nanshe::core::describe_result(result.typed)<<"\n";
         if(result.code!=nanshe::core::InferenceWorker::ResultCode::Completed)
             throw std::runtime_error("generation failed");
-        std::string footer;
-        if(!evidence.empty()) {
-            footer="\n\n[Verified read-only source, NOT model-generated]\n";
-            footer+=evidence;
-        }
         if(!result.has_typed) return result.text+footer;   // non-typed engine: historical reply
         const auto reply=nanshe::transport::v2::compose_v1_reply(
             result.typed,footer,VcccV1StoreBytes);

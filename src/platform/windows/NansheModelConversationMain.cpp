@@ -49,6 +49,17 @@ bool legacy_budget_requested() {
 std::string delivered_status(const nanshe::core::InferenceWorker::Result& r) {
     return r.has_typed ? nanshe::core::result_status_token(r.typed) : std::string("completed");
 }
+// CP08: Ctrl+C during an interactive chat-tools generation cancels THAT generation at the
+// next token (the session and prior context continue). With no generation active, the
+// default console behaviour (terminate) is unchanged.
+std::atomic<std::uint64_t> active_chat_ticket{0};
+std::atomic<nanshe::core::InferenceWorker*> active_chat_worker{nullptr};
+BOOL WINAPI chat_ctrl_handler(DWORD type) {
+    if (type != CTRL_C_EVENT && type != CTRL_BREAK_EVENT) return FALSE;
+    auto* worker = active_chat_worker.load();
+    const std::uint64_t id = active_chat_ticket.load();
+    return (worker && id != 0 && worker->cancel_active(id)) ? TRUE : FALSE;
+}
 } // namespace
 
 namespace {
@@ -660,7 +671,8 @@ int wmain(int argc, wchar_t** argv) {
         std::cout << "[Nanshe] Answer budget: "
                   << (legacy_budget ? "legacy fixed 128 tokens (NANSHE_BUDGET=legacy)"
                                     : "adaptive per turn (typed stop reasons; NANSHE_BUDGET=legacy to disable)")
-                  << "\n";
+                  << "\n[Nanshe] Ctrl+C during an answer stops that answer; prior context is kept.\n";
+        SetConsoleCtrlHandler(chat_ctrl_handler, TRUE);
         std::cout << "[Nanshe] Interactive bounded READ and RESEARCH commands.\n"
                   << "[Nanshe] Allowed local root chosen at launch.\n"
                   << "[Nanshe] /file relative.txt|literal|question\n"
@@ -849,9 +861,14 @@ int wmain(int argc, wchar_t** argv) {
             if (std::cin.eof()) break;
             continue;
         }
-        // An actual model call is not interruptible: do not misrepresent
-        // pipe-response timeouts as compute cancellation.
+        // Cancellation is cooperative at token boundaries (Ctrl+C below); a backend call that
+        // is already blocked is not pre-empted. Pipe-response timeouts are not cancellation.
+        if (chat_tools_mode) {
+            active_chat_worker.store(&worker);
+            active_chat_ticket.store(ticket.id);
+        }
         const auto answer = ticket.result.get();
+        active_chat_ticket.store(0);
         if (chat_tools_mode) {
             const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now()-inference_started).count();
@@ -883,6 +900,8 @@ int wmain(int argc, wchar_t** argv) {
                               << nanshe::core::operator_outcome_note(answer.typed) << ".\n";
                 if (answer.typed.history_excerpted)
                     std::cout << "[Nanshe] Full answer shown; future turns replay a bounded excerpt.\n";
+                if (answer.typed.context_pairs_omitted)
+                    std::cout << "[Nanshe] Note: " << nanshe::core::context_note(answer.typed) << ".\n";
                 std::cout << "[Nanshe] CHAT_STATUS " << nanshe::core::describe_result(answer.typed)
                           << (answer.typed.plan.empty() ? "" : " | ") << answer.typed.plan << "\n";
             }
@@ -906,6 +925,9 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (std::cin.eof()) break;
     }
+    active_chat_ticket.store(0);
+    active_chat_worker.store(nullptr);
+    if (chat_tools_mode) SetConsoleCtrlHandler(chat_ctrl_handler, FALSE);
     worker.stop_and_join(
         nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
     return 0;
