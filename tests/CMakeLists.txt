@@ -1099,6 +1099,23 @@ foreach(scenario IN ITEMS ps01_cancel_after_dequeue_before_engine ps02_queued_ca
     set_tests_properties("nanshe.cancellation.prestart.${scenario}" PROPERTIES TIMEOUT 60 LABELS "cancellation")
 endforeach()
 
+# NANSHE-NSH2 portable Phase B (DOT NANSHE-NSH2-R02-DOT-PLAYBOOK-B01): Profile 1 contract cases.
+# The Profile 1 unit is compiled into this test only: no library target, no shipping dependency.
+add_executable(nanshe_nsh2_r02_contract_test Nsh2Profile1Contract.test.cpp
+    ${PROJECT_SOURCE_DIR}/src/transport/Nsh2Profile1.cpp)
+target_include_directories(nanshe_nsh2_r02_contract_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(nanshe_nsh2_r02_contract_test PRIVATE nanshe_core nanshe_transport_v2 salix_datapacket Threads::Threads)
+if(MSVC)
+    target_compile_options(nanshe_nsh2_r02_contract_test PRIVATE /W4 /WX /utf-8)
+else()
+    target_compile_options(nanshe_nsh2_r02_contract_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS qa001.typed_table qa001.normalised_shapes qa001.fail_closed_origin
+        qa001.atomic_cancel_pairs qa001.staged_compat qa001.worker_terminal_truth)
+    add_test(NAME "nanshe.nsh2.r02.${scenario}" COMMAND nanshe_nsh2_r02_contract_test "${scenario}")
+    set_tests_properties("nanshe.nsh2.r02.${scenario}" PROPERTIES TIMEOUT 60 LABELS "nsh2")
+endforeach()
+
 # Adaptive inference portable gate (DOT A01-A08, A10-A12 portable rows); scripted backend.
 # NANSHE-RESPONSE-DELIVERY-2X-M01: the doubled effective response ceiling (adaptive grant
 # tokens + deadline), exact delivery above the old ceiling, honest Partial above the new one,

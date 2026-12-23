@@ -112,30 +112,43 @@ void InferenceWorker::remember_final(std::uint64_t id, FinalOutcome outcome, boo
 
 InferenceWorker::CancelResult InferenceWorker::cancel(std::uint64_t instance, std::uint64_t id) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (instance != instance_) return CancelResult::WrongInstance;
-    if (id == 0 || id > last_issued_) return CancelResult::UnknownRequest;
+    return cancel_locked(instance, id).result;
+}
+
+InferenceWorker::CancelObservation InferenceWorker::cancel_observe(std::uint64_t instance, std::uint64_t id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return cancel_locked(instance, id);
+}
+
+InferenceWorker::CancelObservation InferenceWorker::cancel_locked(std::uint64_t instance, std::uint64_t id) {
+    if (instance != instance_) return {CancelResult::WrongInstance, RequestPhase::Unknown};
+    if (id == 0 || id > last_issued_) return {CancelResult::UnknownRequest, RequestPhase::Unknown};
     const auto it = outstanding_.find(id);
-    if (it == outstanding_.end()) return CancelResult::AlreadyFinished;
+    if (it == outstanding_.end()) return {CancelResult::AlreadyFinished, RequestPhase::Finished};
     Slot& slot = it->second;
-    if (slot.phase == RequestPhase::Queued) {
+    const RequestPhase phase = slot.phase;
+    if (phase == RequestPhase::Queued) {
         if (queue_.cancel_pending(id)) {
-            slot.completion.set_value({ResultCode::Cancelled, {}});
+            Result settled{ResultCode::Cancelled, {}};
+            settled.origin = SettlementOrigin::CancelledBeforeEngine;
+            settled.cancel_recorded = true;
             remember_final(id, FinalOutcome::Cancelled, true);
+            slot.completion.set_value(std::move(settled));
             outstanding_.erase(it);
-            return CancelResult::CancelledBeforeStart;
+            return {CancelResult::CancelledBeforeStart, RequestPhase::Finished};
         }
         // Already handed to the worker thread, which has not started it yet: it checks the
         // flag before calling the engine and then reports Cancelled without decoding.
-        if (slot.cancel_requested) return CancelResult::AlreadyRequested;
+        if (slot.cancel_requested) return {CancelResult::AlreadyRequested, phase};
         slot.cancel_requested = true;
         slot.cancel->store(true);
-        return CancelResult::CancelRequested;
+        return {CancelResult::CancelRequested, phase};
     }
-    if (!slot.cancellable) return CancelResult::NotCancellable;
-    if (slot.cancel_requested) return CancelResult::AlreadyRequested;
+    if (!slot.cancellable) return {CancelResult::NotCancellable, phase};
+    if (slot.cancel_requested) return {CancelResult::AlreadyRequested, phase};
     slot.cancel_requested = true;
     slot.cancel->store(true);
-    return CancelResult::CancelRequested;
+    return {CancelResult::CancelRequested, phase};
 }
 
 InferenceWorker::RequestStatus InferenceWorker::status(std::uint64_t instance, std::uint64_t id) const {
@@ -219,16 +232,23 @@ void InferenceWorker::run() noexcept {
             }
         }
         if (!cancel_flag) cancel_flag = std::make_shared<std::atomic<bool>>(false);
+        // An exception is a typed-engine exception only for a typed generation job; anything
+        // else (legacy engine, record job) has no Profile 1 meaning.
+        const SettlementOrigin exception_origin =
+            (typed_ != nullptr && job.kind != InferenceDispatchQueue::Job::Kind::Record)
+                ? SettlementOrigin::EngineException : SettlementOrigin::UnsupportedLegacy;
         try {
             if (cancelled_before_start) {
                 // Cancelled in the instant between leaving the queue and starting: no decode,
                 // nothing recorded, an honest Cancelled result.
                 outcome = {ResultCode::Cancelled, {}};
+                outcome.origin = SettlementOrigin::CancelledBeforeEngine;
             } else if (job.kind == InferenceDispatchQueue::Job::Kind::Record) {
                 auto* typed = dynamic_cast<ITypedEngine*>(engine_.get());
                 const bool stored = typed && typed->record_turn(job.prompt, job.system, job.partial);
                 outcome.code = stored ? ResultCode::Completed : ResultCode::Failed;
                 outcome.failure = stored ? InferenceFailureCode::None : InferenceFailureCode::InvalidInput;
+                outcome.origin = SettlementOrigin::UnsupportedLegacy;
             } else if (auto* typed = dynamic_cast<ITypedEngine*>(engine_.get())) {
                 TypedTurnOptions turn;
                 turn.adaptive = options.adaptive;
@@ -243,6 +263,7 @@ void InferenceWorker::run() noexcept {
                                     ? typed->generate_stage(job.system, job.prompt, turn)
                                     : typed->generate_turn(job.prompt, turn);
                 outcome.has_typed = true;
+                outcome.origin = SettlementOrigin::TypedEngine;
                 switch (outcome.typed.outcome) {
                 case TurnOutcome::Completed:
                 case TurnOutcome::Partial:
@@ -261,22 +282,28 @@ void InferenceWorker::run() noexcept {
                 }
             } else if (job.kind == InferenceDispatchQueue::Job::Kind::Stage) {
                 outcome = {ResultCode::Failed, {}, InferenceFailureCode::InvalidInput};
+                outcome.origin = SettlementOrigin::UnsupportedLegacy;
             } else {
                 outcome.text = engine_->predict_next_sequence(job.prompt);
                 outcome.code = ResultCode::Completed;
+                outcome.origin = SettlementOrigin::UnsupportedLegacy;
             }
         } catch (const InferenceFailure& failure) {
             // Only a fixed enum crosses the worker; no exception text.
             outcome = {ResultCode::Failed, {}, failure.code()};
+            outcome.origin = exception_origin;
         } catch (...) {
             // Backend exception details are never sent to callers.
             outcome = {ResultCode::Failed, {}, InferenceFailureCode::BackendError};
+            outcome.origin = exception_origin;
         }
         {
             std::lock_guard<std::mutex> lock(mutex_);
             const auto it = outstanding_.find(job.id);
             if (it != outstanding_.end()) {
                 remember_final(job.id, final_of(outcome), it->second.cancel_requested);
+                // Settlement facts are fixed in the same critical section, before readiness.
+                outcome.cancel_recorded = it->second.cancel_requested;
                 it->second.completion.set_value(std::move(outcome));
                 outstanding_.erase(it);
             }
@@ -291,8 +318,11 @@ void InferenceWorker::cancel_unresolved() noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& item : outstanding_) {
         try {
-            item.second.completion.set_value({ResultCode::Cancelled, {}});
+            Result settled{ResultCode::Cancelled, {}};
+            settled.origin = SettlementOrigin::WorkerShutdown;
+            settled.cancel_recorded = item.second.cancel_requested;
             remember_final(item.first, FinalOutcome::Cancelled, item.second.cancel_requested);
+            item.second.completion.set_value(std::move(settled));
         } catch (...) {} // Cleanup path must never throw.
     }
     outstanding_.clear();

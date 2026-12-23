@@ -1,0 +1,652 @@
+// NSH2 Cancel Profile 1 portable contract (Phase B, simulated). DOT NANSHE-NSH2-R02-DOT-PLAYBOOK-B01
+// runbooks NSH2-QA-001, NSH2-ARCH-002, NSH2-SEC-002. The real InferenceWorker runs with a scripted
+// typed engine; protocol state is exercised through the Profile 1 unit and an inert fake event
+// adapter defined in this file only. No I/O, no pipe, no network, no timing sleeps: every wait is
+// bounded by a watchdog and every ordering is forced by a barrier or by the fake clock.
+#include <core/InferenceWorker.h>
+#include <core/ITypedEngine.h>
+#include <core/InferenceFailure.h>
+#include <datapacket/Sha256.h>
+#include <transport/FrameProtocolV2.h>
+#include <transport/Nsh2Profile1.h>
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace nanshe::core {
+class InferenceWorkerTestAccess {   // the only definition, in this test alone
+public:
+    static std::unique_ptr<InferenceWorker> make(std::unique_ptr<IEngine> e, const WorkerTestObservers& o) {
+        return std::unique_ptr<InferenceWorker>(new InferenceWorker(std::move(e), 4, 1024, o));
+    }
+};
+} // namespace nanshe::core
+
+using namespace nanshe::core;
+namespace p1 = nanshe::transport::nsh2p1;
+using W = InferenceWorker;
+using CR = W::CancelResult;
+using RP = W::RequestPhase;
+using Origin = W::SettlementOrigin;
+
+namespace {
+constexpr auto kBound = std::chrono::seconds(5);
+
+// ---- bounded one-shot barrier ----------------------------------------------------------------
+class Gate {
+public:
+    void arm() { std::lock_guard<std::mutex> l(m_); armed_ = true; reached_ = false; released_ = false; }
+    void hold() noexcept {
+        try {
+            std::unique_lock<std::mutex> l(m_);
+            if (!armed_ || open_) return;
+            armed_ = false; reached_ = true; cv_.notify_all();
+            if (!cv_.wait_for(l, kBound, [&] { return released_ || open_; })) watchdog_ = true;
+        } catch (...) { fault_ = true; }
+    }
+    bool wait_reached() { std::unique_lock<std::mutex> l(m_); return cv_.wait_for(l, kBound, [&] { return reached_; }); }
+    void release() { std::lock_guard<std::mutex> l(m_); released_ = true; cv_.notify_all(); }
+    void open() { std::lock_guard<std::mutex> l(m_); open_ = true; armed_ = false; cv_.notify_all(); }
+    bool clean() { std::lock_guard<std::mutex> l(m_); return !watchdog_ && !fault_; }
+private:
+    std::mutex m_; std::condition_variable cv_;
+    bool armed_ = false, reached_ = false, released_ = false, open_ = false, watchdog_ = false, fault_ = false;
+};
+
+// ---- scripted engines --------------------------------------------------------------------------
+struct EngineBase : IEngine {
+    bool load_model_asset(const std::string&) override { return true; }
+    void unload_model_asset() override {}
+    std::size_t get_memory_footprint() const override { return 0; }
+    void clear_compute_state() override {}
+};
+
+// Typed engine: returns the scripted result for the prompt, or throws for "throw:*" prompts.
+// "obey:*" prompts return Cancelled (with the given prefix) when the request's flag is set.
+struct Typed final : EngineBase, ITypedEngine {
+    Gate* entry = nullptr;
+    std::map<std::string, GenerationResult> script;
+    std::mutex m; int calls = 0;
+    std::string predict_next_sequence(const std::string&) override { return "legacy"; }
+    GenerationResult generate_turn(std::string_view prompt, const TypedTurnOptions& o) override {
+        { std::lock_guard<std::mutex> l(m); ++calls; }
+        if (entry) entry->hold();
+        const std::string p(prompt);
+        if (p == "throw:failure") throw InferenceFailure(InferenceFailureCode::BackendError);
+        if (p == "throw:runtime") throw std::runtime_error("backend detail that must not cross the worker");
+        if (p.rfind("obey:", 0) == 0 && o.cancel && o.cancel->load()) {
+            GenerationResult g; g.outcome = TurnOutcome::Cancelled; g.stop = StopReason::Cancelled;
+            g.body = p.substr(5); g.check = g.body.empty() ? StructureCheck::NotRun : StructureCheck::NotApplicable;
+            g.counters.sampled = g.counters.accepted = g.counters.emitted = static_cast<std::uint32_t>(g.body.size());
+            g.counters.body_bytes = static_cast<std::uint32_t>(g.body.size()); g.backend = BackendKind::Mock;
+            return g;
+        }
+        const auto it = script.find(p);
+        if (it != script.end()) return it->second;
+        GenerationResult g; g.outcome = TurnOutcome::Completed; g.stop = StopReason::ModelEog;
+        g.check = StructureCheck::NotApplicable; g.body = "done"; g.backend = BackendKind::Mock;
+        g.counters.sampled = g.counters.accepted = g.counters.emitted = 1; g.counters.body_bytes = 4;
+        return g;
+    }
+    bool record_turn(std::string_view, std::string_view, bool) override { return true; }
+    int engine_calls() { std::lock_guard<std::mutex> l(m); return calls; }
+};
+struct Legacy final : EngineBase {
+    Gate* entry = nullptr;
+    bool throws = false;
+    std::string predict_next_sequence(const std::string&) override {
+        if (entry) entry->hold();
+        if (throws) throw InferenceFailure(InferenceFailureCode::BackendError);
+        return "legacy text";
+    }
+};
+
+// ---- worker rig with the Phase A pre-start observer and a retirement record ---------------------
+struct Rig {
+    Gate acquire;
+    Gate entry;   // engine-entry barrier (barrier 2), owned here so teardown can always open it
+    std::mutex m; std::condition_variable cv; std::vector<std::uint64_t> retired;
+    Typed* typed = nullptr;
+    std::unique_ptr<W> w;
+    static void on_acquire(void* c, std::uint64_t) noexcept { static_cast<Rig*>(c)->acquire.hold(); }
+    static void on_retire(void* c, std::uint64_t id) noexcept {
+        auto* r = static_cast<Rig*>(c);
+        try { std::lock_guard<std::mutex> l(r->m); r->retired.push_back(id); r->cv.notify_all(); } catch (...) {}
+    }
+    explicit Rig(std::unique_ptr<IEngine> engine = nullptr) {
+        if (!engine) { auto t = std::make_unique<Typed>(); typed = t.get(); engine = std::move(t); }
+        else typed = dynamic_cast<Typed*>(engine.get());
+        if (typed) typed->entry = &entry;
+        WorkerTestObservers o; o.context = this; o.after_acquire = &Rig::on_acquire; o.after_retire = &Rig::on_retire;
+        w = InferenceWorkerTestAccess::make(std::move(engine), o);
+    }
+    ~Rig() { stop(); }
+    void stop() {
+        if (!w) return;
+        acquire.open();
+        entry.open();
+        w->stop_and_join(InferenceDispatchQueue::StopMode::DiscardPending);
+        w.reset();
+    }
+    bool wait_retired(std::uint64_t id) {
+        std::unique_lock<std::mutex> l(m);
+        return cv.wait_for(l, kBound, [&] { for (auto x : retired) if (x == id) return true; return false; });
+    }
+    W::Ticket submit(const std::string& p) {
+        W::SubmitOptions o; o.adaptive = true; o.intent = TaskIntent::QuickChat;
+        return w->submit(p, o);
+    }
+};
+
+bool say(bool ok, const std::string& what) { if (!ok) std::cerr << "FAILED: " << what << "\n"; return ok; }
+bool ready(const W::Ticket& t) { return t.result.wait_for(kBound) == std::future_status::ready; }
+
+// ---- Final payload reader (test-side, fixed offsets) ------------------------------------------
+std::uint32_t u32(const std::array<std::uint8_t, 80>& p, std::size_t at) {
+    return static_cast<std::uint32_t>(p[at]) | (static_cast<std::uint32_t>(p[at + 1]) << 8) |
+           (static_cast<std::uint32_t>(p[at + 2]) << 16) | (static_cast<std::uint32_t>(p[at + 3]) << 24);
+}
+std::uint64_t u64(const std::array<std::uint8_t, 80>& p, std::size_t at) {
+    std::uint64_t v = 0;
+    for (int i = 7; i >= 0; --i) v = (v << 8) | p[at + static_cast<std::size_t>(i)];
+    return v;
+}
+struct Expect {
+    int outcome, stop, check, backend;
+    std::uint32_t prompt, sampled, accepted, emitted, context, body_bytes, slices, diagnostic, flags;
+    std::string body;
+};
+bool final_is(const p1::FinalDecision& d, const Expect& e, std::uint64_t ticket, const std::string& label) {
+    if (!say(d.disposition == p1::FinalDisposition::Emit, label + ": Final emitted")) return false;
+    const auto& p = d.payload;
+    const auto digest = salix::datapacket::sha256(reinterpret_cast<const std::uint8_t*>(e.body.data()), e.body.size());
+    const bool ok = p[0] == e.outcome && p[1] == e.stop && p[2] == e.check && p[3] == e.backend &&
+                    u32(p, 4) == e.prompt && u32(p, 8) == e.sampled && u32(p, 12) == e.accepted && u32(p, 16) == e.emitted &&
+                    u32(p, 20) == e.context && u32(p, 24) == e.body_bytes && u32(p, 28) == e.slices &&
+                    u32(p, 32) == e.diagnostic && u32(p, 36) == e.flags && u64(p, 40) == ticket &&
+                    std::memcmp(&p[48], digest.data(), 32) == 0;
+    if (!ok)
+        std::cerr << label << ": got outcome " << int(p[0]) << " stop " << int(p[1]) << " check " << int(p[2]) << " backend "
+                  << int(p[3]) << " counters " << u32(p, 4) << "/" << u32(p, 8) << "/" << u32(p, 12) << "/" << u32(p, 16) << "/"
+                  << u32(p, 20) << "/" << u32(p, 24) << "/" << u32(p, 28) << " diag " << u32(p, 32) << " flags " << u32(p, 36)
+                  << " turn " << u64(p, 40) << "\n";
+    return say(ok, label + ": exact Final bytes");
+}
+bool closed(const p1::FinalDecision& d, const std::string& label) {
+    bool zero = true;
+    for (auto b : d.payload) if (b) zero = false;
+    return say(d.disposition == p1::FinalDisposition::CloseWithoutFinal && zero, label + ": closes without a Final");
+}
+
+GenerationResult typed_result(TurnOutcome o, StopReason s, StructureCheck c, const std::string& body,
+                              std::uint32_t sampled, std::uint32_t accepted, std::uint32_t emitted) {
+    GenerationResult g; g.outcome = o; g.stop = s; g.check = c; g.body = body; g.backend = BackendKind::Mock;
+    g.counters.prompt_tokens = 9; g.counters.sampled = sampled; g.counters.accepted = accepted; g.counters.emitted = emitted;
+    g.counters.context_tokens = 2048; g.counters.slices = 1; g.counters.body_bytes = static_cast<std::uint32_t>(body.size());
+    return g;
+}
+
+// Runs one scripted typed result through the real worker and returns (ticket id, settled Result).
+std::pair<std::uint64_t, W::Result> through_worker(const GenerationResult& g) {
+    Rig r;
+    r.typed->script["row"] = g;
+    const auto t = r.submit("row");
+    if (!ready(t)) return {0, W::Result{}};
+    return {t.id, t.result.get()};
+}
+
+int sel_status(CR c) {
+    switch (c) {
+    case CR::CancelRequested: return 1;
+    case CR::AlreadyRequested: return 2;
+    case CR::CancelledBeforeStart: return 3;
+    case CR::AlreadyFinished: return 4;
+    default: return 0;   // NotCancellable / UnknownRequest / WrongInstance: no CancelAck exists
+    }
+}
+std::uint8_t sel_phase(RP p) {
+    switch (p) {
+    case RP::Queued: return 1;
+    case RP::Running: return 2;
+    case RP::Finished: return 3;
+    default: return 0;
+    }
+}
+
+// =============================================================================================
+// NSH2-QA-001
+// =============================================================================================
+
+bool qa001_typed_table() {
+    bool ok = true;
+    struct Row { const char* label; GenerationResult g; bool commit; Expect e; };
+    auto row = [](const char* label, TurnOutcome o, StopReason s, StructureCheck c, const std::string& body, std::uint32_t sm,
+                  std::uint32_t ac, std::uint32_t em, DiagnosticCode d, bool commit, std::uint32_t flags) {
+        Row r{label, typed_result(o, s, c, body, sm, ac, em), commit, {}};
+        r.g.diagnostic = d; r.g.history_committed = commit;
+        const std::uint32_t slices = o == TurnOutcome::Refused ? 0 : 1;   // a refusal ran no slice
+        r.g.counters.slices = slices;
+        r.e = Expect{static_cast<int>(o), static_cast<int>(s), static_cast<int>(c), 4, 9, sm, ac, em, 2048,
+                     static_cast<std::uint32_t>(body.size()), slices, static_cast<std::uint32_t>(d), flags, body};
+        return r;
+    };
+    using TO = TurnOutcome; using SR = StopReason; using SC = StructureCheck; using DC = DiagnosticCode;
+    const std::vector<Row> legal = {
+        row("Completed EOG/NotApplicable", TO::Completed, SR::ModelEog, SC::NotApplicable, "hello", 2, 1, 1, DC::None, false, 0),
+        row("Completed ConfiguredStop/Passed, committed", TO::Completed, SR::ConfiguredStop, SC::Passed, "int main(){}", 6, 5, 5, DC::None, true, 2),
+        row("Partial EOG/Incomplete, committed", TO::Partial, SR::ModelEog, SC::Incomplete, "int main(){", 5, 4, 4, DC::None, true, 2),
+        row("Partial EOG/Invalid (REF-2)", TO::Partial, SR::ModelEog, SC::Invalid, "{]", 3, 2, 2, DC::None, false, 0),
+        row("Partial TotalTokens", TO::Partial, SR::TotalTokens, SC::NotApplicable, "long answer", 8, 8, 8, DC::None, true, 2),
+        row("Partial DecodeError", TO::Partial, SR::DecodeError, SC::NotApplicable, "pre", 3, 3, 3, DC::None, false, 0),
+        row("Failed InvalidOutput, discarded body, real counters", TO::Failed, SR::InvalidOutput, SC::NotRun, "", 3, 3, 2, DC::UnsafeLiteral, false, 0),
+        row("Failed EOG empty", TO::Failed, SR::ModelEog, SC::NotRun, "", 1, 0, 0, DC::EmptyOutput, false, 0),
+        row("Refused typed after admission", TO::Refused, SR::AdmissionRefused, SC::NotRun, "", 0, 0, 0, DC::ModelDoesNotFit, false, 0),
+    };
+    for (const auto& r : legal) {
+        const auto [id, res] = through_worker(r.g);
+        ok = say(id != 0 && res.origin == Origin::TypedEngine && res.cancel_recorded == false, std::string(r.label) + ": worker facts") && ok;
+        ok = final_is(p1::encode_final(res, id, true), r.e, id, r.label) && ok;
+    }
+    // A typed refusal keeps a true recorded cancel (DOT): cancel at engine entry, engine refuses.
+    {
+        Rig rig; Gate& entry = rig.entry;
+        auto g = typed_result(TurnOutcome::Refused, StopReason::AdmissionRefused, StructureCheck::NotRun, "", 0, 0, 0);
+        g.diagnostic = DiagnosticCode::ResourceUnknown; g.counters.slices = 0; rig.typed->script["refuse"] = g;
+        entry.arm();
+        const auto t = rig.submit("refuse");
+        ok = say(entry.wait_reached(), "refusal: engine entered") && ok;
+        ok = say(rig.w->cancel(t) == CR::CancelRequested, "refusal: cancel recorded") && ok;
+        entry.release();
+        ok = say(ready(t), "refusal settles") && ok;
+        const auto res = t.result.get();
+        ok = final_is(p1::encode_final(res, t.id, true), Expect{3, 13, 2, 4, 9, 0, 0, 0, 2048, 0, 0, 5, 1, ""}, t.id,
+                      "Refused with recorded cancel") && ok;
+        ok = say(entry.clean(), "refusal barrier clean") && ok;
+    }
+    // Typed Cancelled from the engine: prefix kept, flag recorded, never committed.
+    {
+        Rig rig; Gate& entry = rig.entry;
+        entry.arm();
+        const auto t = rig.submit("obey:par");
+        ok = say(entry.wait_reached(), "typed cancel: engine entered") && ok;
+        ok = say(rig.w->cancel(t) == CR::CancelRequested, "typed cancel: flag installed") && ok;
+        entry.release();
+        ok = say(ready(t), "typed cancel settles") && ok;
+        const auto res = t.result.get();
+        ok = final_is(p1::encode_final(res, t.id, true), Expect{5, 8, 1, 4, 0, 3, 3, 3, 0, 3, 0, 0, 1, "par"}, t.id,
+                      "typed Cancelled with prefix") && ok;
+    }
+    // Illegal tuples and domains close without a Final.
+    struct Bad { const char* label; GenerationResult g; bool scripted; };
+    auto bad = [](const char* label, GenerationResult g, bool scripted = true) { return Bad{label, std::move(g), scripted}; };
+    auto completed = typed_result(TurnOutcome::Completed, StopReason::ModelEog, StructureCheck::NotApplicable, "ok", 1, 1, 1);
+    auto c_invalid = completed; c_invalid.check = StructureCheck::Invalid;
+    auto p_legacy = typed_result(TurnOutcome::Partial, StopReason::UnknownLegacy, StructureCheck::NotApplicable, "x", 1, 1, 1);
+    auto f_body = typed_result(TurnOutcome::Failed, StopReason::Deadline, StructureCheck::NotRun, "leak", 1, 1, 1);
+    auto r_decode = typed_result(TurnOutcome::Refused, StopReason::AdmissionRefused, StructureCheck::NotRun, "", 1, 0, 0);
+    r_decode.diagnostic = DiagnosticCode::ModelDoesNotFit; r_decode.counters.slices = 0;
+    auto r_nodiag = typed_result(TurnOutcome::Refused, StopReason::AdmissionRefused, StructureCheck::NotRun, "", 0, 0, 0);
+    r_nodiag.counters.slices = 0;
+    auto c_utf8 = completed; c_utf8.body = std::string("\xC3\x28", 2); c_utf8.counters.body_bytes = 2;
+    auto c_big = completed; c_big.body.assign(16385, 'a'); c_big.counters.body_bytes = 16385;
+    auto c_cap = completed; c_cap.body.assign(16384, 'a'); c_cap.counters.body_bytes = 16384;
+    auto c_diag = completed; c_diag.diagnostic = DiagnosticCode::ResourceUnknown;
+    auto c_unrecorded = typed_result(TurnOutcome::Cancelled, StopReason::Cancelled, StructureCheck::NotRun, "", 0, 0, 0);
+    auto c_committed = typed_result(TurnOutcome::Cancelled, StopReason::Cancelled, StructureCheck::NotRun, "", 0, 0, 0);
+    const std::vector<Bad> illegal = {
+        bad("Completed with check Invalid", c_invalid), bad("Partial with UnknownLegacy stop", p_legacy),
+        bad("Failed carrying a body", f_body), bad("Refused with decode activity", r_decode),
+        bad("Refused without a diagnostic", r_nodiag), bad("body not UTF-8", c_utf8), bad("body over 16,384", c_big),
+        bad("Completed with a diagnostic", c_diag), bad("Mock backend outside scripted tests", completed, false),
+        bad("Cancelled without a recorded cancel", c_unrecorded),
+    };
+    for (const auto& b : illegal) {
+        const auto [id, res] = through_worker(b.g);
+        ok = closed(p1::encode_final(res, id, b.scripted), b.label) && ok;
+    }
+    {
+        const auto [id, res] = through_worker(c_cap);
+        ok = say(p1::encode_final(res, id, true).disposition == p1::FinalDisposition::Emit, "body exactly 16,384 is emitted") && ok;
+        ok = closed(p1::encode_final(res, 0, true), "ticket 0 is not a worker Final") && ok;
+    }
+    (void) c_committed;
+    return ok;
+}
+
+bool qa001_normalised_shapes() {
+    bool ok = true;
+    // Pre-start cancel (Phase A window).
+    {
+        Rig r; r.acquire.arm();
+        const auto a = r.submit("obey:");
+        ok = say(r.acquire.wait_reached(), "A at barrier 1") && ok;
+        ok = say(r.w->cancel(a) == CR::CancelRequested, "pre-start cancel") && ok;
+        r.acquire.release();
+        ok = say(ready(a), "A settles") && ok;
+        const auto res = a.result.get();
+        ok = say(res.origin == Origin::CancelledBeforeEngine && res.cancel_recorded == true && r.typed->engine_calls() == 0,
+                 "pre-start origin, recorded flag, zero engine calls") && ok;
+        ok = final_is(p1::encode_final(res, a.id, false), Expect{5, 8, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 1, ""}, a.id,
+                      "normalised pre-start Cancelled") && ok;
+    }
+    // Queue removal before pickup: same honest tuple, its own ticket.
+    {
+        Rig r; r.acquire.arm();
+        const auto a = r.submit("hold");
+        ok = say(r.acquire.wait_reached(), "A at barrier 1") && ok;
+        const auto b = r.submit("queued");
+        ok = say(r.w->cancel(b) == CR::CancelledBeforeStart, "B removed from the queue") && ok;
+        const auto res = b.result.get();
+        ok = say(res.origin == Origin::CancelledBeforeEngine && res.cancel_recorded == true, "queue-removal facts") && ok;
+        ok = final_is(p1::encode_final(res, b.id, false), Expect{5, 8, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 1, ""}, b.id,
+                      "normalised queue-removal Cancelled") && ok;
+        r.acquire.release();
+        ok = say(ready(a), "A completes") && ok;
+    }
+    // Typed-engine exceptions: counters unavailable, history unknown; text never crosses.
+    for (const char* p : {"throw:failure", "throw:runtime"}) {
+        Rig r;
+        const auto t = r.submit(p);
+        ok = say(ready(t), std::string(p) + " settles") && ok;
+        const auto res = t.result.get();
+        ok = say(res.origin == Origin::EngineException && res.cancel_recorded == false && res.text.empty(),
+                 std::string(p) + ": exception facts") && ok;
+        ok = final_is(p1::encode_final(res, t.id, false), Expect{4, 10, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 12, ""}, t.id,
+                      std::string(p) + ": normalised exception Failed") && ok;
+    }
+    // Exception after a recorded cancel keeps bit 0.
+    {
+        Rig r; Gate& entry = r.entry; entry.arm();
+        const auto t = r.submit("throw:failure");
+        ok = say(entry.wait_reached(), "engine entered") && ok;
+        ok = say(r.w->cancel(t) == CR::CancelRequested, "cancel recorded") && ok;
+        entry.release();
+        ok = say(ready(t), "settles") && ok;
+        ok = final_is(p1::encode_final(t.result.get(), t.id, false), Expect{4, 10, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 13, ""}, t.id,
+                      "exception with recorded cancel") && ok;
+    }
+    // Inert shape mismatches never borrow a normalised tuple.
+    {
+        W::Result r; r.code = W::ResultCode::Cancelled; r.origin = Origin::CancelledBeforeEngine; r.cancel_recorded = false;
+        ok = closed(p1::encode_final(r, 7, false), "pre-engine Cancelled without a recorded cancel") && ok;
+        W::Result x; x.code = W::ResultCode::Failed; x.origin = Origin::EngineException; x.cancel_recorded = false; x.has_typed = true;
+        ok = closed(p1::encode_final(x, 7, false), "exception origin with a typed payload") && ok;
+        W::Result y; y.code = W::ResultCode::Completed; y.origin = Origin::EngineException; y.cancel_recorded = false;
+        ok = closed(p1::encode_final(y, 7, false), "exception origin with a non-Failed code") && ok;
+    }
+    return ok;
+}
+
+bool qa001_fail_closed_origin() {
+    bool ok = true;
+    // Legacy engine: success and exception both close; the typed exception emits (witness W2).
+    {
+        auto e = std::make_unique<Legacy>();
+        W w(std::move(e), 4, 1024);
+        W::SubmitOptions o; o.adaptive = true; o.intent = TaskIntent::QuickChat;
+        const auto t = w.submit("x", o);
+        ok = say(ready(t), "legacy settles") && ok;
+        const auto res = t.result.get();
+        ok = say(res.origin == Origin::UnsupportedLegacy && res.cancel_recorded == false, "legacy origin") && ok;
+        ok = closed(p1::encode_final(res, t.id, false), "legacy engine success") && ok;
+        w.stop_and_join(InferenceDispatchQueue::StopMode::DiscardPending);
+    }
+    {
+        auto e = std::make_unique<Legacy>(); e->throws = true;
+        W w(std::move(e), 4, 1024);
+        W::SubmitOptions o; o.adaptive = true; o.intent = TaskIntent::QuickChat;
+        const auto t = w.submit("x", o);
+        ok = say(ready(t), "legacy exception settles") && ok;
+        const auto res = t.result.get();
+        ok = say(res.origin == Origin::UnsupportedLegacy, "legacy exception is not EngineException") && ok;
+        ok = closed(p1::encode_final(res, t.id, false), "legacy engine exception") && ok;
+        w.stop_and_join(InferenceDispatchQueue::StopMode::DiscardPending);
+    }
+    // Worker shutdown settles a queued request: WorkerShutdown, no Final. Forced order: A held at
+    // barrier 1, B queued, stop requested (pending discarded), then A released.
+    {
+        Rig r; r.acquire.arm();
+        const auto a = r.submit("hold");
+        ok = say(r.acquire.wait_reached(), "A at barrier 1") && ok;
+        const auto b = r.submit("queued");
+        ok = say(r.w->request_stop(InferenceDispatchQueue::StopMode::DiscardPending) == 1, "B discarded by stop") && ok;
+        r.acquire.release();
+        r.stop();
+        ok = say(b.result.wait_for(std::chrono::seconds(0)) == std::future_status::ready, "B settled at shutdown") && ok;
+        const auto res = b.result.get();
+        ok = say(res.origin == Origin::WorkerShutdown && res.cancel_recorded == false && res.code == W::ResultCode::Cancelled,
+                 "shutdown facts: not a requested cancel") && ok;
+        ok = closed(p1::encode_final(res, b.id, false), "worker shutdown settlement") && ok;
+        const auto ra = a.result.get();
+        ok = say(ra.origin == Origin::TypedEngine, "A itself completed normally") && ok;
+    }
+    // Record job (typed engine): not a Profile 1 turn.
+    {
+        Rig r;
+        const auto t = r.w->submit_record("u", "a", false);
+        ok = say(ready(t), "record settles") && ok;
+        const auto res = t.result.get();
+        ok = say(res.origin == Origin::UnsupportedLegacy, "record origin") && ok;
+        ok = closed(p1::encode_final(res, t.id, false), "record job") && ok;
+    }
+    // Default/unknown and missing flag.
+    {
+        W::Result r;
+        ok = closed(p1::encode_final(r, 3, true), "origin Unknown") && ok;
+        const auto [id, good] = through_worker(typed_result(TurnOutcome::Completed, StopReason::ModelEog, StructureCheck::NotApplicable, "ok", 1, 1, 1));
+        auto noflag = good; noflag.cancel_recorded.reset();
+        ok = closed(p1::encode_final(noflag, id, true), "missing recorded flag") && ok;
+        auto mismatch = good; mismatch.code = W::ResultCode::Failed;
+        ok = closed(p1::encode_final(mismatch, id, true), "legacy code disagrees with typed outcome") && ok;
+    }
+    // NotCancellable on a running legacy job: an adapter fault for a stored cancellable ticket
+    // (no CancelAck status exists for it), and its result has no Profile 1 Final either.
+    {
+        Gate entry; auto e = std::make_unique<Legacy>(); e->entry = &entry;
+        W w(std::move(e), 4, 1024);
+        W::SubmitOptions o; o.adaptive = true; o.intent = TaskIntent::QuickChat;
+        entry.arm();
+        const auto t = w.submit("x", o);
+        ok = say(entry.wait_reached(), "legacy job running") && ok;
+        const auto obs = w.cancel_observe(t.instance, t.id);
+        ok = say(obs.result == CR::NotCancellable && obs.phase == RP::Running, "NotCancellable observed while Running") && ok;
+        ok = say(sel_status(obs.result) == 0, "NotCancellable maps to no CancelAck status (fault)") && ok;
+        entry.release();
+        ok = say(ready(t), "legacy settles") && ok;
+        ok = closed(p1::encode_final(t.result.get(), t.id, false), "non-cancellable legacy job") && ok;
+        w.stop_and_join(InferenceDispatchQueue::StopMode::DiscardPending);
+    }
+    return ok;
+}
+
+bool qa001_atomic_cancel_pairs() {
+    bool ok = true;
+    // Exhaustive pair table: exactly the six legal pairs.
+    int legal = 0;
+    for (std::uint16_t s = 0; s <= 8; ++s)
+        for (std::uint8_t ph = 0; ph <= 4; ++ph)
+            if (p1::cancel_ack_pair_valid(s, ph)) ++legal;
+    ok = say(legal == 6 && p1::cancel_ack_pair_valid(1, 1) && p1::cancel_ack_pair_valid(1, 2) && p1::cancel_ack_pair_valid(2, 1) &&
+             p1::cancel_ack_pair_valid(2, 2) && p1::cancel_ack_pair_valid(3, 3) && p1::cancel_ack_pair_valid(4, 3) &&
+             !p1::cancel_ack_pair_valid(1, 3) && !p1::cancel_ack_pair_valid(3, 1) && !p1::cancel_ack_pair_valid(5, 3),
+             "pair table: exactly six legal pairs") && ok;
+    Rig r; Gate& entry = r.entry;
+    // Queued removal: (3, Finished).
+    r.acquire.arm();
+    const auto a = r.submit("obey:");
+    ok = say(r.acquire.wait_reached(), "A at barrier 1") && ok;
+    const auto b = r.submit("queued");
+    const auto ob = r.w->cancel_observe(b.instance, b.id);
+    ok = say(ob.result == CR::CancelledBeforeStart && ob.phase == RP::Finished &&
+             p1::cancel_ack_pair_valid(static_cast<std::uint16_t>(sel_status(ob.result)), sel_phase(ob.phase)), "queued removal (3,3)") && ok;
+    // Pre-start window: (1, Queued) then (2, Queued) -- witness W3 now legal from one observation.
+    const auto o1 = r.w->cancel_observe(a.instance, a.id);
+    const auto o2 = r.w->cancel_observe(a.instance, a.id);
+    ok = say(o1.result == CR::CancelRequested && o1.phase == RP::Queued && p1::cancel_ack_pair_valid(1, sel_phase(o1.phase)),
+             "pre-start (1,1)") && ok;
+    ok = say(o2.result == CR::AlreadyRequested && o2.phase == RP::Queued && p1::cancel_ack_pair_valid(2, sel_phase(o2.phase)),
+             "repeat before start (2,1)") && ok;
+    r.acquire.release();
+    ok = say(ready(a), "A settles") && ok;
+    // After settlement: (4, Finished).
+    const auto o3 = r.w->cancel_observe(a.instance, a.id);
+    ok = say(o3.result == CR::AlreadyFinished && o3.phase == RP::Finished && p1::cancel_ack_pair_valid(4, 3), "after settlement (4,3)") && ok;
+    // Running: (1, Running) then (2, Running).
+    entry.arm();
+    const auto c = r.submit("obey:");
+    ok = say(entry.wait_reached(), "C at engine entry") && ok;
+    const auto o4 = r.w->cancel_observe(c.instance, c.id);
+    const auto o5 = r.w->cancel_observe(c.instance, c.id);
+    ok = say(o4.result == CR::CancelRequested && o4.phase == RP::Running && p1::cancel_ack_pair_valid(1, 2), "running (1,2)") && ok;
+    ok = say(o5.result == CR::AlreadyRequested && o5.phase == RP::Running && p1::cancel_ack_pair_valid(2, 2), "repeat running (2,2)") && ok;
+    entry.release();
+    ok = say(ready(c), "C settles") && ok;
+    // No-ACK results carry phase Unknown; legacy cancel() equals cancel_observe().result.
+    const auto u = r.w->cancel_observe(r.w->instance(), 999);
+    const auto wi = r.w->cancel_observe(r.w->instance() + 1, a.id);
+    ok = say(u.result == CR::UnknownRequest && u.phase == RP::Unknown && wi.result == CR::WrongInstance && wi.phase == RP::Unknown,
+             "unknown / wrong instance carry no phase") && ok;
+    ok = say(r.w->cancel(a) == CR::AlreadyFinished && r.w->cancel(r.w->instance(), 999) == CR::UnknownRequest, "legacy cancel() unchanged") && ok;
+    ok = say(entry.clean() && r.acquire.clean(), "barriers clean") && ok;
+    return ok;
+}
+
+bool qa001_staged_compat() {
+    namespace v2 = nanshe::transport::v2;
+    bool ok = true;
+    // The staged codec keeps its own rules: type 7 with an empty payload decodes, type 8 does not.
+    auto header = [](std::uint16_t type, std::uint32_t len) {
+        std::array<std::uint8_t, 24> h{};
+        h[0] = 'N'; h[1] = 'S'; h[2] = 'H'; h[3] = '2'; h[4] = 2; h[6] = static_cast<std::uint8_t>(type);
+        for (int i = 0; i < 4; ++i) h[8 + static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(len >> (8 * i));
+        h[12] = 2;
+        return h;
+    };
+    v2::Header out;
+    const auto h7 = header(7, 0), h8 = header(8, 48);
+    ok = say(v2::decode_header(h7.data(), h7.size(), out) == v2::Status::Ok && out.type == v2::Type::Cancel, "staged: type 7 decodes") && ok;
+    ok = say(v2::decode_header(h8.data(), h8.size(), out) != v2::Status::Ok, "staged: type 8 rejected (expected staged behaviour)") && ok;
+    // Field layout parity: with flags 0 the Profile 1 bytes equal the staged encoder's bytes.
+    const auto g = typed_result(TurnOutcome::Completed, StopReason::ModelEog, StructureCheck::NotApplicable, "hello", 2, 1, 1);
+    const auto [id, res] = through_worker(g);
+    const auto d = p1::encode_final(res, id, true);
+    std::array<std::uint8_t, 80> staged{};
+    v2::encode_final(v2::final_from_result(res.typed, id), staged);
+    ok = say(d.disposition == p1::FinalDisposition::Emit && d.payload == staged, "layout parity with the staged Final when flags are 0") && ok;
+    // A Profile 1 Final with flags is not a staged Final: the staged validator rejects it.
+    const auto [id2, res2] = [] {
+        auto c = typed_result(TurnOutcome::Completed, StopReason::ModelEog, StructureCheck::NotApplicable, "hi", 1, 1, 1);
+        c.history_committed = true;
+        return through_worker(c);
+    }();
+    const auto d2 = p1::encode_final(res2, id2, true);
+    v2::Final f2;
+    ok = say(d2.disposition == p1::FinalDisposition::Emit && v2::decode_final(d2.payload.data(), d2.payload.size(), f2) == v2::Status::BadFinal,
+             "staged decoder refuses a flagged Profile 1 Final") && ok;
+    ok = say(v2::KnownFeatures == 0x3, "staged feature set unchanged (bit 4 unknown to it)") && ok;
+    return ok;
+}
+
+bool qa001_worker_terminal_truth() {
+    bool ok = true;
+    // Witness W1: completion wins after a recorded cancel vs no cancel; payloads now differ.
+    W::Result with_cancel, without;
+    std::uint64_t id1 = 0, id2 = 0;
+    {
+        Rig r; Gate& entry = r.entry; entry.arm();
+        const auto t = r.submit("x");
+        ok = say(entry.wait_reached(), "engine entered") && ok;
+        ok = say(r.w->cancel(t) == CR::CancelRequested, "cancel recorded") && ok;
+        entry.release();
+        ok = say(ready(t), "settles") && ok;
+        with_cancel = t.result.get(); id1 = t.id;
+    }
+    {
+        Rig r;
+        const auto t = r.submit("x");
+        ok = say(ready(t), "settles") && ok;
+        without = t.result.get(); id2 = t.id;
+    }
+    ok = say(with_cancel.origin == Origin::TypedEngine && without.origin == Origin::TypedEngine &&
+             with_cancel.cancel_recorded == true && without.cancel_recorded == false, "payload carries the recorded flag") && ok;
+    const auto f1 = p1::encode_final(with_cancel, id1, true), f2 = p1::encode_final(without, id2, true);
+    ok = say(f1.disposition == p1::FinalDisposition::Emit && f2.disposition == p1::FinalDisposition::Emit &&
+             u32(f1.payload, 36) == 1 && u32(f2.payload, 36) == 0, "Final bit 0 follows the payload, not status()") && ok;
+    // Every exit path sets origin and a known recorded flag.
+    {
+        Rig r; r.acquire.arm();
+        const auto pre = r.submit("obey:");
+        ok = say(r.acquire.wait_reached(), "pre at barrier") && ok;
+        (void) r.w->cancel(pre);
+        const auto queued = r.submit("q1");
+        (void) r.w->cancel(queued);
+        r.acquire.release();
+        const auto typed = r.submit("x");
+        const auto thrown = r.submit("throw:failure");
+        const auto record = r.w->submit_record("u", "a", false);
+        ok = say(ready(typed) && ready(thrown) && ready(record), "earlier jobs settled before arming") && ok;
+        r.acquire.arm();
+        const auto hold = r.submit("hold");
+        ok = say(r.acquire.wait_reached(), "hold at barrier") && ok;
+        const auto shut = r.submit("q2");
+        (void) r.w->request_stop(InferenceDispatchQueue::StopMode::DiscardPending);
+        r.acquire.release();
+        r.stop();
+        const std::vector<std::pair<const char*, const W::Ticket*>> all = {{"pre-start", &pre}, {"queued", &queued}, {"typed", &typed},
+            {"exception", &thrown}, {"record", &record}, {"hold", &hold}, {"shutdown", &shut}};
+        for (const auto& [label, t] : all) {
+            const auto res = t->result.get();
+            ok = say(res.origin != Origin::Unknown && res.cancel_recorded.has_value(), std::string(label) + ": origin and flag set") && ok;
+        }
+    }
+    // The payload does not depend on the 64-entry status ring: evict it and re-encode.
+    {
+        Rig r;
+        const auto first = r.submit("x");
+        ok = say(ready(first), "first settles") && ok;
+        for (int i = 0; i < 70; ++i) { const auto t = r.submit("x"); ok = say(ready(t), "filler settles") && ok; }
+        ok = say(!r.w->status(first).outcome_retained, "status ring evicted the first request") && ok;
+        ok = say(p1::encode_final(first.result.get(), first.id, true).disposition == p1::FinalDisposition::Emit,
+                 "Final still encodable from the immutable payload") && ok;
+    }
+    return ok;
+}
+
+using Fn = std::function<bool()>;
+struct Case { const char* name; Fn fn; };
+std::vector<Case> cases() {
+    return {
+        {"qa001.typed_table", qa001_typed_table},
+        {"qa001.normalised_shapes", qa001_normalised_shapes},
+        {"qa001.fail_closed_origin", qa001_fail_closed_origin},
+        {"qa001.atomic_cancel_pairs", qa001_atomic_cancel_pairs},
+        {"qa001.staged_compat", qa001_staged_compat},
+        {"qa001.worker_terminal_truth", qa001_worker_terminal_truth},
+    };
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    const auto all = cases();
+    int failed = 0, ran = 0;
+    for (const auto& c : all) {
+        if (argc == 2 && std::string(argv[1]) != c.name) continue;
+        ++ran;
+        const bool ok = c.fn();
+        std::cout << (ok ? "PASS " : "FAIL ") << c.name << "\n";
+        if (!ok) ++failed;
+    }
+    if (ran == 0) { std::cerr << "unknown case\n"; return 2; }
+    return failed ? 1 : 0;
+}

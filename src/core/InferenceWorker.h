@@ -58,6 +58,16 @@ class InferenceWorker final {
     friend class InferenceWorkerTestAccess;   // declared for tests only; never defined in product code
 public:
     enum class ResultCode { Completed, Failed, Cancelled };
+    // Which worker path settled a request (NSH2-QA-001). Written in the same critical section
+    // as the terminal record and before the promise is made ready, on every exit path.
+    enum class SettlementOrigin : std::uint8_t {
+        Unknown,                // never set by the worker: a consumer must treat it as a fault
+        TypedEngine,            // a typed engine returned its own GenerationResult
+        CancelledBeforeEngine,  // cancelled before any engine call (queue removal or pre-start)
+        EngineException,        // a typed engine turn ended by an exception (no typed result)
+        WorkerShutdown,         // settled by worker shutdown, not by a request outcome
+        UnsupportedLegacy,      // no typed turn: legacy engine, record job or legacy stage refusal
+    };
     struct Result {
         ResultCode code = ResultCode::Failed;
         std::string text;
@@ -67,6 +77,11 @@ public:
         // Partial (e.g. token budget) result is Completed here with typed.outcome == Partial.
         bool has_typed = false;
         GenerationResult typed{};
+        // Settlement facts (NSH2-QA-001), part of the immutable payload. `cancel_recorded` is
+        // the worker's own record of whether a cancel was accepted for this request; it is
+        // always set by the worker (a known false is not absence).
+        SettlementOrigin origin = SettlementOrigin::Unknown;
+        std::optional<bool> cancel_recorded{};
     };
     struct Ticket {
         InferenceDispatchQueue::SubmitStatus status =
@@ -85,6 +100,11 @@ public:
         NotCancellable,        // running work the engine cannot observe (record job, legacy engine)
         UnknownRequest,        // id 0, or never issued by this worker instance
         WrongInstance,         // issued by another (earlier) worker instance: stale identity
+    };
+    // One observation: the cancel decision and the request phase seen under the same lock.
+    struct CancelObservation {
+        CancelResult result = CancelResult::UnknownRequest;
+        RequestPhase phase = RequestPhase::Unknown;
     };
     struct RequestStatus {
         RequestPhase phase = RequestPhase::Unknown;
@@ -127,6 +147,10 @@ public:
     // any thread, including a worker callback (pressure hook). Idempotent.
     CancelResult cancel(std::uint64_t instance, std::uint64_t id);
     CancelResult cancel(const Ticket& ticket) { return cancel(ticket.instance, ticket.id); }
+    // As cancel(), and also returns the phase observed in the same critical section: Finished
+    // for CancelledBeforeStart/AlreadyFinished, otherwise the slot's phase (Queued until the
+    // worker records Running, even after the queue has handed the job over).
+    CancelObservation cancel_observe(std::uint64_t instance, std::uint64_t id);
     RequestStatus status(std::uint64_t instance, std::uint64_t id) const;
     RequestStatus status(const Ticket& ticket) const { return status(ticket.instance, ticket.id); }
     // Unpredictable, nonzero and fixed for this worker's lifetime (not a security token).
@@ -143,6 +167,7 @@ public:
     bool is_closed() const;
 
 private:
+    CancelObservation cancel_locked(std::uint64_t instance, std::uint64_t id);   // caller holds mutex_
     InferenceWorker(std::unique_ptr<IEngine> engine, std::size_t max_pending,
                     std::size_t max_prompt_bytes, const WorkerTestObservers& observers);
     struct Slot {
