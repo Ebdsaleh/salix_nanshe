@@ -11,6 +11,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <iomanip>
 #include <cstddef>
@@ -140,6 +141,10 @@ struct Llama_Engine::Pimpl {
     std::uint32_t threads = 4;
     nanshe::core::GenerationResult last_result{};
     bool has_last_result = false;
+    // Residency identity (NANSHE-INTERRUPTIBLE-INFERENCE-M01); readable from any thread.
+    std::atomic<std::uint64_t> load_serial{0};
+    std::atomic<std::uint64_t> unload_count{0};
+    std::atomic<const void*> resident{nullptr};
 };
 
 Llama_Engine::Llama_Engine() : pimpl(std::make_unique<Pimpl>()) {
@@ -264,6 +269,8 @@ bool Llama_Engine::load_model_asset(const std::string& asset_path) {
         pimpl->cpu_fallback_used = requested > 0 && !attempt_gpu;
         pimpl->load_status = pimpl->cpu_fallback_used
             ? "cpu_fallback_gpu_unavailable" : (attempt_gpu ? "gpu_requested_loaded" : "cpu_loaded");
+        pimpl->resident.store(pimpl->model);
+        pimpl->load_serial.fetch_add(1);
         return true;
     }
     if (attempt_gpu && pimpl->gpu_policy.allow_cpu_fallback && try_load(0)) {
@@ -274,6 +281,8 @@ bool Llama_Engine::load_model_asset(const std::string& asset_path) {
         }
         pimpl->cpu_fallback_used = true;
         pimpl->load_status = "cpu_fallback_after_gpu_load_failure";
+        pimpl->resident.store(pimpl->model);
+        pimpl->load_serial.fetch_add(1);
         return true;
     }
     pimpl->load_status = attempt_gpu ? "gpu_model_or_context_load_failed"
@@ -281,7 +290,21 @@ bool Llama_Engine::load_model_asset(const std::string& asset_path) {
     return false;
 }
 
+nanshe::core::ModelResidency Llama_Engine::residency() const noexcept {
+    nanshe::core::ModelResidency r;
+    r.reported = true;
+    r.model = pimpl->resident.load();
+    r.loaded = r.model != nullptr;
+    r.load_serial = pimpl->load_serial.load();
+    r.unload_count = pimpl->unload_count.load();
+    return r;
+}
+
 void Llama_Engine::unload_model_asset() {
+    if (pimpl->model) {
+        pimpl->resident.store(nullptr);
+        pimpl->unload_count.fetch_add(1);
+    }
     if (pimpl->context) {
         llama_free(pimpl->context);
         pimpl->context = nullptr;
@@ -438,20 +461,56 @@ EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnReq
     };
     if (!batch.valid()) return failed("Error: Cannot allocate decode batch.");
 
-    for (std::size_t offset = 0; offset < tokens.size();) {
-        const auto take = std::min<std::size_t>(
-            BatchTokens, tokens.size() - offset);
-        for (std::size_t i = 0; i < take; ++i) {
-            const auto index = offset + i;
-            batch.value.token[i] = tokens[index];
-            batch.value.pos[i] = static_cast<llama_pos>(index);
-            batch.value.n_seq_id[i] = 1;
-            batch.value.seq_id[i][0] = 0;
-            batch.value.logits[i] = (index + 1 == tokens.size()) ? 1 : 0;
+    // Cancellation during prefill (NANSHE-INTERRUPTIBLE-INFERENCE-M01). On ERIDU CPU a long
+    // prompt takes 20-26 s to prefill, before the first token boundary. Each 512-token batch
+    // is a checkpoint, and llama.cpp's abort callback lets the CPU backend stop inside a batch.
+    // The KV state left by an aborted batch is cleared at the start of the next request.
+    auto cancelled = [&]() {
+        EngineTurn t;
+        t.result.outcome = TurnOutcome::Cancelled;
+        t.result.stop = StopReason::Cancelled;
+        t.result.check = StructureCheck::NotRun;
+        t.result.intent = request.intent;
+        t.result.backend = backend;
+        t.result.counters.prompt_tokens = static_cast<std::uint32_t>(count);
+        t.result.counters.context_tokens = n_ctx;
+        t.result.timings.prefill_ms = clock.now_ms() - started;
+        t.result.plan = describe_plan(plan);
+        return record(std::move(t));
+    };
+    struct AbortGuard {
+        llama_context* ctx;
+        AbortGuard(llama_context* c, const std::atomic<bool>* flag) : ctx(c) {
+            if (flag)
+                llama_set_abort_callback(ctx, [](void* data) { return static_cast<const std::atomic<bool>*>(data)->load(); },
+                                         const_cast<std::atomic<bool>*>(flag));
         }
-        batch.value.n_tokens = static_cast<int32_t>(take);
-        if (llama_decode(pimpl->context, batch.value) != 0) return failed("Error: Cannot decode prompt.");
-        offset += take;
+        ~AbortGuard() { llama_set_abort_callback(ctx, nullptr, nullptr); }
+        AbortGuard(const AbortGuard&) = delete;
+        AbortGuard& operator=(const AbortGuard&) = delete;
+    };
+    {   // the abort callback covers prefill only; generation stops at token boundaries
+        const AbortGuard abort_guard(pimpl->context, request.cancel);
+        for (std::size_t offset = 0; offset < tokens.size();) {
+            if (request.cancel && request.cancel->load()) return cancelled();
+            const auto take = std::min<std::size_t>(
+                BatchTokens, tokens.size() - offset);
+            for (std::size_t i = 0; i < take; ++i) {
+                const auto index = offset + i;
+                batch.value.token[i] = tokens[index];
+                batch.value.pos[i] = static_cast<llama_pos>(index);
+                batch.value.n_seq_id[i] = 1;
+                batch.value.seq_id[i][0] = 0;
+                batch.value.logits[i] = (index + 1 == tokens.size()) ? 1 : 0;
+            }
+            batch.value.n_tokens = static_cast<int32_t>(take);
+            const int32_t decoded = llama_decode(pimpl->context, batch.value);
+            if (decoded != 0) {
+                if (request.cancel && request.cancel->load()) return cancelled();   // aborted (2) on request
+                return failed("Error: Cannot decode prompt.");
+            }
+            offset += take;
+        }
     }
     const std::uint64_t prefill_done = clock.now_ms();
 

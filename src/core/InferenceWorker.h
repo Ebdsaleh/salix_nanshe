@@ -5,12 +5,14 @@
 #include <core/InferenceFailure.h>
 #include <core/InferenceDispatchQueue.h>
 #include <core/GenerationOutcome.h>
+#include <core/ITypedEngine.h>
 #include <atomic>
 #include <functional>
 #include <optional>
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <future>
 #include <map>
 #include <memory>
@@ -24,7 +26,15 @@ namespace nanshe::core {
 // Model-independent worker lifecycle; accepts a uniquely owned IEngine.
 // There is exactly one decode thread and at most one in-flight call.
 // The owner must not call stop_and_join() from a worker callback.
-// Active model computation is NOT cancellable; joining may block indefinitely.
+// Active computation of a typed engine is cooperatively cancellable per request (cancel());
+// a legacy IEngine call is not, and joining may then block until it returns.
+//
+// Request-scoped cancellation (NANSHE-INTERRUPTIBLE-INFERENCE-M01). Every accepted request
+// has its own cancellation flag and state, identified by (instance(), id). cancel() never
+// affects another request, never unloads or reloads the model, and never stops the worker.
+// CancelRequested only means the flag is installed: the terminal outcome is whatever the
+// request's result (and status()) finally report: Cancelled, or Completed/Partial/Failed if
+// the request finished before it observed the flag.
 class InferenceWorker final {
 public:
     enum class ResultCode { Completed, Failed, Cancelled };
@@ -43,7 +53,26 @@ public:
             InferenceDispatchQueue::SubmitStatus::Invalid;
         std::uint64_t id = 0;
         std::shared_future<Result> result;
+        std::uint64_t instance = 0;   // the issuing worker's instance(); 0 when not accepted
     };
+    enum class RequestPhase : std::uint8_t { Unknown, Queued, Running, Finished };
+    enum class FinalOutcome : std::uint8_t { None, Completed, Partial, Cancelled, Failed, Refused };
+    enum class CancelResult : std::uint8_t {
+        CancelledBeforeStart,  // was queued: removed; its result is already Cancelled
+        CancelRequested,       // running (or just dequeued): flag installed, outcome not yet final
+        AlreadyRequested,      // a cancel for this request was already accepted; no further effect
+        AlreadyFinished,       // terminal before this call; nothing changed
+        NotCancellable,        // running work the engine cannot observe (record job, legacy engine)
+        UnknownRequest,        // id 0, or never issued by this worker instance
+        WrongInstance,         // issued by another (earlier) worker instance: stale identity
+    };
+    struct RequestStatus {
+        RequestPhase phase = RequestPhase::Unknown;
+        bool cancel_requested = false;
+        FinalOutcome outcome = FinalOutcome::None;   // set when Finished and still retained
+        bool outcome_retained = false;               // false: finished long ago, outcome evicted
+    };
+    static constexpr std::size_t kRetainedFinals = 64;   // bounded terminal history
 
     explicit InferenceWorker(std::unique_ptr<IEngine> engine,
                              std::size_t max_pending = 8,
@@ -73,9 +102,20 @@ public:
     Ticket submit_stage(std::string_view system, std::string_view user, const SubmitOptions& options);
     // Records one finished exchange in the engine's history (Completed when stored).
     Ticket submit_record(std::string_view user, std::string_view assistant, bool partial);
+    // Request-scoped cancel: queued -> removed (CancelledBeforeStart); running -> this request's
+    // own flag, observed at the engine's next checkpoint; finished -> AlreadyFinished. Safe from
+    // any thread, including a worker callback (pressure hook). Idempotent.
+    CancelResult cancel(std::uint64_t instance, std::uint64_t id);
+    CancelResult cancel(const Ticket& ticket) { return cancel(ticket.instance, ticket.id); }
+    RequestStatus status(std::uint64_t instance, std::uint64_t id) const;
+    RequestStatus status(const Ticket& ticket) const { return status(ticket.instance, ticket.id); }
+    // Unpredictable, nonzero and fixed for this worker's lifetime (not a security token).
+    std::uint64_t instance() const noexcept { return instance_; }
+    // Loaded-model identity reported by a typed engine (load/unload counters, model handle).
+    ModelResidency model_residency() const noexcept;
+    // Legacy forms, kept for existing callers and limited to this instance: cancel_pending only
+    // removes a queued request; cancel_active only flags a running one.
     bool cancel_pending(std::uint64_t id);
-    // Cooperative cancellation of the ACTIVE job (typed engines only): observed at the next
-    // token boundary; the result is Cancelled once the engine actually stops.
     bool cancel_active(std::uint64_t id);
     std::size_t request_stop(InferenceDispatchQueue::StopMode mode);
     void stop_and_join(InferenceDispatchQueue::StopMode mode);
@@ -83,19 +123,39 @@ public:
     bool is_closed() const;
 
 private:
-    Ticket admit(InferenceDispatchQueue::Submission request, const SubmitOptions& options);
+    struct Slot {
+        std::promise<Result> completion;
+        SubmitOptions options;
+        std::shared_ptr<std::atomic<bool>> cancel = std::make_shared<std::atomic<bool>>(false);
+        RequestPhase phase = RequestPhase::Queued;
+        bool cancel_requested = false;
+        bool cancellable = false;   // a running typed generation/stage job observes the flag
+    };
+    struct Final {
+        std::uint64_t id = 0;
+        FinalOutcome outcome = FinalOutcome::None;
+        bool cancel_requested = false;
+    };
+    Ticket admit(InferenceDispatchQueue::Submission request, const SubmitOptions& options, bool cancellable);
     void run() noexcept;
     void cancel_unresolved() noexcept;
+    void remember_final(std::uint64_t id, FinalOutcome outcome, bool cancel_requested);  // caller holds mutex_
+    static FinalOutcome final_of(const Result& r) noexcept;
     InferenceDispatchQueue queue_;
     std::unique_ptr<IEngine> engine_;
+    ITypedEngine* typed_ = nullptr;
     const std::size_t max_outstanding_;
+    const std::uint64_t instance_;
     mutable std::mutex mutex_;
-    std::map<std::uint64_t, std::promise<Result>> outstanding_;
-    std::map<std::uint64_t, SubmitOptions> options_;
-    std::atomic<std::uint64_t> active_id_{0};
-    std::atomic<bool> active_cancel_{false};
+    std::map<std::uint64_t, Slot> outstanding_;
+    std::deque<Final> finals_;          // at most kRetainedFinals, oldest first
+    std::uint64_t last_issued_ = 0;
     std::thread worker_;
 };
+
+const char* request_phase_name(InferenceWorker::RequestPhase p) noexcept;
+const char* final_outcome_name(InferenceWorker::FinalOutcome o) noexcept;
+const char* cancel_result_name(InferenceWorker::CancelResult r) noexcept;
 
 } // namespace nanshe::core
 #endif

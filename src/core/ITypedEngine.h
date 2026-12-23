@@ -20,9 +20,21 @@ struct TypedTurnOptions {
     const std::function<bool()>* pressure = nullptr;
     std::uint32_t max_total_tokens = 0;          // stage/parent ceiling on generated tokens, 0 = none
 };
+// Identity of the loaded model (NANSHE-INTERRUPTIBLE-INFERENCE-M01). `load_serial` increases
+// on every successful load and `unload_count` on every unload of a loaded model, so a caller
+// can prove that a cancelled request neither reloaded nor unloaded the weights. `model` is an
+// opaque handle for identity comparison only. Safe to read from any thread.
+struct ModelResidency {
+    bool reported = false;   // false: this engine does not report residency
+    bool loaded = false;
+    std::uint64_t load_serial = 0;
+    std::uint64_t unload_count = 0;
+    const void* model = nullptr;
+};
 class ITypedEngine {
 public:
     virtual ~ITypedEngine() = default;
+    virtual ModelResidency residency() const noexcept { return {}; }
     virtual GenerationResult generate_turn(std::string_view prompt, const TypedTurnOptions& options) = 0;
     // Internal BICP stage turn (core/StagePrompt.h): stateless, isolated from the conversation
     // history, always adaptive-planned on actual tokens. Engines without it refuse.

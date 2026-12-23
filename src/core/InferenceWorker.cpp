@@ -3,17 +3,30 @@
 #include <core/InferencePlanner.h>
 
 #include <chrono>
+#include <random>
 #include <stdexcept>
 #include <utility>
 
 namespace nanshe::core {
 
+namespace {
+std::uint64_t new_instance() {
+    // Distinguishes worker instances (stale tickets after a restart). Not a security token: a
+    // cross-process session nonce must come from the OS CSPRNG at the transport layer.
+    std::random_device rd;
+    std::uint64_t v = (static_cast<std::uint64_t>(rd()) << 32) ^ rd();
+    v ^= static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    return v == 0 ? 1 : v;
+}
+} // namespace
+
 InferenceWorker::InferenceWorker(std::unique_ptr<IEngine> engine,
                                  std::size_t max_pending,
                                  std::size_t max_prompt_bytes)
     : queue_(max_pending, max_prompt_bytes), engine_(std::move(engine)),
-      max_outstanding_(max_pending + 1) {
+      max_outstanding_(max_pending + 1), instance_(new_instance()) {
     if (!engine_) throw std::invalid_argument("inference worker needs engine ownership");
+    typed_ = dynamic_cast<ITypedEngine*>(engine_.get());
     worker_ = std::thread([this] { run(); });
 }
 
@@ -30,57 +43,137 @@ InferenceWorker::Ticket InferenceWorker::submit(std::string_view prompt, const S
     // The worker can acquire the queue job but cannot deliver before insertion.
     std::lock_guard<std::mutex> lock(mutex_);
     if (outstanding_.size() >= max_outstanding_) {
-        return {InferenceDispatchQueue::SubmitStatus::Full, 0, {}};
+        return {InferenceDispatchQueue::SubmitStatus::Full, 0, {}, 0};
     }
-    return admit(queue_.submit(prompt), options);
+    return admit(queue_.submit(prompt), options, typed_ != nullptr);
 }
 
 InferenceWorker::Ticket InferenceWorker::submit_stage(std::string_view system, std::string_view user,
                                                       const SubmitOptions& options) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (outstanding_.size() >= max_outstanding_) {
-        return {InferenceDispatchQueue::SubmitStatus::Full, 0, {}};
+        return {InferenceDispatchQueue::SubmitStatus::Full, 0, {}, 0};
     }
-    return admit(queue_.submit_stage(system, user), options);
+    return admit(queue_.submit_stage(system, user), options, typed_ != nullptr);
 }
 
 InferenceWorker::Ticket InferenceWorker::submit_record(std::string_view user, std::string_view assistant, bool partial) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (outstanding_.size() >= max_outstanding_) {
-        return {InferenceDispatchQueue::SubmitStatus::Full, 0, {}};
+        return {InferenceDispatchQueue::SubmitStatus::Full, 0, {}, 0};
     }
-    return admit(queue_.submit_record(user, assistant, partial), SubmitOptions{});
+    return admit(queue_.submit_record(user, assistant, partial), SubmitOptions{}, false);
 }
 
 // Caller holds mutex_.
 InferenceWorker::Ticket InferenceWorker::admit(InferenceDispatchQueue::Submission request,
-                                               const SubmitOptions& options) {
+                                               const SubmitOptions& options, bool cancellable) {
     if (request.status != InferenceDispatchQueue::SubmitStatus::Accepted) {
-        return {request.status, 0, {}};
+        return {request.status, 0, {}, 0};
     }
-    std::promise<Result> completion;
-    auto future = completion.get_future().share();
-    outstanding_.emplace(request.id, std::move(completion));
-    options_.emplace(request.id, options);
-    return {request.status, request.id, std::move(future)};
+    Slot slot;
+    slot.options = options;
+    slot.cancellable = cancellable;
+    auto future = slot.completion.get_future().share();
+    outstanding_.emplace(request.id, std::move(slot));
+    if (request.id > last_issued_) last_issued_ = request.id;
+    return {request.status, request.id, std::move(future), instance_};
+}
+
+InferenceWorker::FinalOutcome InferenceWorker::final_of(const Result& r) noexcept {
+    if (r.has_typed) {
+        switch (r.typed.outcome) {
+        case TurnOutcome::Completed: return FinalOutcome::Completed;
+        case TurnOutcome::Partial: return FinalOutcome::Partial;
+        case TurnOutcome::Cancelled: return FinalOutcome::Cancelled;
+        case TurnOutcome::Refused: return FinalOutcome::Refused;
+        case TurnOutcome::Failed: return FinalOutcome::Failed;
+        }
+        return FinalOutcome::Failed;
+    }
+    switch (r.code) {
+    case ResultCode::Completed: return FinalOutcome::Completed;
+    case ResultCode::Cancelled: return FinalOutcome::Cancelled;
+    case ResultCode::Failed: return FinalOutcome::Failed;
+    }
+    return FinalOutcome::Failed;
+}
+
+void InferenceWorker::remember_final(std::uint64_t id, FinalOutcome outcome, bool cancel_requested) {
+    if (finals_.size() >= kRetainedFinals) finals_.pop_front();
+    finals_.push_back({id, outcome, cancel_requested});
+}
+
+InferenceWorker::CancelResult InferenceWorker::cancel(std::uint64_t instance, std::uint64_t id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (instance != instance_) return CancelResult::WrongInstance;
+    if (id == 0 || id > last_issued_) return CancelResult::UnknownRequest;
+    const auto it = outstanding_.find(id);
+    if (it == outstanding_.end()) return CancelResult::AlreadyFinished;
+    Slot& slot = it->second;
+    if (slot.phase == RequestPhase::Queued) {
+        if (queue_.cancel_pending(id)) {
+            slot.completion.set_value({ResultCode::Cancelled, {}});
+            remember_final(id, FinalOutcome::Cancelled, true);
+            outstanding_.erase(it);
+            return CancelResult::CancelledBeforeStart;
+        }
+        // Already handed to the worker thread, which has not started it yet: it checks the
+        // flag before calling the engine and then reports Cancelled without decoding.
+        if (slot.cancel_requested) return CancelResult::AlreadyRequested;
+        slot.cancel_requested = true;
+        slot.cancel->store(true);
+        return CancelResult::CancelRequested;
+    }
+    if (!slot.cancellable) return CancelResult::NotCancellable;
+    if (slot.cancel_requested) return CancelResult::AlreadyRequested;
+    slot.cancel_requested = true;
+    slot.cancel->store(true);
+    return CancelResult::CancelRequested;
+}
+
+InferenceWorker::RequestStatus InferenceWorker::status(std::uint64_t instance, std::uint64_t id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    RequestStatus st;
+    if (instance != instance_ || id == 0 || id > last_issued_) return st;
+    const auto it = outstanding_.find(id);
+    if (it != outstanding_.end()) {
+        st.phase = it->second.phase;
+        st.cancel_requested = it->second.cancel_requested;
+        return st;
+    }
+    st.phase = RequestPhase::Finished;
+    for (const Final& f : finals_) {
+        if (f.id == id) {
+            st.outcome = f.outcome;
+            st.cancel_requested = f.cancel_requested;
+            st.outcome_retained = true;
+        }
+    }
+    return st;
+}
+
+ModelResidency InferenceWorker::model_residency() const noexcept {
+    return typed_ ? typed_->residency() : ModelResidency{};
 }
 
 bool InferenceWorker::cancel_active(std::uint64_t id) {
-    if (id == 0 || active_id_.load() != id) return false;
-    active_cancel_.store(true);
-    return true;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = outstanding_.find(id);
+        if (id == 0 || it == outstanding_.end() || it->second.phase != RequestPhase::Running) return false;
+    }
+    const CancelResult r = cancel(instance_, id);
+    return r == CancelResult::CancelRequested || r == CancelResult::AlreadyRequested;
 }
 
 bool InferenceWorker::cancel_pending(std::uint64_t id) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!queue_.cancel_pending(id)) return false;
-    const auto it = outstanding_.find(id);
-    if (it != outstanding_.end()) {
-        it->second.set_value({ResultCode::Cancelled, {}});
-        outstanding_.erase(it);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = outstanding_.find(id);
+        if (id == 0 || it == outstanding_.end() || it->second.phase != RequestPhase::Queued) return false;
     }
-    options_.erase(id);
-    return true;
+    return cancel(instance_, id) == CancelResult::CancelledBeforeStart;
 }
 
 std::size_t InferenceWorker::request_stop(InferenceDispatchQueue::StopMode mode) {
@@ -106,15 +199,25 @@ void InferenceWorker::run() noexcept {
         if (status != Queue::TakeStatus::Acquired) continue;
         Result outcome;
         SubmitOptions options;
+        std::shared_ptr<std::atomic<bool>> cancel_flag;
+        bool cancelled_before_start = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            const auto found = options_.find(job.id);
-            if (found != options_.end()) { options = found->second; options_.erase(found); }
+            const auto found = outstanding_.find(job.id);
+            if (found != outstanding_.end()) {
+                found->second.phase = RequestPhase::Running;
+                options = found->second.options;
+                cancel_flag = found->second.cancel;
+                cancelled_before_start = found->second.cancel_requested;
+            }
         }
-        active_cancel_.store(false);
-        active_id_.store(job.id);
+        if (!cancel_flag) cancel_flag = std::make_shared<std::atomic<bool>>(false);
         try {
-            if (job.kind == InferenceDispatchQueue::Job::Kind::Record) {
+            if (cancelled_before_start) {
+                // Cancelled in the instant between leaving the queue and starting: no decode,
+                // nothing recorded, an honest Cancelled result.
+                outcome = {ResultCode::Cancelled, {}};
+            } else if (job.kind == InferenceDispatchQueue::Job::Kind::Record) {
                 auto* typed = dynamic_cast<ITypedEngine*>(engine_.get());
                 const bool stored = typed && typed->record_turn(job.prompt, job.system, job.partial);
                 outcome.code = stored ? ResultCode::Completed : ResultCode::Failed;
@@ -126,7 +229,7 @@ void InferenceWorker::run() noexcept {
                                              : (options.adaptive ? classify_intent(job.prompt) : TaskIntent::QuickChat);
                 turn.client_max_body_bytes = options.client_max_body_bytes;
                 turn.client_deadline_ms = options.client_deadline_ms;
-                turn.cancel = &active_cancel_;
+                turn.cancel = cancel_flag.get();
                 turn.pressure = options.pressure;
                 turn.max_total_tokens = options.token_ceiling;
                 outcome.typed = job.kind == InferenceDispatchQueue::Job::Kind::Stage
@@ -162,12 +265,12 @@ void InferenceWorker::run() noexcept {
             // Backend exception details are never sent to callers.
             outcome = {ResultCode::Failed, {}, InferenceFailureCode::BackendError};
         }
-        active_id_.store(0);
         {
             std::lock_guard<std::mutex> lock(mutex_);
             const auto it = outstanding_.find(job.id);
             if (it != outstanding_.end()) {
-                it->second.set_value(std::move(outcome));
+                remember_final(job.id, final_of(outcome), it->second.cancel_requested);
+                it->second.completion.set_value(std::move(outcome));
                 outstanding_.erase(it);
             }
         }
@@ -179,11 +282,47 @@ void InferenceWorker::run() noexcept {
 void InferenceWorker::cancel_unresolved() noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& item : outstanding_) {
-        try { item.second.set_value({ResultCode::Cancelled, {}}); }
-        catch (...) {} // Cleanup path must never throw.
+        try {
+            item.second.completion.set_value({ResultCode::Cancelled, {}});
+            remember_final(item.first, FinalOutcome::Cancelled, item.second.cancel_requested);
+        } catch (...) {} // Cleanup path must never throw.
     }
     outstanding_.clear();
-    options_.clear();
+}
+
+const char* request_phase_name(InferenceWorker::RequestPhase p) noexcept {
+    switch (p) {
+    case InferenceWorker::RequestPhase::Unknown: return "unknown";
+    case InferenceWorker::RequestPhase::Queued: return "queued";
+    case InferenceWorker::RequestPhase::Running: return "running";
+    case InferenceWorker::RequestPhase::Finished: return "finished";
+    }
+    return "unknown";
+}
+
+const char* final_outcome_name(InferenceWorker::FinalOutcome o) noexcept {
+    switch (o) {
+    case InferenceWorker::FinalOutcome::None: return "none";
+    case InferenceWorker::FinalOutcome::Completed: return "completed";
+    case InferenceWorker::FinalOutcome::Partial: return "partial";
+    case InferenceWorker::FinalOutcome::Cancelled: return "cancelled";
+    case InferenceWorker::FinalOutcome::Failed: return "failed";
+    case InferenceWorker::FinalOutcome::Refused: return "refused";
+    }
+    return "none";
+}
+
+const char* cancel_result_name(InferenceWorker::CancelResult r) noexcept {
+    switch (r) {
+    case InferenceWorker::CancelResult::CancelledBeforeStart: return "cancelled-before-start";
+    case InferenceWorker::CancelResult::CancelRequested: return "cancel-requested";
+    case InferenceWorker::CancelResult::AlreadyRequested: return "already-requested";
+    case InferenceWorker::CancelResult::AlreadyFinished: return "already-finished";
+    case InferenceWorker::CancelResult::NotCancellable: return "not-cancellable";
+    case InferenceWorker::CancelResult::UnknownRequest: return "unknown-request";
+    case InferenceWorker::CancelResult::WrongInstance: return "wrong-instance";
+    }
+    return "unknown-request";
 }
 
 } // namespace nanshe::core

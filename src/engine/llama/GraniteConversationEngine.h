@@ -53,6 +53,7 @@ public:
                                                   const nanshe::core::TypedTurnOptions& options) override;
     // One finished staged exchange -> history (bounded projection; transactional).
     bool record_turn(std::string_view user, std::string_view assistant, bool partial) override;
+    nanshe::core::ModelResidency residency() const noexcept override { return model_.residency(); }
     bool set_thread_count(std::uint32_t threads) noexcept { return model_.set_thread_count(threads); }
     std::string last_generation_summary() const { return model_.last_generation_summary(); }
     std::size_t get_memory_footprint() const override;

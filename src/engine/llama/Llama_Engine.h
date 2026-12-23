@@ -11,6 +11,7 @@
 #include <core/ConversationHistory.h>
 #include <core/GenerationOutcome.h>
 #include <core/InferencePlanner.h>
+#include <core/ITypedEngine.h>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -51,6 +52,8 @@ namespace nanshe::engine::llama {
         // IEngine Contract
         bool load_model_asset(const std::string& asset_path) override;
         void unload_model_asset() override;
+        // Loaded-model identity for residency checks (any thread).
+        nanshe::core::ModelResidency residency() const noexcept;
         std::string predict_next_sequence(const std::string& input_text) override;
         // A separate, fail-closed Granite 3.3 text-only instruction probe.
         // No tools, conversation persistence, or arbitrary Jinja evaluation.

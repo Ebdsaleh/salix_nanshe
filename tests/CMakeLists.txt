@@ -911,6 +911,26 @@ if(NANSHE_ENABLE_NET AND NANSHE_ENABLE_LLAMA AND NOT WIN32)
     endif()
 endif()
 
+# NANSHE-INTERRUPTIBLE-INFERENCE-M01: cancellation on the REAL llama.cpp runtime, SYNTHETIC weights.
+if(NANSHE_ENABLE_LLAMA AND NOT WIN32)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_executable(nanshe_synthetic_cancellation_test SyntheticGraniteCancellation.test.cpp
+            ${PROJECT_SOURCE_DIR}/src/engine/llama/GraniteConversationEngine.cpp)
+        target_link_libraries(nanshe_synthetic_cancellation_test PRIVATE nanshe_llama_engine nanshe_core Threads::Threads)
+        target_compile_options(nanshe_synthetic_cancellation_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        add_test(NAME nanshe.cancellation.synthetic_granite_real_llama
+            COMMAND "${CMAKE_COMMAND}"
+                "-DNANSHE_TEST:FILEPATH=$<TARGET_FILE:nanshe_synthetic_cancellation_test>"
+                "-DNANSHE_PYTHON:FILEPATH=${Python3_EXECUTABLE}"
+                "-DNANSHE_VENDOR:PATH=${PROJECT_SOURCE_DIR}/vendor/llama-cpp"
+                "-DNANSHE_GENERATOR:FILEPATH=${CMAKE_CURRENT_SOURCE_DIR}/tools/make_synthetic_granite_gguf.py"
+                "-DNANSHE_WORK:PATH=${CMAKE_CURRENT_BINARY_DIR}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/SyntheticGraniteCancellation.cmake")
+        set_tests_properties(nanshe.cancellation.synthetic_granite_real_llama PROPERTIES TIMEOUT 300 LABELS "cancellation")
+    endif()
+endif()
+
 # Offline VCCC research-consignment intake (NANSHE-DOT-BLUEPRINT-EXECUTION-M01): fake VCCC
 # producer reproducing VCCC's published formats, in-memory and real-folder deliveries,
 # full request -> approve -> quarantine -> inspect -> package -> deliver -> staged answer.
@@ -1038,6 +1058,27 @@ foreach(scenario IN ITEMS
 )
     add_test(NAME nanshe.bicp.${scenario} COMMAND nanshe_bicp_test ${scenario})
     set_tests_properties(nanshe.bicp.${scenario} PROPERTIES TIMEOUT 30 LABELS "bicp")
+endforeach()
+
+# NANSHE-INTERRUPTIBLE-INFERENCE-M01: request-scoped cancellation through the real worker with a
+# scripted typed engine (queued, active, duplicate/concurrent, cancel-vs-Final, cross-request
+# regression, stale instance, callback, pressure, residency, bounded history, shutdown).
+add_executable(nanshe_request_cancellation_test RequestCancellation.test.cpp)
+target_link_libraries(nanshe_request_cancellation_test PRIVATE nanshe_core Threads::Threads)
+if(MSVC)
+    target_compile_options(nanshe_request_cancellation_test PRIVATE /W4 /WX /utf-8)
+else()
+    target_compile_options(nanshe_request_cancellation_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS rc01_unknown_zero_future_and_wrong_instance rc02_cancel_queued_before_start
+        rc03_cancel_active_mid_decode_keeps_exact_prefix rc04_duplicate_and_concurrent_cancel
+        rc05_cancel_after_completion_changes_nothing rc06_cancel_vs_final_race_reports_completed
+        rc07_no_cross_request_cancellation rc08_stale_ticket_from_previous_worker rc09_cancel_from_worker_callback
+        rc10_resource_pressure_is_partial_not_cancelled rc11_same_resident_model_serves_after_cancel
+        rc12_terminal_history_is_bounded rc13_record_jobs rc14_legacy_engine_running_is_not_cancellable
+        rc15_legacy_wrappers_stay_scoped rc16_shutdown_settles_every_request)
+    add_test(NAME "nanshe.cancellation.${scenario}" COMMAND nanshe_request_cancellation_test "${scenario}")
+    set_tests_properties("nanshe.cancellation.${scenario}" PROPERTIES TIMEOUT 60 LABELS "cancellation")
 endforeach()
 
 # Adaptive inference portable gate (DOT A01-A08, A10-A12 portable rows); scripted backend.

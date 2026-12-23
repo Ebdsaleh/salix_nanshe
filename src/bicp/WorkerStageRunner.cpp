@@ -27,7 +27,11 @@ core::GenerationResult WorkerStageRunner::run(const StageRequest& request, const
     bool asked = false;
     while (ticket.result.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) {
         if (cancel.load() && !asked) {
-            asked = worker_.cancel_pending(ticket.id) || worker_.cancel_active(ticket.id);
+            // One request-scoped call covers queued, starting and running: it cannot reach
+            // another stage's job (the old pending-then-active pair could miss the handover).
+            const auto r = worker_.cancel(ticket);
+            asked = r != core::InferenceWorker::CancelResult::UnknownRequest &&
+                    r != core::InferenceWorker::CancelResult::WrongInstance;
         }
     }
     const auto done = ticket.result.get();
