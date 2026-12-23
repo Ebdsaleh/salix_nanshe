@@ -1586,12 +1586,16 @@ bool sec002_quarantine_monitor_stop() {
 
 // ---- SEC-002 runbook 002: portable supervisor, event order and stop-wake spy (test-local) -------
 
-struct PortableEvent { std::uint64_t tick; std::uint64_t sequence; bool deadline; };
+// Runbook 003: each side's events carry their own clock domain; ticks of different domains have
+// independent origins and are never compared or ordered against each other.
+enum class PortableClockDomain : std::uint8_t { Server, Client };
+
+struct PortableEvent { std::uint64_t tick; std::uint64_t sequence; bool deadline; PortableClockDomain domain; };
 
 // Controller for one inert portable session over one real worker. It holds the exact instance
 // and ticket from submission until both positive retirements (worker and transport) are
 // consumed, refuses any further submission before that, keeps quarantine and unknown history
-// sticky, applies every deadline of both sides on their own clocks, and owns its monitor thread
+// sticky, applies each side's deadlines only in that side's clock domain, and owns its monitor thread
 // (stopped and joined, never detached; no engine hard-stop).
 struct PortableSupervisor {
     W* worker = nullptr;
@@ -1610,15 +1614,17 @@ struct PortableSupervisor {
     bool stop_requested = false, parked = false, wake_observed = false, abort = false, watchdog = false, retired_seen = false;
     int wake_observations = 0;
 
-    // Consumes one positive proof for exactly the held instance and ticket. worker_retired must be
-    // the caller's W::wait_retired outcome for that ticket; a true is re-checked against this
-    // controller's own worker, so a mutated caller boolean is never worker proof. Unknown history
-    // and quarantine stay unavailable whatever retirement says; the decision is p1::next_reuse.
+    // Consumes one positive proof for exactly the held instance and ticket. Runbook 003: worker
+    // proof exists only with a bound (non-null) worker and only from that worker's own
+    // wait_retired for the held identity; proof starts false, so a supplied true never passes
+    // through. worker_retired (the caller's wait_retired outcome) is necessary, never sufficient.
+    // Unknown history and quarantine stay unavailable whatever retirement says; the decision is
+    // p1::next_reuse.
     bool consume_retirement(const W::Ticket& t, bool settled, bool worker_retired, bool io_retired, bool history_known) noexcept {
         if (!holding || t.id == 0 || t.instance != held_instance || t.id != held_ticket) return false;
         if (!history_known) history_unavailable = true;
-        bool proof = worker_retired;
-        if (proof && worker != nullptr) {
+        bool proof = false;
+        if (worker != nullptr && worker_retired) {
             try {
                 W::Ticket held; held.instance = held_instance; held.id = held_ticket;
                 proof = worker->wait_retired(held, std::chrono::milliseconds(1));
@@ -1629,14 +1635,20 @@ struct PortableSupervisor {
         return true;
     }
     bool may_submit() const noexcept { return !holding && !quarantined && !history_unavailable && !stopped; }
-    void apply_deadline(std::uint64_t tick) noexcept {
-        if (!accepted && !p1::deadline_open(tick, server.accepted)) accepted_expired = true;
-        if (!final_written && !p1::deadline_open(tick, server.delivery)) delivery_expired = true;
-        if (final_written && !receipt && !p1::deadline_open(tick, server.receipt)) receipt_expired = true;
-        if (!client_final && !p1::deadline_open(tick, client.delivery)) client_final_expired = true;
-        if (client_final && !client_ack && !p1::deadline_open(tick, client.receipt)) client_ack_expired = true;
-        if (!client_final && !p1::deadline_open(tick, stop_notice_at)) stop_notice = true;   // nonterminal
-        if (holding && !p1::deadline_open(tick, server.settlement)) quarantined = true;      // sticky
+    // Runbook 003: a tick is meaningful only in its own clock domain. Server ticks update only
+    // Accepted/delivery/receipt expiry and the sticky settlement quarantine; client ticks update
+    // only client Final/Ack expiry and the nonterminal Stop notice.
+    void apply_deadline(PortableClockDomain domain, std::uint64_t tick) noexcept {
+        if (domain == PortableClockDomain::Server) {
+            if (!accepted && !p1::deadline_open(tick, server.accepted)) accepted_expired = true;
+            if (!final_written && !p1::deadline_open(tick, server.delivery)) delivery_expired = true;
+            if (final_written && !receipt && !p1::deadline_open(tick, server.receipt)) receipt_expired = true;
+            if (holding && !p1::deadline_open(tick, server.settlement)) quarantined = true;      // sticky
+        } else {
+            if (!client_final && !p1::deadline_open(tick, client.delivery)) client_final_expired = true;
+            if (client_final && !client_ack && !p1::deadline_open(tick, client.receipt)) client_ack_expired = true;
+            if (!client_final && !p1::deadline_open(tick, stop_notice_at)) stop_notice = true;   // nonterminal
+        }
     }
     void stop_monitor() noexcept {
         try {
@@ -1710,9 +1722,9 @@ bool sec002_proof_before_next_submit() {
     const auto c = q.submit("c");
     qs.holding = true; qs.held_instance = c.instance; qs.held_ticket = c.id;
     ok = say(q.entry.wait_reached(), "C held in the engine") && ok;
-    qs.apply_deadline(12999);
+    qs.apply_deadline(PortableClockDomain::Server, 12999);
     ok = say(!qs.quarantined, "before the settlement cutoff: not quarantined") && ok;
-    qs.apply_deadline(13000);
+    qs.apply_deadline(PortableClockDomain::Server, 13000);
     ok = say(qs.quarantined && !qs.may_submit(), "at the cutoff with no proof: Quarantined") && ok;
     q.entry.release();
     ok = say(ready(c) && q.wait_retired(c.id), "C settles and retires late") && ok;
@@ -1724,23 +1736,31 @@ bool sec002_proof_before_next_submit() {
 bool sec002_deadline_dispatch() {
     bool ok = true;
     enum Kind : std::uint64_t { Accepted = 1, FinalWrite, AckIn, ClientFinal, ClientAck };
-    auto io = [](PortableSupervisor& s, std::uint64_t kind, std::uint64_t tick) {
+    constexpr PortableClockDomain S = PortableClockDomain::Server, C = PortableClockDomain::Client;
+    auto io = [](PortableSupervisor& s, PortableClockDomain domain, std::uint64_t kind, std::uint64_t tick) {
+        const bool server_kind = kind == Accepted || kind == FinalWrite || kind == AckIn;
+        if (server_kind != (domain == PortableClockDomain::Server)) return;   // an I/O kind acts only in its own domain
         if (kind == Accepted && !s.accepted_expired && !s.accepted) s.accepted = true;
         if (kind == FinalWrite && !s.delivery_expired && !s.final_written) { s.final_written = true; s.server.final_written(tick); }
         if (kind == AckIn && s.final_written && !s.receipt_expired && !s.receipt) s.receipt = true;
         if (kind == ClientFinal && !s.client_final_expired && !s.client_final) { s.client_final = true; s.client.final_written(tick); }
         if (kind == ClientAck && s.client_final && !s.client_ack_expired && !s.client_ack) s.client_ack = true;
     };
-    // One serial dispatch path; the event's sequence carries the I/O kind for non-deadline events.
-    auto dispatch = [&](PortableSupervisor& s, std::vector<PortableEvent> evs) {
-        // Deterministic order: tick, then every deadline before any I/O at that tick (expiry wins
-        // at equality), then sequence. The input's arrival order never matters.
-        std::stable_sort(evs.begin(), evs.end(), [](const PortableEvent& a, const PortableEvent& b) {
-            if (a.tick != b.tick) return a.tick < b.tick;
-            if (a.deadline != b.deadline) return a.deadline;
-            return a.sequence < b.sequence;
-        });
-        for (const auto& e : evs) { if (e.deadline) s.apply_deadline(e.tick); else io(s, e.sequence, e.tick); }
+    // The event's sequence carries the I/O kind for non-deadline events.
+    // Runbook 003: the list is partitioned by clock domain first; each domain is then ordered on
+    // its own clock only (tick, every deadline before any I/O at that tick, then sequence). Raw
+    // ticks of different domains are never compared. Arrival order never matters.
+    auto dispatch = [&](PortableSupervisor& s, const std::vector<PortableEvent>& evs) {
+        for (const PortableClockDomain domain : {S, C}) {
+            std::vector<PortableEvent> lane;
+            for (const auto& e : evs) if (e.domain == domain) lane.push_back(e);
+            std::stable_sort(lane.begin(), lane.end(), [](const PortableEvent& a, const PortableEvent& b) {
+                if (a.tick != b.tick) return a.tick < b.tick;
+                if (a.deadline != b.deadline) return a.deadline;
+                return a.sequence < b.sequence;
+            });
+            for (const auto& e : lane) { if (e.deadline) s.apply_deadline(domain, e.tick); else io(s, domain, e.sequence, e.tick); }
+        }
     };
     auto session = [](PortableSupervisor& s) {
         s.server = TD::at_connect(1000); s.server.prompt_complete(4000);   // accepted 9000, turn 244000, delivery cap 254000
@@ -1749,34 +1769,34 @@ bool sec002_deadline_dispatch() {
     {   // Accepted at its deadline: expiry first, even with the I/O listed first; one tick early is valid.
         PortableSupervisor s; session(s);
         ok = say(s.server.accepted == 9000 && s.server.turn == 244000, "server Accepted 5 s, turn 240 s") && ok;
-        dispatch(s, {{9000, Accepted, false}, {9000, 100, true}});
+        dispatch(s, {{9000, Accepted, false, S}, {9000, 100, true, S}});
         ok = say(s.accepted_expired && !s.accepted, "Accepted at the deadline tick loses to expiry (reversed input)") && ok;
-        dispatch(s, {{9500, Accepted, false}});
+        dispatch(s, {{9500, Accepted, false, S}});
         ok = say(!s.accepted, "post-expiry Accepted never restores admission") && ok;
         PortableSupervisor e; session(e);
-        dispatch(e, {{8999, Accepted, false}, {9000, 100, true}});
+        dispatch(e, {{8999, Accepted, false, S}, {9000, 100, true, S}});
         ok = say(e.accepted && !e.accepted_expired, "Accepted one tick early is accepted") && ok;
     }
     {   // Server Final write at the delivery deadline, then the receipt deadline for the Ack.
         PortableSupervisor s; session(s); s.accepted = true; s.server.sealed(100000);
         ok = say(s.server.delivery == 110000, "delivery = min(seal + 10 s, prompt + 250 s)") && ok;
-        dispatch(s, {{110000, FinalWrite, false}, {110000, 100, true}});
+        dispatch(s, {{110000, FinalWrite, false, S}, {110000, 100, true, S}});
         ok = say(s.delivery_expired && !s.final_written, "Final at the delivery tick loses to expiry") && ok;
         PortableSupervisor f; session(f); f.accepted = true; f.server.sealed(100000);
-        dispatch(f, {{109999, FinalWrite, false}, {110000, 100, true}});
+        dispatch(f, {{109999, FinalWrite, false, S}, {110000, 100, true, S}});
         ok = say(f.final_written && f.server.receipt == 114999, "Final one tick early; receipt = min(Final + 5 s, connect + 265 s)") && ok;
-        dispatch(f, {{114999, AckIn, false}, {114999, 100, true}});
+        dispatch(f, {{114999, AckIn, false, S}, {114999, 100, true, S}});
         ok = say(f.receipt_expired && !f.receipt, "Ack at the receipt tick loses to expiry") && ok;
         PortableSupervisor g; session(g); g.accepted = true; g.server.sealed(100000);
-        dispatch(g, {{109999, FinalWrite, false}, {114998, AckIn, false}, {114999, 100, true}});
+        dispatch(g, {{109999, FinalWrite, false, S}, {114998, AckIn, false, S}, {114999, 100, true, S}});
         ok = say(g.receipt && !g.receipt_expired, "Ack one tick early is received") && ok;
-        dispatch(g, {{200000, FinalWrite, false}});
+        dispatch(g, {{200000, FinalWrite, false, S}});
         g.server.final_written(200000); g.server.sealed(200000);
         ok = say(g.server.receipt == 114999 && g.server.delivery == 110000, "duplicate Final or seal never extends the server envelope") && ok;
         PortableSupervisor late; session(late); late.accepted = true; late.server.sealed(252000);
         ok = say(late.server.delivery == 254000, "late seal: delivery capped at prompt + 250 s") && ok;
         PortableSupervisor cap; session(cap); cap.accepted = true; cap.server.sealed(253000);
-        dispatch(cap, {{253999, FinalWrite, false}, {254000, 100, true}});
+        dispatch(cap, {{253999, FinalWrite, false, S}, {254000, 100, true, S}});
         ok = say(cap.final_written && cap.server.receipt == 258999, "latest valid Final: receipt = Final + 5 s (< connect + 265 s)") && ok;
         TD bound = TD::at_connect(1000); bound.final_written(262000);   // unreachable through valid timing; the cap still holds
         ok = say(bound.receipt == 266000, "receipt never later than connect + 265 s") && ok;
@@ -1784,24 +1804,24 @@ bool sec002_deadline_dispatch() {
     {   // Client clock: Final deadline send-complete + 250 s; Ack cap Final + 5 s; Stop notice click + 5 s.
         PortableSupervisor s; session(s);
         ok = say(s.client.delivery == 250070, "client Final deadline = send-complete + 250 s on the client clock") && ok;
-        dispatch(s, {{250070, ClientFinal, false}, {250070, 100, true}});
+        dispatch(s, {{250070, ClientFinal, false, C}, {250070, 100, true, C}});
         ok = say(s.client_final_expired && !s.client_final, "client Final at its deadline loses to expiry") && ok;
-        dispatch(s, {{260000, ClientFinal, false}});
+        dispatch(s, {{260000, ClientFinal, false, C}});
         ok = say(!s.client_final, "post-expiry Final never restores the client envelope") && ok;
         PortableSupervisor c; session(c);
-        dispatch(c, {{250069, ClientFinal, false}, {250070, 100, true}});
+        dispatch(c, {{250069, ClientFinal, false, C}, {250070, 100, true, C}});
         ok = say(c.client_final && c.client.receipt == 255069, "client Final one tick early; Ack cap Final + 5 s") && ok;
-        dispatch(c, {{255069, ClientAck, false}, {255069, 100, true}});
+        dispatch(c, {{255069, ClientAck, false, C}, {255069, 100, true, C}});
         ok = say(c.client_ack_expired && !c.client_ack, "client Ack at its cap loses to expiry") && ok;
         PortableSupervisor k; session(k);
-        dispatch(k, {{250069, ClientFinal, false}, {255068, ClientAck, false}, {255069, 100, true}});
+        dispatch(k, {{250069, ClientFinal, false, C}, {255068, ClientAck, false, C}, {255069, 100, true, C}});
         ok = say(k.client_ack, "client Ack one tick early is sent") && ok;
         PortableSupervisor n; session(n);
         const std::uint64_t click = 1000;
         n.stop_notice_at = click + 5000;
-        dispatch(n, {{5999, 100, true}});
+        dispatch(n, {{5999, 100, true, C}});
         ok = say(!n.stop_notice, "no Stop notice before click + 5 s") && ok;
-        dispatch(n, {{6000, ClientFinal, false}, {6000, 100, true}});
+        dispatch(n, {{6000, ClientFinal, false, C}, {6000, 100, true, C}});
         ok = say(n.stop_notice && n.client_final, "Stop notice at click + 5 s is nonterminal: the Final still arrives") && ok;
     }
     {   // First settlement trigger wins; the turn deadline itself is a trigger; saturation, no wrap.
@@ -1810,7 +1830,7 @@ bool sec002_deadline_dispatch() {
         s.server.settlement_trigger(20000); s.server.settlement_trigger(30000); s.server.settlement_trigger(19000);
         ok = say(s.server.settlement == 29000, "first applicable (earliest) trigger wins; later ones never extend") && ok;
         PortableSupervisor sat; sat.client.prompt_complete(TD::kNever - 5);
-        sat.apply_deadline(TD::kNever - 1);
+        sat.apply_deadline(PortableClockDomain::Client, TD::kNever - 1);
         ok = say(sat.client.delivery == TD::kNever && !sat.client_final_expired, "saturated client deadline never wraps") && ok;
     }
     return ok;
@@ -1901,6 +1921,93 @@ bool sec002_stop_wake_path() {
     return ok;
 }
 
+// Runbook 003: server and client deadlines live in separate clock domains with independent
+// origins; a tick of one domain never expires, orders or quarantines anything of the other.
+bool sec002_clock_domains_independent() {
+    bool ok = true;
+    using D = PortableClockDomain;
+    {   // DOT inert witness, adapted only in its deadline call: an offset server clock far ahead.
+        PortableSupervisor s;
+        s.server = TD::at_connect(1000000); s.server.prompt_complete(1000100);
+        s.client = TD::at_connect(10); s.client.prompt_complete(100);
+        s.apply_deadline(D::Server, s.server.accepted);
+        std::cout << "server-only expiry: accepted_expired=" << s.accepted_expired << " client_final_expired=" << s.client_final_expired << '\n';
+        ok = say(s.accepted_expired && !s.client_final_expired, "server-only expiry: accepted_expired=1 client_final_expired=0") && ok;
+        s.stop_notice_at = 5000;   // a Stop click at 0 on the client clock; no client Final yet
+        s.apply_deadline(D::Server, s.server.accepted);
+        ok = say(!s.stop_notice, "no server tick raises the client Stop notice") && ok;
+        s.client_final = true; s.client.final_written(200);   // a valid client Final: Ack cap 5200 on the client clock
+        s.apply_deadline(D::Server, TD::kNever - 1);
+        ok = say(s.delivery_expired, "a late server tick expires server delivery") && ok;
+        ok = say(!s.client_ack_expired && !s.stop_notice, "no server tick expires the client Ack cap or Stop notice") && ok;
+    }
+    {   // Reciprocal: an offset client clock far ahead of the server's.
+        PortableSupervisor s;
+        s.server = TD::at_connect(10); s.server.prompt_complete(100);
+        s.client = TD::at_connect(1000000); s.client.prompt_complete(1000100);
+        s.stop_notice_at = 1000000 + 5000;
+        s.holding = true; s.held_instance = 7; s.held_ticket = 1;
+        s.apply_deadline(D::Client, s.client.delivery);
+        ok = say(s.client_final_expired && s.stop_notice, "client-only expiry: client Final deadline and Stop notice") && ok;
+        ok = say(!s.accepted_expired && !s.delivery_expired && !s.receipt_expired && !s.quarantined,
+                 "a client tick never expires a server deadline or quarantines") && ok;
+        // The server domain still expires on its own clock, expiry-first at equality.
+        s.apply_deadline(D::Server, s.server.accepted - 1);
+        ok = say(!s.accepted_expired, "server domain: one tick before the Accepted deadline is open") && ok;
+        s.apply_deadline(D::Server, s.server.accepted);
+        ok = say(s.accepted_expired && !s.quarantined, "server domain: Accepted expires exactly at its own deadline") && ok;
+        s.apply_deadline(D::Server, s.server.settlement);
+        ok = say(s.quarantined && !s.may_submit(), "server domain: the settlement cutoff quarantines the held ticket") && ok;
+        s.apply_deadline(D::Client, 0);
+        ok = say(s.quarantined, "quarantine stays sticky") && ok;
+    }
+    return ok;
+}
+
+// Runbook 003: reuse needs a bound worker and that worker's positive same-ticket retirement.
+bool sec002_unbound_worker_holds() {
+    bool ok = true;
+    const auto slice = std::chrono::milliseconds(20);
+    {   // DOT inert witness: unbound supervisor holding (7, 1) with every caller flag true.
+        PortableSupervisor unbound;
+        unbound.holding = true; unbound.held_instance = 7; unbound.held_ticket = 1;
+        W::Ticket t; t.instance = 7; t.id = 1;
+        const bool denied = !unbound.consume_retirement(t, true, true, true, true) && !unbound.may_submit();
+        std::cout << "unbound model denies reuse=" << denied << '\n';
+        ok = say(denied && unbound.holding && unbound.consumed == 0, "unbound model denies reuse=1") && ok;
+    }
+    {   // A real retired ticket: unbound, then bound to another worker, then to its own worker.
+        Rig r, other;
+        const auto a = r.submit("a");
+        ok = say(ready(a) && r.wait_retired(a.id) && r.w->wait_retired(a, slice), "A settled and positively retired") && ok;
+        PortableSupervisor s;
+        s.holding = true; s.held_instance = a.instance; s.held_ticket = a.id;
+        ok = say(!s.consume_retirement(a, true, r.w->wait_retired(a, slice), true, true) && !s.may_submit(),
+                 "real proof exists, but an unbound supervisor still holds") && ok;
+        s.worker = other.w.get();
+        ok = say(!s.consume_retirement(a, true, r.w->wait_retired(a, slice), true, true) && !s.may_submit(),
+                 "bound to a worker that did not issue A: still held") && ok;
+        s.worker = r.w.get();
+        ok = say(s.consume_retirement(a, true, r.w->wait_retired(a, slice), true, true) && s.may_submit() && s.consumed == 1,
+                 "bound issuing worker with positive same-ticket proof: reuse") && ok;
+    }
+    {   // Bound but not retired: a supplied true is not proof; a late proof never clears quarantine.
+        Rig r; r.entry.arm();
+        const auto h = r.submit("h");
+        ok = say(r.entry.wait_reached(), "H held in the engine") && ok;
+        PortableSupervisor s; s.worker = r.w.get();
+        s.holding = true; s.held_instance = h.instance; s.held_ticket = h.id;
+        ok = say(!s.consume_retirement(h, true, true, true, true) && !s.may_submit(), "bound but unretired: a supplied true is not proof") && ok;
+        s.server = TD::at_connect(0); s.server.prompt_complete(1000); s.server.settlement_trigger(3000);
+        s.apply_deadline(PortableClockDomain::Server, 13000);
+        r.entry.release();
+        ok = say(ready(h) && r.wait_retired(h.id), "H settles and retires late") && ok;
+        ok = say(s.quarantined && !s.consume_retirement(h, true, r.w->wait_retired(h, slice), true, true) && !s.may_submit(),
+                 "bound late proof cannot clear quarantine") && ok;
+    }
+    return ok;
+}
+
 using Fn = std::function<bool()>;
 struct Case { const char* name; Fn fn; };
 std::vector<Case> cases() {
@@ -1933,6 +2040,8 @@ std::vector<Case> cases() {
         {"sec002.proof_before_next_submit", sec002_proof_before_next_submit},
         {"sec002.deadline_dispatch", sec002_deadline_dispatch},
         {"sec002.stop_wake_path", sec002_stop_wake_path},
+        {"sec002.clock_domains_independent", sec002_clock_domains_independent},
+        {"sec002.unbound_worker_holds", sec002_unbound_worker_holds},
     };
 }
 } // namespace

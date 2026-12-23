@@ -1119,7 +1119,8 @@ foreach(scenario IN ITEMS qa001.typed_table qa001.normalised_shapes qa001.fail_c
         arch002.crossing_transcript_consumer arch002.order_gates_receipt
         sec002.future_not_retired sec002.retire_ticket_match sec002.seal_before_envelope
         sec002.tie_at_deadline sec002.cancel_click_clock sec002.quarantine_monitor_stop
-        sec002.proof_before_next_submit sec002.deadline_dispatch sec002.stop_wake_path)
+        sec002.proof_before_next_submit sec002.deadline_dispatch sec002.stop_wake_path
+        sec002.clock_domains_independent sec002.unbound_worker_holds)
     add_test(NAME "nanshe.nsh2.r02.${scenario}" COMMAND nanshe_nsh2_r02_contract_test "${scenario}")
     set_tests_properties("nanshe.nsh2.r02.${scenario}" PROPERTIES TIMEOUT 60 LABELS "nsh2")
 endforeach()
