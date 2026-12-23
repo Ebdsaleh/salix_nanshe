@@ -1115,6 +1115,8 @@ foreach(scenario IN ITEMS qa001.typed_table qa001.normalised_shapes qa001.fail_c
         qa001.ticket_origin_binding qa001.worker_instance_binding
         arch002.accepted_lost arch002.refusal9_epoch arch002.ack_requires_end
         arch002.trailing_preserves_final arch002.crossing_ack_order arch002.fresh_epoch_no_replay
+        arch002.mock_peer_grammar arch002.refusal9_bytes arch002.receipt_end_consumer
+        arch002.crossing_transcript_consumer
         sec002.future_not_retired sec002.retire_ticket_match sec002.seal_before_envelope
         sec002.tie_at_deadline sec002.cancel_click_clock sec002.quarantine_monitor_stop)
     add_test(NAME "nanshe.nsh2.r02.${scenario}" COMMAND nanshe_nsh2_r02_contract_test "${scenario}")

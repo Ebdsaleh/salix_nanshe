@@ -6,6 +6,7 @@
 #include <core/InferenceWorker.h>
 #include <core/ITypedEngine.h>
 #include <core/InferenceFailure.h>
+#include <core/GenerationOutcome.h>
 #include <datapacket/Sha256.h>
 #include <transport/FrameProtocolV2.h>
 #include <transport/Nsh2Profile1.h>
@@ -25,6 +26,7 @@
 #include <stdexcept>
 #include <thread>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -982,6 +984,314 @@ bool arch002_fresh_epoch_no_replay() {
     return ok;
 }
 
+// ---- ARCH-002 runbook 002: composed portable admission, refusal and receipt (test-local) -------
+// Inert in-memory model only: no router, network, OS, pipe or wire End frame. The existing
+// epoch/receipt functions are called only with observations derived here from bytes and from
+// receiver-side transcript evidence.
+
+enum class PromptDisposition : std::uint8_t { Close, BadInput, UnsupportedProfile, Accept };
+struct MockPeer { std::uint64_t instance; std::uint64_t subject; };
+
+// R02 REF-6 pre-admission grammar on the complete Prompt payload; the first match decides.
+// 1 length outside 1..max or not canonical UTF-8: Close (wire violation, no Final);
+// 2 NUL, 3 leading U+FEFF, 4 C0 control other than TAB/LF/CR or DEL, 5 only ASCII space/TAB/
+// CR/LF: BadInput; 6 first byte after leading ASCII space/TAB/CR/LF is '/': UnsupportedProfile;
+// 7 otherwise Accept (slashes elsewhere are ordinary data).
+PromptDisposition classify_prompt(std::string_view bytes, std::size_t max_prompt) noexcept {
+    if (bytes.empty() || bytes.size() > max_prompt || !nanshe::core::valid_utf8(bytes)) return PromptDisposition::Close;
+    for (const char c : bytes) if (c == '\0') return PromptDisposition::BadInput;
+    if (bytes.size() >= 3 && static_cast<unsigned char>(bytes[0]) == 0xEF && static_cast<unsigned char>(bytes[1]) == 0xBB &&
+        static_cast<unsigned char>(bytes[2]) == 0xBF)
+        return PromptDisposition::BadInput;
+    for (const char c : bytes) {
+        const auto b = static_cast<unsigned char>(c);
+        if ((b < 0x20 && b != 0x09 && b != 0x0A && b != 0x0D) || b == 0x7F) return PromptDisposition::BadInput;
+    }
+    std::size_t i = 0;
+    while (i < bytes.size() && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r' || bytes[i] == '\n')) ++i;
+    if (i == bytes.size()) return PromptDisposition::BadInput;
+    if (bytes[i] == '/') return PromptDisposition::UnsupportedProfile;
+    return PromptDisposition::Accept;
+}
+
+// Portable mock identity gate: exact, nonzero instance and subject, decided before any prompt
+// or ticket. A test stand-in only; it is not process identity and claims no OS isolation.
+bool peer_matches(MockPeer expected, MockPeer observed) noexcept {
+    return expected.instance != 0 && expected.subject != 0 && observed.instance == expected.instance &&
+           observed.subject == expected.subject;
+}
+
+// Exact byte validation of a pre-admission diagnostic-9 refusal Final: authenticated peer, no
+// prior Accepted or Body, Refused / stop 13 / check NotRun / backend Unverified, every counter
+// zero, diagnostic 9, flags 0, ticket 0 and the SHA-256 of the empty body.
+bool decode_refusal9(const std::array<std::uint8_t, 80>& payload, bool authenticated, bool accepted_seen, bool body_seen) noexcept {
+    if (!authenticated || accepted_seen || body_seen) return false;
+    if (payload[0] != 3 || payload[1] != 13 || payload[2] != 2 || payload[3] != 3) return false;
+    for (std::size_t at = 4; at <= 28; at += 4) if (u32(payload, at) != 0) return false;
+    if (u32(payload, 32) != 9 || u32(payload, 36) != 0 || u64(payload, 40) != 0) return false;
+    const std::uint8_t none = 0;
+    const auto empty = salix::datapacket::sha256(&none, 0);
+    return std::memcmp(&payload[48], empty.data(), 32) == 0;
+}
+
+// Receiver-side consumer of one bounded, sealed in-memory server transcript: at most one Final,
+// then at most one directional End. Only this receiver's own End evidence can grant receipt.
+// A second Final, any bytes after the Final, a duplicate End and an End with no Final before it
+// are transport violations; a Final already validated stays usable, but receipt is withheld.
+struct PortableTranscript {
+    bool final_consumed = false, final_valid = false, end_seen = false, violation = false, history_unknown = false;
+    std::uint8_t diagnostic = 0;
+    void accept_final(bool valid, bool history_unknown_flag, std::uint8_t diag) {
+        if (final_consumed || end_seen) { violation = true; return; }   // never a second Final, never after End
+        final_consumed = true; final_valid = valid; history_unknown = history_unknown_flag; diagnostic = diag;
+    }
+    void server_end() {
+        if (end_seen || !final_consumed) violation = true;   // duplicate End, or End contradicting a missing Final
+        end_seen = true;
+    }
+    void server_extra() { violation = true; }
+    p1::ReceiptDecision receipt(bool within_window) const noexcept {
+        const bool positive_end = final_consumed && end_seen && !violation;
+        return p1::decide_receipt(final_consumed && final_valid, positive_end, violation, within_window);
+    }
+};
+
+bool arch002_mock_peer_grammar() {
+    bool ok = true;
+    using PD = PromptDisposition;
+    const MockPeer gate{0x51, 0x1001};   // the mock gate's expected peer identity
+    ok = say(peer_matches(gate, MockPeer{0x51, 0x1001}), "exact identity pair matches") && ok;
+    ok = say(!peer_matches(gate, MockPeer{0x52, 0x1001}) && !peer_matches(gate, MockPeer{0x51, 0x1002}),
+             "a different instance or subject does not match") && ok;
+    ok = say(!peer_matches(MockPeer{0, 0}, MockPeer{0, 0}) && !peer_matches(MockPeer{0x51, 0}, MockPeer{0x51, 0}) &&
+             !peer_matches(MockPeer{0, 0x1001}, MockPeer{0, 0x1001}), "zero identities never match") && ok;
+    const std::size_t max = 64;
+    struct Row { const char* label; std::string bytes; PD want; };
+    const std::vector<Row> refusals = {
+        {"empty", "", PD::Close},
+        {"over max_prompt", std::string(65, 'a'), PD::Close},
+        {"invalid UTF-8", std::string("\xC3\x28", 2), PD::Close},
+        {"overlong UTF-8 NUL", std::string("\xC0\x80", 2), PD::Close},
+        {"UTF-16 surrogate", std::string("\xED\xA0\x80", 3), PD::Close},
+        {"NUL", std::string("a\0b", 3), PD::BadInput},
+        {"leading BOM", std::string("\xEF\xBB\xBFhello"), PD::BadInput},
+        {"C0 control BEL", std::string("a\x07"), PD::BadInput},
+        {"C0 control ESC", std::string("\x1b[0m"), PD::BadInput},
+        {"DEL", std::string("a\x7f"), PD::BadInput},
+        {"whitespace only", std::string(" \t\r\n"), PD::BadInput},
+        {"known command", std::string("/help"), PD::UnsupportedProfile},
+        {"unknown command", std::string("/zzzz now"), PD::UnsupportedProfile},
+        {"whitespace-prefixed command", std::string(" \t\r\n/research x"), PD::UnsupportedProfile},
+    };
+    const std::vector<Row> admitted = {
+        {"exactly max_prompt", std::string(64, 'a'), PD::Accept},
+        {"embedded slash", std::string("what is 3/4?"), PD::Accept},
+        {"slash after an inner space", std::string("use a /tmp path"), PD::Accept},
+        {"TAB, LF and CR inside text", std::string("line1\nline2\r\n\tend"), PD::Accept},
+        {"BOM not leading", std::string("a\xEF\xBB\xBF"), PD::Accept},
+        {"ordinary text", std::string("hello"), PD::Accept},
+    };
+    // Composed admission path: identity first (the prompt is never inspected for a wrong peer),
+    // then the grammar; only Accept reaches the real worker.
+    Rig r; int submissions = 0;
+    auto admit = [&](MockPeer observed, const std::string& prompt) {
+        std::pair<PD, W::Ticket> out{PD::Close, W::Ticket{}};
+        if (!peer_matches(gate, observed)) return out;
+        out.first = classify_prompt(prompt, max);
+        if (out.first == PD::Accept) { ++submissions; out.second = r.submit(prompt); }
+        return out;
+    };
+    for (const auto& row : refusals) {
+        const auto [d, t] = admit(gate, row.bytes);
+        ok = say(d == row.want && t.id == 0, std::string("grammar: ") + row.label) && ok;
+    }
+    for (const MockPeer wrong : {MockPeer{0x52, 0x1001}, MockPeer{0x51, 0x1002}, MockPeer{0, 0}}) {
+        const auto [d, t] = admit(wrong, "hello");
+        ok = say(d == PD::Close && t.id == 0, "wrong peer closes before the prompt is inspected") && ok;
+    }
+    ok = say(submissions == 0 && r.typed->engine_calls() == 0, "refusals and wrong peers: zero submissions, zero engine calls") && ok;
+    std::uint64_t expected_id = 1;   // no refusal consumed a ticket (and none touched history)
+    for (const auto& row : admitted) {
+        const auto [d, t] = admit(gate, row.bytes);
+        ok = say(d == row.want && t.id == expected_id++ && ready(t), std::string("admitted: ") + row.label) && ok;
+        if (t.id) ok = say(p1::encode_final(t.result.get(), t, true).disposition == p1::FinalDisposition::Emit,
+                           std::string("admitted turn has its own Final: ") + row.label) && ok;
+    }
+    ok = say(submissions == static_cast<int>(admitted.size()) && r.typed->engine_calls() == static_cast<int>(admitted.size()),
+             "each admitted prompt submitted once") && ok;
+    return ok;
+}
+
+bool arch002_refusal9_bytes() {
+    bool ok = true;
+    using AK = p1::AdmissionKnowledge; using ES = p1::EpochState;
+    // Canonical pre-admission diagnostic-9 refusal as the fake server writes it.
+    std::array<std::uint8_t, 80> canon{};
+    canon[0] = 3; canon[1] = 13; canon[2] = 2; canon[3] = 3; canon[32] = 9;
+    const std::uint8_t none = 0;
+    const auto empty = salix::datapacket::sha256(&none, 0);
+    std::memcpy(&canon[48], empty.data(), 32);
+    ok = say(decode_refusal9(canon, true, false, false), "canonical authenticated refusal-9 decodes") && ok;
+    // Integrated sequence: a real verified Final with End and receipt, the client's Ack lost in
+    // transit, then the next connection's authenticated refusal-9.
+    Rig r;
+    const auto t = r.submit("q");
+    ok = say(ready(t), "first turn settles") && ok;
+    const auto d = p1::encode_final(t.result.get(), t, true);
+    PortableTranscript first;
+    first.accept_final(d.disposition == p1::FinalDisposition::Emit && u64(d.payload, 40) == t.id, (u32(d.payload, 36) & 8u) != 0,
+                       static_cast<std::uint8_t>(u32(d.payload, 32)));
+    first.server_end();
+    ok = say(first.receipt(true).ack_eligible, "first exchange: receipt and Ack eligible") && ok;
+    auto state = p1::observe_epoch(ES::Known, {AK::Admitted, first.final_valid, first.diagnostic, first.history_unknown});
+    ok = say(state == ES::Known, "verified Final, Ack then lost: client Known") && ok;
+    PortableTranscript second;
+    const bool refusal = decode_refusal9(canon, true, false, false);
+    second.accept_final(refusal, false, refusal ? std::uint8_t{9} : std::uint8_t{0});
+    second.server_end();
+    state = p1::observe_epoch(state, {AK::NotAdmitted, second.final_valid, second.diagnostic, second.history_unknown});
+    ok = say(refusal && state == ES::Uncertain, "authentic refusal-9 after a verified Final and lost Ack: Uncertain") && ok;
+    // Lost Accepted, then the refusal: Uncertain already and sticky.
+    auto lost = p1::observe_epoch(ES::Known, {AK::Unknown, false, 0, false});
+    lost = p1::observe_epoch(lost, {AK::NotAdmitted, refusal, 9, false});
+    ok = say(lost == ES::Uncertain, "lost Accepted then refusal-9: Uncertain (sticky)") && ok;
+    ok = say(r.typed->engine_calls() == 1, "no automatic re-submission after the loss or the refusal") && ok;
+    // Wrong shape or context never establishes a valid refusal, and never a Known epoch.
+    struct Mut { const char* label; std::size_t at; std::uint8_t value; bool flip; };
+    const std::vector<Mut> muts = {
+        {"outcome Failed", 0, 4, false}, {"stop 12", 1, 12, false}, {"check NotApplicable", 2, 1, false},
+        {"backend Mock", 3, 4, false}, {"backend CPU", 3, 1, false}, {"prompt counter", 4, 1, false},
+        {"sampled", 8, 1, false}, {"accepted", 12, 1, false}, {"emitted", 16, 1, false}, {"context", 20, 1, false},
+        {"body_bytes", 24, 1, false}, {"slices", 28, 1, false}, {"diagnostic 8", 32, 8, false}, {"diagnostic high byte", 35, 1, false},
+        {"flags bit 0", 36, 1, false}, {"flags bit 3", 36, 8, false}, {"ticket 1", 40, 1, false}, {"ticket high byte", 47, 1, false},
+        {"digest first byte", 48, 1, true}, {"digest last byte", 79, 0x80, true},
+    };
+    for (const auto& m : muts) {
+        auto bad = canon;
+        bad[m.at] = m.flip ? static_cast<std::uint8_t>(bad[m.at] ^ m.value) : m.value;
+        const bool valid = decode_refusal9(bad, true, false, false);
+        const auto e = p1::observe_epoch(ES::Known, {AK::Unknown, valid, valid ? std::uint8_t{9} : std::uint8_t{0}, false});
+        ok = say(!valid && e != ES::Known, std::string("wrong shape is no refusal and no Known epoch: ") + m.label) && ok;
+    }
+    ok = say(!decode_refusal9(canon, false, false, false), "unauthenticated bytes are no refusal") && ok;
+    ok = say(!decode_refusal9(canon, true, true, false), "refusal after an Accepted is no refusal") && ok;
+    ok = say(!decode_refusal9(canon, true, false, true), "refusal after a Body is no refusal") && ok;
+    ok = say(p1::observe_epoch(ES::Known, {AK::Unknown, false, 0, false}) != ES::Known, "an undecodable reply never yields Known") && ok;
+    return ok;
+}
+
+bool arch002_receipt_end_consumer() {
+    bool ok = true;
+    Rig r;
+    const auto t = r.submit("x");
+    ok = say(ready(t), "ticket settles") && ok;
+    const auto d = p1::encode_final(t.result.get(), t, true);
+    const bool verified = d.disposition == p1::FinalDisposition::Emit && u64(d.payload, 40) == t.id;
+    ok = say(verified, "worker Final verified for its own ticket") && ok;
+    // Script letters: F verified Final, f unverifiable Final, E directional End, X bytes.
+    auto consume = [&](const std::string& script) {
+        PortableTranscript rx;
+        for (const char c : script) {
+            if (c == 'F') rx.accept_final(verified, false, 0);
+            if (c == 'f') rx.accept_final(false, false, 0);
+            if (c == 'E') rx.server_end();
+            if (c == 'X') rx.server_extra();
+        }
+        return rx;
+    };
+    struct Row { const char* script; bool keep, ack, violation; const char* label; };
+    const std::vector<Row> rows = {
+        {"FE", true, true, false, "verified Final then one End"},
+        {"F", true, false, false, "missing End"},
+        {"EF", false, false, true, "End before Final"},
+        {"FEE", true, false, true, "duplicate End"},
+        {"FX", true, false, true, "trailing content before End"},
+        {"FEX", true, false, true, "content after End"},
+        {"FF", true, false, true, "second Final"},
+        {"fE", false, false, false, "unverifiable Final"},
+        {"E", false, false, true, "End without any Final"},
+        {"", false, false, false, "nothing received"},
+    };
+    for (const auto& row : rows) {
+        const auto rec = consume(row.script).receipt(true);
+        ok = say(rec.keep_final == row.keep && rec.ack_eligible == row.ack && rec.transport_violation == row.violation,
+                 std::string("receipt: ") + row.label) && ok;
+    }
+    ok = say(!consume("FE").receipt(false).ack_eligible, "End after the receipt window: no Ack") && ok;
+    // Exhaustive: over every script of up to three events, only exactly "FE" grants receipt.
+    const std::string alphabet = "FfEX";
+    int granted = 0, scripts = 0;
+    std::vector<std::string> all = {""};
+    for (int len = 1; len <= 3; ++len) {
+        std::vector<std::string> next;
+        for (const auto& prefix : all) if (static_cast<int>(prefix.size()) == len - 1) for (char c : alphabet) next.push_back(prefix + c);
+        all.insert(all.end(), next.begin(), next.end());
+    }
+    for (const auto& sc : all) {
+        ++scripts;
+        if (consume(sc).receipt(true).ack_eligible) { ++granted; ok = say(sc == "FE", "only FE grants receipt, not " + sc) && ok; }
+    }
+    ok = say(scripts == 85 && granted == 1, "exactly one of 85 scripts grants receipt") && ok;
+    return ok;
+}
+
+bool arch002_crossing_transcript_consumer() {
+    bool ok = true;
+    const std::array<std::uint8_t, 16> nonce{{7, 7, 7}};
+    Rig r; r.entry.arm();
+    const auto t = r.submit("obey:pre");
+    ok = say(r.entry.wait_reached(), "engine entered") && ok;
+    FakeServer srv(*r.w, t, nonce);
+    srv.cancel(1, nonce, t.id);
+    srv.cancel(2, nonce, t.id);
+    srv.progress_tick();
+    r.entry.release();
+    ok = say(ready(t), "ticket settles") && ok;
+    srv.settle();
+    const std::size_t sealed_size = srv.transcript.size();
+    srv.cancel(3, nonce, t.id);   // crossing control after the Final, before the client Ack
+    ok = say(srv.transcript.size() == sealed_size && srv.worker_calls == 2 && srv.client_seq == 4 && !srv.violated,
+             "crossing Cancel drained: no additional ACK, no worker call, sequence consumed") && ok;
+    // Independent receiver: checks the actual ordered output frame by frame.
+    auto consume = [&](const std::vector<OutFrame>& tx, PortableTranscript& rx) {
+        bool order = !tx.empty() && tx.front().kind == Out::Accepted, body = false;
+        std::uint32_t seq = 0, last_cancel = 0;
+        for (const auto& f : tx) {
+            if (f.kind == Out::End) { rx.server_end(); continue; }
+            if (rx.final_consumed || rx.end_seen) { rx.server_extra(); continue; }
+            order = order && f.seq == seq++;
+            if (f.kind == Out::CancelAck) {
+                order = order && !body && p1::cancel_ack_pair_valid(f.status, f.phase) && f.cancel_seq == last_cancel + 1;
+                last_cancel = f.cancel_seq;
+            }
+            if (f.kind == Out::Body) { order = order && !body; body = true; }
+            if (f.kind == Out::Final) {
+                const bool valid = u64(f.final, 40) == t.id && (u32(f.final, 24) != 0) == body && f.final[0] == 5 && f.final[1] == 8 &&
+                                   (u32(f.final, 36) & 1u) == 1u;
+                rx.accept_final(valid, (u32(f.final, 36) & 8u) != 0, static_cast<std::uint8_t>(u32(f.final, 32)));
+            }
+        }
+        return order && last_cancel == 2;
+    };
+    PortableTranscript rx;
+    ok = say(consume(srv.transcript, rx), "receiver: Accepted, owed ACKs 1 and 2, Body, Final in order") && ok;
+    const auto rec = rx.receipt(true);
+    ok = say(rx.final_valid && rec.keep_final && rec.ack_eligible && !rec.transport_violation, "receiver grants receipt at the End") && ok;
+    // The same transcript with a stray ACK after the Final: Final kept, no receipt.
+    auto tampered = srv.transcript;
+    tampered.insert(tampered.end() - 1, OutFrame{Out::CancelAck, static_cast<std::uint32_t>(sealed_size), 1, 2, 3});
+    PortableTranscript rx2;
+    (void) consume(tampered, rx2);
+    const auto rec2 = rx2.receipt(true);
+    ok = say(rec2.keep_final && !rec2.ack_eligible && rec2.transport_violation, "ACK after the Final: Final kept, no receipt") && ok;
+    // A transcript cut before its End: Final kept, receipt withheld.
+    auto cut = srv.transcript; cut.pop_back();
+    PortableTranscript rx3;
+    (void) consume(cut, rx3);
+    ok = say(rx3.receipt(true).keep_final && !rx3.receipt(true).ack_eligible, "no End: Final kept, no receipt") && ok;
+    return ok;
+}
+
 // =============================================================================================
 // NSH2-SEC-002
 // =============================================================================================
@@ -1215,6 +1525,10 @@ std::vector<Case> cases() {
         {"arch002.trailing_preserves_final", arch002_trailing_preserves_final},
         {"arch002.crossing_ack_order", arch002_crossing_ack_order},
         {"arch002.fresh_epoch_no_replay", arch002_fresh_epoch_no_replay},
+        {"arch002.mock_peer_grammar", arch002_mock_peer_grammar},
+        {"arch002.refusal9_bytes", arch002_refusal9_bytes},
+        {"arch002.receipt_end_consumer", arch002_receipt_end_consumer},
+        {"arch002.crossing_transcript_consumer", arch002_crossing_transcript_consumer},
         {"sec002.future_not_retired", sec002_future_not_retired},
         {"sec002.retire_ticket_match", sec002_retire_ticket_match},
         {"sec002.seal_before_envelope", sec002_seal_before_envelope},
