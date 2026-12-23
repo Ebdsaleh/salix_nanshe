@@ -37,4 +37,35 @@ FinalDecision encode_final(const nanshe::core::InferenceWorker::Result& result, 
 // 2 (Running); statuses 3 and 4 pair with phase 3 (Finished); everything else is illegal.
 bool cancel_ack_pair_valid(std::uint16_t status, std::uint8_t phase) noexcept;
 
+// ---- NSH2-ARCH-002: epoch truth and bounded transcript receipt -------------------------------
+
+// What the client knows about admission of its Prompt. Unknown from the moment a Prompt may
+// have been delivered until an Accepted or a refusal settles it.
+enum class AdmissionKnowledge : std::uint8_t { NotAdmitted, Unknown, Admitted };
+enum class EpochState : std::uint8_t { Known, Uncertain };
+struct EpochObservation {
+    AdmissionKnowledge admission = AdmissionKnowledge::NotAdmitted;
+    bool final_valid = false;      // a validated Final for this exchange is held
+    std::uint8_t diagnostic = 0;   // the held Final's diagnostic (9 = HistoryEpochUncertain)
+    bool history_unknown = false;  // the held Final reported history unknown (flag bit 3)
+};
+// Client epoch rule. An Uncertain epoch never returns to Known here (only adopt_fresh_epoch).
+EpochState observe_epoch(EpochState current, EpochObservation observation) noexcept;
+// The only way out of an Uncertain epoch: an explicit owner/operator reset to a different,
+// nonzero server epoch. Never automatic; never a replay.
+bool adopt_fresh_epoch(std::array<std::uint8_t, 16> previous, std::array<std::uint8_t, 16> next,
+                       bool explicit_owner_reset) noexcept;
+
+// Events of the fake connection adapter (B only). ServerEnd is an explicit, directional end of
+// the server transcript supplied by the fake adapter; it is not a protocol frame and not a
+// claim about any real pipe or socket.
+enum class TranscriptEvent : std::uint8_t { ServerFrame, ServerEnd, Deadline, Disconnect };
+struct ReceiptDecision {
+    bool keep_final = false;            // the validated Final remains the outcome
+    bool ack_eligible = false;          // the client may send its Ack
+    bool transport_violation = false;   // the transcript is invalid (reported, never hidden)
+};
+ReceiptDecision decide_receipt(bool valid_final, bool positive_server_end, bool trailing_bytes,
+                               bool within_receipt_window) noexcept;
+
 } // namespace nanshe::transport::nsh2p1

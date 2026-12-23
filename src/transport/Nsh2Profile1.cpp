@@ -189,4 +189,34 @@ bool cancel_ack_pair_valid(std::uint16_t status, std::uint8_t phase) noexcept {
     return false;
 }
 
+// The epoch becomes Uncertain on: a diagnostic-9 refusal (even after an earlier verified Final
+// whose Ack was lost), a history-unknown Final, or loss of the response while admission is not
+// disproven (Unknown counts: a Prompt that may have been delivered can have been admitted).
+EpochState observe_epoch(EpochState current, EpochObservation o) noexcept {
+    if (current == EpochState::Uncertain) return EpochState::Uncertain;
+    if (o.diagnostic == 9) return EpochState::Uncertain;
+    if (o.history_unknown) return EpochState::Uncertain;
+    if (!o.final_valid && o.admission != AdmissionKnowledge::NotAdmitted) return EpochState::Uncertain;
+    return EpochState::Known;
+}
+
+bool adopt_fresh_epoch(std::array<std::uint8_t, 16> previous, std::array<std::uint8_t, 16> next,
+                       bool explicit_owner_reset) noexcept {
+    bool nonzero = false;
+    for (auto b : next) if (b) nonzero = true;
+    return explicit_owner_reset && nonzero && next != previous;
+}
+
+// A validated Final is always kept. The Ack is permitted only after the adapter's explicit
+// positive end of the server transcript, inside the receipt window, with no bytes after the
+// Final; any such bytes (before or after the end) make the transcript a reported violation.
+ReceiptDecision decide_receipt(bool valid_final, bool positive_server_end, bool trailing_bytes,
+                               bool within_receipt_window) noexcept {
+    ReceiptDecision d;
+    d.keep_final = valid_final;
+    d.transport_violation = trailing_bytes;
+    d.ack_eligible = valid_final && positive_server_end && !trailing_bytes && within_receipt_window;
+    return d;
+}
+
 } // namespace nanshe::transport::nsh2p1

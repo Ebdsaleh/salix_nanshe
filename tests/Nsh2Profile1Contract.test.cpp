@@ -623,6 +623,269 @@ bool qa001_worker_terminal_truth() {
     return ok;
 }
 
+// =============================================================================================
+// NSH2-ARCH-002
+// =============================================================================================
+
+// Inert fake server connection loop (test only): one total order of events for one ticket,
+// with owed CancelAcks reserved before the seal, uncommitted Progress dropped at the seal,
+// then at most one Body, exactly one Final and an explicit directional ServerEnd. Worker and
+// Final facts come from the real worker (cancel_observe) and the product encoder.
+enum class Out { Accepted, Progress, CancelAck, Body, Final, End };
+struct OutFrame {
+    Out kind; std::uint32_t seq = 0; std::uint16_t status = 0; std::uint8_t phase = 0; std::uint32_t cancel_seq = 0;
+    std::array<std::uint8_t, 80> final{};
+};
+struct FakeServer {
+    W& w; W::Ticket ticket; std::array<std::uint8_t, 16> nonce;
+    bool sealed = false, violated = false, progress_pending = false, final_written = false;
+    std::uint32_t server_seq = 0, client_seq = 1;
+    int cancels = 0, worker_calls = 0;
+    std::vector<OutFrame> owed, transcript;
+    FakeServer(W& worker, W::Ticket t, std::array<std::uint8_t, 16> n) : w(worker), ticket(std::move(t)), nonce(n) {
+        transcript.push_back({Out::Accepted, server_seq++});
+    }
+    void cancel(std::uint32_t seq, std::array<std::uint8_t, 16> n, std::uint64_t ticket_id) {
+        if (violated) return;   // a crossing Cancel after the Final (before the client Ack) is still drained
+        if (seq != client_seq || ++cancels > 8 || n != nonce || ticket_id != ticket.id) { violated = true; return; }
+        ++client_seq;
+        if (sealed) return;   // crossing control: drained and counted, no ACK, no worker call
+        const auto obs = w.cancel_observe(ticket.instance, ticket.id);
+        ++worker_calls;
+        const int status = sel_status(obs.result);
+        const std::uint8_t ph = sel_phase(obs.phase);
+        if (status == 0 || !p1::cancel_ack_pair_valid(static_cast<std::uint16_t>(status), ph)) { violated = true; return; }
+        owed.push_back({Out::CancelAck, 0, static_cast<std::uint16_t>(status), ph, seq});
+    }
+    void progress_tick() { if (!sealed) progress_pending = true; }
+    void commit_progress() {   // a Progress write starts: from now on it is committed
+        if (progress_pending && !sealed && owed.empty()) { transcript.push_back({Out::Progress, server_seq++}); progress_pending = false; }
+    }
+    void settle() {   // the settlement event: seal, owed ACKs, Body, Final, End
+        if (violated) return;
+        sealed = true;
+        progress_pending = false;   // uncommitted Progress is dropped, never owed
+        for (auto f : owed) { f.seq = server_seq++; transcript.push_back(f); }
+        owed.clear();
+        const auto d = p1::encode_final(ticket.result.get(), ticket.id, true);
+        if (d.disposition != p1::FinalDisposition::Emit) { violated = true; return; }   // adapter fault: no Final
+        const std::uint32_t body = u32(d.payload, 24);
+        if (body) transcript.push_back({Out::Body, server_seq++});
+        OutFrame f{Out::Final, server_seq++}; f.final = d.payload; transcript.push_back(f);
+        final_written = true;
+        transcript.push_back({Out::End, 0});
+    }
+};
+
+bool transcript_well_formed(const FakeServer& s, const std::string& label) {
+    bool ok = !s.violated && !s.transcript.empty() && s.transcript.front().kind == Out::Accepted;
+    std::uint32_t expect = 0; int finals = 0, bodies = 0; bool after_final = false;
+    for (const auto& f : s.transcript) {
+        if (f.kind == Out::End) { ok = ok && after_final; continue; }
+        ok = ok && f.seq == expect++ && !after_final;
+        if (f.kind == Out::Body) { ++bodies; ok = ok && finals == 0; }
+        if (f.kind == Out::Final) { ++finals; after_final = true; }
+        if (f.kind == Out::CancelAck) ok = ok && p1::cancel_ack_pair_valid(f.status, f.phase) && bodies == 0 && finals == 0;
+    }
+    ok = ok && finals == 1 && bodies <= 1 && s.transcript.back().kind == Out::End;
+    return say(ok, label + ": transcript order (contiguous sequence, ACKs before Body, one Final, then End)");
+}
+
+bool arch002_accepted_lost() {
+    bool ok = true;
+    using AK = p1::AdmissionKnowledge; using ES = p1::EpochState;
+    // Prompt may have been delivered, Accepted never arrived, connection lost.
+    ok = say(p1::observe_epoch(ES::Known, {AK::Unknown, false, 0, false}) == ES::Uncertain,
+             "Prompt sent, Accepted lost, connection closed: epoch Uncertain") && ok;
+    ok = say(p1::observe_epoch(ES::Known, {AK::Admitted, false, 0, false}) == ES::Uncertain, "Accepted then loss: Uncertain") && ok;
+    ok = say(p1::observe_epoch(ES::Known, {AK::NotAdmitted, false, 0, false}) == ES::Known, "nothing delivered: Known") && ok;
+    ok = say(p1::observe_epoch(ES::Known, {AK::NotAdmitted, true, 2, false}) == ES::Known, "valid BadInput refusal: Known") && ok;
+    // Why it matters: the real worker admitted and committed history although the client never
+    // saw Accepted.
+    Rig r;
+    auto g = typed_result(TurnOutcome::Completed, StopReason::ModelEog, StructureCheck::NotApplicable, "answer", 2, 1, 1);
+    g.history_committed = true; r.typed->script["q"] = g;
+    const auto t = r.submit("q");
+    ok = say(ready(t), "server-side ticket settles") && ok;
+    const auto d = p1::encode_final(t.result.get(), t.id, true);
+    ok = say(d.disposition == p1::FinalDisposition::Emit && (u32(d.payload, 36) & 2u) == 2u,
+             "server committed history for a ticket the client cannot confirm") && ok;
+    return ok;
+}
+
+bool arch002_refusal9_epoch() {
+    bool ok = true;
+    using AK = p1::AdmissionKnowledge; using ES = p1::EpochState;
+    // A verified Final, then the client's Ack was lost: the client is Known; the server is not.
+    auto state = p1::observe_epoch(ES::Known, {AK::Admitted, true, 0, false});
+    ok = say(state == ES::Known, "verified Final with Ack lost: client still Known") && ok;
+    // Next connection: the server refuses with diagnostic 9 (ticket 0, before admission).
+    state = p1::observe_epoch(state, {AK::NotAdmitted, true, 9, false});
+    ok = say(state == ES::Uncertain, "diagnostic 9 makes the client epoch Uncertain") && ok;
+    ok = say(p1::observe_epoch(ES::Known, {AK::Unknown, true, 9, false}) == ES::Uncertain, "diagnostic 9 with unknown admission") && ok;
+    ok = say(p1::observe_epoch(ES::Known, {AK::Admitted, true, 9, false}) == ES::Uncertain,
+             "diagnostic 9 after an Accepted (contradictory): fails closed to Uncertain") && ok;
+    for (std::uint8_t d : {std::uint8_t{2}, std::uint8_t{3}, std::uint8_t{4}})
+        ok = say(p1::observe_epoch(ES::Known, {AK::NotAdmitted, true, d, false}) == ES::Known, "other refusal diagnostics stay Known") && ok;
+    // Uncertainty persists through later ordinary valid exchanges.
+    ok = say(p1::observe_epoch(ES::Uncertain, {AK::Admitted, true, 0, false}) == ES::Uncertain, "Uncertain persists") && ok;
+    // History-unknown Final (normalised engine exception, flag bit 3) is also a trigger.
+    Rig r;
+    const auto t = r.submit("throw:failure");
+    ok = say(ready(t), "exception settles") && ok;
+    const auto d = p1::encode_final(t.result.get(), t.id, false);
+    const bool unknown = d.disposition == p1::FinalDisposition::Emit && (u32(d.payload, 36) & 8u) == 8u;
+    ok = say(unknown && p1::observe_epoch(ES::Known, {AK::Admitted, true, 0, unknown}) == ES::Uncertain,
+             "history-unknown Final makes the epoch Uncertain") && ok;
+    return ok;
+}
+
+bool arch002_ack_requires_end() {
+    bool ok = true;
+    // A validated Final with no positive server end by the receipt deadline: keep it, no Ack.
+    auto d = p1::decide_receipt(true, false, false, true);
+    ok = say(d.keep_final && !d.ack_eligible && !d.transport_violation, "no ServerEnd yet: keep Final, withhold Ack") && ok;
+    d = p1::decide_receipt(true, false, false, false);
+    ok = say(d.keep_final && !d.ack_eligible, "receipt deadline passed without ServerEnd: keep Final, no Ack") && ok;
+    d = p1::decide_receipt(true, true, false, true);
+    ok = say(d.keep_final && d.ack_eligible && !d.transport_violation, "Final + ServerEnd in the window: Ack") && ok;
+    d = p1::decide_receipt(true, true, false, false);
+    ok = say(d.keep_final && !d.ack_eligible, "ServerEnd after the receipt window: no Ack") && ok;
+    d = p1::decide_receipt(false, true, false, true);
+    ok = say(!d.keep_final && !d.ack_eligible, "no valid Final: nothing to keep or acknowledge") && ok;
+    // Through the fake adapter: the Ack decision is taken only when the End event is seen.
+    Rig r;
+    const auto t = r.submit("x");
+    ok = say(ready(t), "ticket settles") && ok;
+    FakeServer srv(*r.w, t, {{1}});
+    srv.settle();
+    ok = transcript_well_formed(srv, "simple exchange") && ok;
+    bool final_seen = false, acked = false;
+    for (const auto& f : srv.transcript) {
+        if (f.kind == Out::Final) { final_seen = true; ok = say(!p1::decide_receipt(true, false, false, true).ack_eligible, "Final alone does not permit the Ack") && ok; }
+        if (f.kind == Out::End) acked = p1::decide_receipt(final_seen, true, false, true).ack_eligible;
+    }
+    ok = say(acked, "Ack permitted at the explicit ServerEnd") && ok;
+    return ok;
+}
+
+bool arch002_trailing_preserves_final() {
+    bool ok = true;
+    auto d = p1::decide_receipt(true, false, true, true);
+    ok = say(d.keep_final && !d.ack_eligible && d.transport_violation, "bytes after Final before End: Final kept, transcript invalid") && ok;
+    d = p1::decide_receipt(true, true, true, true);
+    ok = say(d.keep_final && !d.ack_eligible && d.transport_violation, "bytes after End: contradictory adapter transcript reported") && ok;
+    d = p1::decide_receipt(false, false, true, true);
+    ok = say(!d.keep_final && !d.ack_eligible && d.transport_violation, "trailing bytes without a valid Final") && ok;
+    d = p1::decide_receipt(true, false, false, true);
+    ok = say(d.keep_final && !d.transport_violation, "disconnect after Final without End: kept, not a violation") && ok;
+    return ok;
+}
+
+bool arch002_crossing_ack_order() {
+    bool ok = true;
+    const std::array<std::uint8_t, 16> nonce{{7, 7, 7}};
+    // Two Cancels before the seal: both ACKs owed and written before Body/Final; a Progress tick
+    // that was never committed is dropped at the seal; a crossing Cancel after the seal gets
+    // no ACK and no worker call but consumes its sequence.
+    {
+        Rig r; r.entry.arm();
+        const auto t = r.submit("obey:pre");
+        ok = say(r.entry.wait_reached(), "engine entered") && ok;
+        FakeServer srv(*r.w, t, nonce);
+        srv.cancel(1, nonce, t.id);
+        srv.cancel(2, nonce, t.id);
+        srv.progress_tick();
+        r.entry.release();
+        ok = say(ready(t), "ticket settles") && ok;
+        srv.settle();
+        srv.cancel(3, nonce, t.id);
+        ok = transcript_well_formed(srv, "two Cancels then seal") && ok;
+        std::vector<Out> kinds; for (const auto& f : srv.transcript) kinds.push_back(f.kind);
+        ok = say(kinds == std::vector<Out>{Out::Accepted, Out::CancelAck, Out::CancelAck, Out::Body, Out::Final, Out::End},
+                 "exact frame order") && ok;
+        ok = say(srv.transcript[1].status == 1 && srv.transcript[1].phase == 2 && srv.transcript[1].cancel_seq == 1 &&
+                 srv.transcript[2].status == 2 && srv.transcript[2].phase == 2 && srv.transcript[2].cancel_seq == 2,
+                 "ACK (1,Running) for Cancel 1, (2,Running) for Cancel 2") && ok;
+        ok = say(srv.worker_calls == 2 && srv.client_seq == 4, "crossing Cancel: no worker call, sequence consumed (next client seq 4)") && ok;
+        ok = say((u32(srv.transcript[4].final, 36) & 1u) == 1u && srv.transcript[4].final[0] == 5, "Final Cancelled with recorded flag") && ok;
+    }
+    // Settled before the loop sealed: the ACK is (4, Finished), still before Body/Final.
+    {
+        Rig r;
+        const auto t = r.submit("x");
+        ok = say(ready(t) && r.wait_retired(t.id), "settled before the seal is processed") && ok;
+        FakeServer srv(*r.w, t, nonce);
+        srv.cancel(1, nonce, t.id);
+        srv.settle();
+        ok = transcript_well_formed(srv, "settled-before-seal") && ok;
+        ok = say(srv.transcript.size() >= 2 && srv.transcript[1].kind == Out::CancelAck && srv.transcript[1].status == 4 &&
+                 srv.transcript[1].phase == 3, "AlreadyFinished ACK (4,3) before Body") && ok;
+        ok = say((u32(srv.transcript[3].final, 36) & 1u) == 0u, "terminal record not rewritten by the late Cancel") && ok;
+    }
+    // Committed Progress stays; ACK owed after it; violations stop the loop before any worker call.
+    {
+        Rig r; r.entry.arm();
+        const auto t = r.submit("ignore");
+        ok = say(r.entry.wait_reached(), "engine entered") && ok;
+        FakeServer srv(*r.w, t, nonce);
+        srv.progress_tick(); srv.commit_progress();
+        srv.cancel(1, nonce, t.id);
+        r.entry.release();
+        ok = say(ready(t), "settles") && ok;
+        srv.settle();
+        std::vector<Out> kinds; for (const auto& f : srv.transcript) kinds.push_back(f.kind);
+        ok = say(kinds == std::vector<Out>{Out::Accepted, Out::Progress, Out::CancelAck, Out::Body, Out::Final, Out::End},
+                 "committed Progress kept, then owed ACK, Body, Final") && ok;
+        FakeServer bad(*r.w, t, nonce);
+        const std::array<std::uint8_t, 16> wrong{{9}};
+        bad.cancel(1, wrong, t.id);
+        ok = say(bad.violated && bad.worker_calls == 0, "wrong nonce: violation, no worker call") && ok;
+        FakeServer many(*r.w, t, nonce);
+        for (std::uint32_t i = 1; i <= 9; ++i) many.cancel(i, nonce, t.id);
+        ok = say(many.violated && many.worker_calls == 8, "ninth Cancel is a violation") && ok;
+        FakeServer gap(*r.w, t, nonce);
+        gap.cancel(2, nonce, t.id);
+        ok = say(gap.violated && gap.worker_calls == 0, "sequence gap: violation") && ok;
+    }
+    return ok;
+}
+
+bool arch002_fresh_epoch_no_replay() {
+    bool ok = true;
+    using AK = p1::AdmissionKnowledge; using ES = p1::EpochState;
+    std::array<std::uint8_t, 16> a{{1, 2, 3}}, b{{4, 5, 6}}, zero{};
+    ok = say(p1::adopt_fresh_epoch(a, b, true), "explicit reset to a different nonzero epoch") && ok;
+    ok = say(!p1::adopt_fresh_epoch(a, a, true), "same epoch is not fresh") && ok;
+    ok = say(!p1::adopt_fresh_epoch(a, zero, true), "zero epoch is not fresh") && ok;
+    ok = say(!p1::adopt_fresh_epoch(a, b, false), "no automatic reset") && ok;
+    // No observation ever returns an Uncertain epoch to Known.
+    bool sticky = true;
+    for (auto ak : {AK::NotAdmitted, AK::Unknown, AK::Admitted})
+        for (bool fv : {false, true})
+            for (std::uint8_t d = 0; d <= 9; ++d)
+                for (bool hu : {false, true})
+                    if (p1::observe_epoch(ES::Uncertain, {ak, fv, d, hu}) != ES::Uncertain) sticky = false;
+    ok = say(sticky, "Uncertain is sticky across every observation") && ok;
+    // No replay: after the loss the client sends nothing; only an explicit new epoch (a new
+    // child/worker) runs a new Prompt, once.
+    int old_calls = 0;
+    {
+        Rig r;
+        const auto t = r.submit("q");
+        ok = say(ready(t), "first exchange settles") && ok;
+        auto state = p1::observe_epoch(ES::Known, {AK::Unknown, false, 0, false});
+        ok = say(state == ES::Uncertain, "loss makes the epoch Uncertain") && ok;
+        old_calls = r.typed->engine_calls();
+    }
+    ok = say(old_calls == 1, "the old epoch's engine ran exactly once (no automatic resubmission)") && ok;
+    Rig fresh;
+    ok = say(p1::adopt_fresh_epoch(a, b, true), "operator adopts the fresh epoch") && ok;
+    const auto t2 = fresh.submit("new prompt");
+    ok = say(ready(t2) && fresh.typed->engine_calls() == 1, "the fresh epoch runs the new Prompt once") && ok;
+    return ok;
+}
+
 using Fn = std::function<bool()>;
 struct Case { const char* name; Fn fn; };
 std::vector<Case> cases() {
@@ -633,6 +896,12 @@ std::vector<Case> cases() {
         {"qa001.atomic_cancel_pairs", qa001_atomic_cancel_pairs},
         {"qa001.staged_compat", qa001_staged_compat},
         {"qa001.worker_terminal_truth", qa001_worker_terminal_truth},
+        {"arch002.accepted_lost", arch002_accepted_lost},
+        {"arch002.refusal9_epoch", arch002_refusal9_epoch},
+        {"arch002.ack_requires_end", arch002_ack_requires_end},
+        {"arch002.trailing_preserves_final", arch002_trailing_preserves_final},
+        {"arch002.crossing_ack_order", arch002_crossing_ack_order},
+        {"arch002.fresh_epoch_no_replay", arch002_fresh_epoch_no_replay},
     };
 }
 } // namespace

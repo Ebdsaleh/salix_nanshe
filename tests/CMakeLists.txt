@@ -1111,7 +1111,9 @@ else()
     target_compile_options(nanshe_nsh2_r02_contract_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 foreach(scenario IN ITEMS qa001.typed_table qa001.normalised_shapes qa001.fail_closed_origin
-        qa001.atomic_cancel_pairs qa001.staged_compat qa001.worker_terminal_truth)
+        qa001.atomic_cancel_pairs qa001.staged_compat qa001.worker_terminal_truth
+        arch002.accepted_lost arch002.refusal9_epoch arch002.ack_requires_end
+        arch002.trailing_preserves_final arch002.crossing_ack_order arch002.fresh_epoch_no_replay)
     add_test(NAME "nanshe.nsh2.r02.${scenario}" COMMAND nanshe_nsh2_r02_contract_test "${scenario}")
     set_tests_properties("nanshe.nsh2.r02.${scenario}" PROPERTIES TIMEOUT 60 LABELS "nsh2")
 endforeach()
