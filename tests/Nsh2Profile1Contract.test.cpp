@@ -1057,6 +1057,37 @@ struct PortableTranscript {
     }
 };
 
+// Independent receiver for the crossing fixture (runbook 003 extraction of the former local
+// lambda): checks the actual ordered output frame by frame. Order means Accepted first, a
+// contiguous server sequence, owed ACKs 1 and 2 (the fixture's two pre-seal Cancels) in order
+// before the Body, at most one Body, then the Final; the Final is validated separately against
+// the expected ticket.
+bool consume_crossing_transcript(const std::vector<OutFrame>& tx, std::uint64_t expected_ticket, PortableTranscript& rx) {
+    bool order = !tx.empty() && tx.front().kind == Out::Accepted, body = false;
+    std::uint32_t seq = 0, last_cancel = 0;
+    for (const auto& f : tx) {
+        if (f.kind == Out::End) { rx.server_end(); continue; }
+        if (rx.final_consumed || rx.end_seen) { rx.server_extra(); continue; }
+        order = order && f.seq == seq++;
+        if (f.kind == Out::CancelAck) {
+            order = order && !body && p1::cancel_ack_pair_valid(f.status, f.phase) && f.cancel_seq == last_cancel + 1;
+            last_cancel = f.cancel_seq;
+        }
+        if (f.kind == Out::Body) { order = order && !body; body = true; }
+        if (f.kind == Out::Final) {
+            const bool valid = u64(f.final, 40) == expected_ticket && (u32(f.final, 24) != 0) == body && f.final[0] == 5 &&
+                               f.final[1] == 8 && (u32(f.final, 36) & 1u) == 1u;
+            rx.accept_final(valid, (u32(f.final, 36) & 8u) != 0, static_cast<std::uint8_t>(u32(f.final, 32)));
+        }
+    }
+    // Runbook 003: the order/owed-ACK verdict is part of the one receipt decision. An invalid
+    // transcript is recorded as a transport violation here (never by the caller), so receipt is
+    // withheld while a separately validated Final is still kept.
+    const bool valid_order = order && last_cancel == 2;
+    if (!valid_order) rx.server_extra();
+    return valid_order;
+}
+
 bool arch002_mock_peer_grammar() {
     bool ok = true;
     using PD = PromptDisposition;
@@ -1253,43 +1284,88 @@ bool arch002_crossing_transcript_consumer() {
     srv.cancel(3, nonce, t.id);   // crossing control after the Final, before the client Ack
     ok = say(srv.transcript.size() == sealed_size && srv.worker_calls == 2 && srv.client_seq == 4 && !srv.violated,
              "crossing Cancel drained: no additional ACK, no worker call, sequence consumed") && ok;
-    // Independent receiver: checks the actual ordered output frame by frame.
-    auto consume = [&](const std::vector<OutFrame>& tx, PortableTranscript& rx) {
-        bool order = !tx.empty() && tx.front().kind == Out::Accepted, body = false;
-        std::uint32_t seq = 0, last_cancel = 0;
-        for (const auto& f : tx) {
-            if (f.kind == Out::End) { rx.server_end(); continue; }
-            if (rx.final_consumed || rx.end_seen) { rx.server_extra(); continue; }
-            order = order && f.seq == seq++;
-            if (f.kind == Out::CancelAck) {
-                order = order && !body && p1::cancel_ack_pair_valid(f.status, f.phase) && f.cancel_seq == last_cancel + 1;
-                last_cancel = f.cancel_seq;
-            }
-            if (f.kind == Out::Body) { order = order && !body; body = true; }
-            if (f.kind == Out::Final) {
-                const bool valid = u64(f.final, 40) == t.id && (u32(f.final, 24) != 0) == body && f.final[0] == 5 && f.final[1] == 8 &&
-                                   (u32(f.final, 36) & 1u) == 1u;
-                rx.accept_final(valid, (u32(f.final, 36) & 8u) != 0, static_cast<std::uint8_t>(u32(f.final, 32)));
-            }
-        }
-        return order && last_cancel == 2;
-    };
     PortableTranscript rx;
-    ok = say(consume(srv.transcript, rx), "receiver: Accepted, owed ACKs 1 and 2, Body, Final in order") && ok;
+    ok = say(consume_crossing_transcript(srv.transcript, t.id, rx), "receiver: Accepted, owed ACKs 1 and 2, Body, Final in order") && ok;
     const auto rec = rx.receipt(true);
     ok = say(rx.final_valid && rec.keep_final && rec.ack_eligible && !rec.transport_violation, "receiver grants receipt at the End") && ok;
     // The same transcript with a stray ACK after the Final: Final kept, no receipt.
     auto tampered = srv.transcript;
     tampered.insert(tampered.end() - 1, OutFrame{Out::CancelAck, static_cast<std::uint32_t>(sealed_size), 1, 2, 3});
     PortableTranscript rx2;
-    (void) consume(tampered, rx2);
+    (void) consume_crossing_transcript(tampered, t.id, rx2);
     const auto rec2 = rx2.receipt(true);
     ok = say(rec2.keep_final && !rec2.ack_eligible && rec2.transport_violation, "ACK after the Final: Final kept, no receipt") && ok;
     // A transcript cut before its End: Final kept, receipt withheld.
     auto cut = srv.transcript; cut.pop_back();
     PortableTranscript rx3;
-    (void) consume(cut, rx3);
+    (void) consume_crossing_transcript(cut, t.id, rx3);
     ok = say(rx3.receipt(true).keep_final && !rx3.receipt(true).ack_eligible, "no End: Final kept, no receipt") && ok;
+    return ok;
+}
+
+bool arch002_order_gates_receipt() {
+    bool ok = true;
+    // The genuine crossing transcript (two pre-seal Cancels, then settle).
+    const std::array<std::uint8_t, 16> nonce{{7, 7, 7}};
+    Rig r; r.entry.arm();
+    const auto t = r.submit("obey:pre");
+    ok = say(r.entry.wait_reached(), "engine entered") && ok;
+    FakeServer srv(*r.w, t, nonce);
+    srv.cancel(1, nonce, t.id);
+    srv.cancel(2, nonce, t.id);
+    r.entry.release();
+    ok = say(ready(t), "ticket settles") && ok;
+    srv.settle();
+    const std::vector<OutFrame> tx = srv.transcript;
+    const bool shape = tx.size() == 6 && tx[0].kind == Out::Accepted && tx[1].kind == Out::CancelAck && tx[2].kind == Out::CancelAck &&
+                       tx[3].kind == Out::Body && tx[4].kind == Out::Final && tx[5].kind == Out::End;
+    ok = say(shape, "genuine transcript: Accepted, ACK 1, ACK 2, Body, Final, End") && ok;
+    if (!shape) return false;
+    // Keeps the genuine Final and End and renumbers the remaining server frames contiguously.
+    auto renumber = [](std::vector<OutFrame> v) {
+        std::uint32_t n = 0;
+        for (auto& f : v) if (f.kind != Out::End) f.seq = n++;
+        return v;
+    };
+    struct Variant { const char* label; std::vector<OutFrame> frames; };
+    auto missing_second = tx; missing_second.erase(missing_second.begin() + 2);
+    auto missing_first = tx; missing_first.erase(missing_first.begin() + 1);
+    auto ack_after_body = tx; std::swap(ack_after_body[2], ack_after_body[3]);
+    auto accepted_late = tx; std::swap(accepted_late[0], accepted_late[1]);
+    auto gap_all_owed = tx; for (std::size_t i = 3; i + 1 < gap_all_owed.size(); ++i) ++gap_all_owed[i].seq;
+    auto duplicate_seq = tx; duplicate_seq[3].seq = duplicate_seq[2].seq;
+    // 1. An ordinary missing owed acknowledgement (ACK 2) with a contiguous sequence.
+    {
+        PortableTranscript rx;
+        const bool order = consume_crossing_transcript(renumber(missing_second), t.id, rx);
+        const auto rec = rx.receipt(true);
+        ok = say(!order && rx.final_valid, "missing owed ACK: order invalid, the genuine Final still valid") && ok;
+        ok = say(!rec.ack_eligible && rec.transport_violation, "receipt withheld when owed acknowledgement is absent") && ok;
+        ok = say(rec.keep_final, "missing owed ACK: the valid Final is kept") && ok;
+    }
+    // 2. Further invalid orders: the result stays valid, receipt never follows.
+    const std::vector<Variant> invalid = {
+        {"missing first owed ACK", renumber(missing_first)},
+        {"benign out-of-order delivery (ACK after Body)", renumber(ack_after_body)},
+        {"Accepted not first", renumber(accepted_late)},
+        {"sequence gap (ACK 2 dropped, not renumbered)", missing_second},
+        {"sequence gap with every owed ACK present", gap_all_owed},
+        {"duplicate sequence number with every owed ACK present", duplicate_seq},
+    };
+    for (const auto& v : invalid) {
+        PortableTranscript rx;
+        const bool order = consume_crossing_transcript(v.frames, t.id, rx);
+        const auto rec = rx.receipt(true);
+        ok = say(!order && rx.final_valid && rec.keep_final && !rec.ack_eligible && rec.transport_violation,
+                 std::string("order gates receipt, Final kept: ") + v.label) && ok;
+    }
+    // 3. The genuine ordered transcript with one End still grants receipt.
+    {
+        PortableTranscript rx;
+        const bool order = consume_crossing_transcript(tx, t.id, rx);
+        const auto rec = rx.receipt(true);
+        ok = say(order && rec.keep_final && rec.ack_eligible && !rec.transport_violation, "valid ordered transcript: receipt granted") && ok;
+    }
     return ok;
 }
 
@@ -1847,6 +1923,7 @@ std::vector<Case> cases() {
         {"arch002.refusal9_bytes", arch002_refusal9_bytes},
         {"arch002.receipt_end_consumer", arch002_receipt_end_consumer},
         {"arch002.crossing_transcript_consumer", arch002_crossing_transcript_consumer},
+        {"arch002.order_gates_receipt", arch002_order_gates_receipt},
         {"sec002.future_not_retired", sec002_future_not_retired},
         {"sec002.retire_ticket_match", sec002_retire_ticket_match},
         {"sec002.seal_before_envelope", sec002_seal_before_envelope},
