@@ -25,6 +25,7 @@
 #include <future>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -1507,6 +1508,323 @@ bool sec002_quarantine_monitor_stop() {
     return ok;
 }
 
+// ---- SEC-002 runbook 002: portable supervisor, event order and stop-wake spy (test-local) -------
+
+struct PortableEvent { std::uint64_t tick; std::uint64_t sequence; bool deadline; };
+
+// Controller for one inert portable session over one real worker. It holds the exact instance
+// and ticket from submission until both positive retirements (worker and transport) are
+// consumed, refuses any further submission before that, keeps quarantine and unknown history
+// sticky, applies every deadline of both sides on their own clocks, and owns its monitor thread
+// (stopped and joined, never detached; no engine hard-stop).
+struct PortableSupervisor {
+    W* worker = nullptr;
+    bool holding = false, quarantined = false, history_unavailable = false, stopped = false;
+    std::uint64_t held_instance = 0, held_ticket = 0;
+    int consumed = 0;
+    // Server clock (connect T0) and client clock (its own origin): separate TurnDeadlines.
+    TD server{}, client{};
+    std::uint64_t stop_notice_at = TD::kNever;
+    bool accepted = false, final_written = false, receipt = false, client_final = false, client_ack = false;
+    bool accepted_expired = false, delivery_expired = false, receipt_expired = false, client_final_expired = false,
+         client_ack_expired = false, stop_notice = false;
+    // Monitor: controller-owned; its virtual wait is released only by an observed stop wake.
+    std::thread monitor;
+    std::mutex m; std::condition_variable cv;
+    bool stop_requested = false, parked = false, wake_observed = false, abort = false, watchdog = false, retired_seen = false;
+    int wake_observations = 0;
+
+    // Consumes one positive proof for exactly the held instance and ticket. worker_retired must be
+    // the caller's W::wait_retired outcome for that ticket; a true is re-checked against this
+    // controller's own worker, so a mutated caller boolean is never worker proof. Unknown history
+    // and quarantine stay unavailable whatever retirement says; the decision is p1::next_reuse.
+    bool consume_retirement(const W::Ticket& t, bool settled, bool worker_retired, bool io_retired, bool history_known) noexcept {
+        if (!holding || t.id == 0 || t.instance != held_instance || t.id != held_ticket) return false;
+        if (!history_known) history_unavailable = true;
+        bool proof = worker_retired;
+        if (proof && worker != nullptr) {
+            try {
+                W::Ticket held; held.instance = held_instance; held.id = held_ticket;
+                proof = worker->wait_retired(held, std::chrono::milliseconds(1));
+            } catch (...) { proof = false; }
+        }
+        if (p1::next_reuse(settled, proof, !history_unavailable, quarantined, io_retired) != p1::ReuseState::Available) return false;
+        holding = false; ++consumed;
+        return true;
+    }
+    bool may_submit() const noexcept { return !holding && !quarantined && !history_unavailable && !stopped; }
+    void apply_deadline(std::uint64_t tick) noexcept {
+        if (!accepted && !p1::deadline_open(tick, server.accepted)) accepted_expired = true;
+        if (!final_written && !p1::deadline_open(tick, server.delivery)) delivery_expired = true;
+        if (final_written && !receipt && !p1::deadline_open(tick, server.receipt)) receipt_expired = true;
+        if (!client_final && !p1::deadline_open(tick, client.delivery)) client_final_expired = true;
+        if (client_final && !client_ack && !p1::deadline_open(tick, client.receipt)) client_ack_expired = true;
+        if (!client_final && !p1::deadline_open(tick, stop_notice_at)) stop_notice = true;   // nonterminal
+        if (holding && !p1::deadline_open(tick, server.settlement)) quarantined = true;      // sticky
+    }
+    void stop_monitor() noexcept {
+        try {
+            { std::lock_guard<std::mutex> l(m); stop_requested = true; }
+            if (worker) (void) worker->request_stop(InferenceDispatchQueue::StopMode::DiscardPending);
+            if (monitor.joinable()) monitor.join();
+        } catch (...) {}
+        stopped = true;
+    }
+};
+
+bool sec002_proof_before_next_submit() {
+    bool ok = true;
+    Rig r, other;
+    PortableSupervisor sup; sup.worker = r.w.get();
+    auto submit = [&](const std::string& p) {
+        W::Ticket t;
+        if (!sup.may_submit()) return t;
+        t = r.submit(p);
+        sup.holding = true; sup.held_instance = t.instance; sup.held_ticket = t.id;
+        return t;
+    };
+    const auto slice = std::chrono::milliseconds(20);
+    r.entry.arm();
+    const auto a = submit("a");
+    ok = say(a.id == 1 && r.entry.wait_reached(), "A submitted and held by the controller") && ok;
+    ok = say(!sup.may_submit() && submit("extra").id == 0, "extra submission refused while A is held") && ok;
+    ok = say(!sup.consume_retirement(a, false, r.w->wait_retired(a, slice), true, true), "transport-only proof leaves Held") && ok;
+    ok = say(!sup.consume_retirement(a, false, true, true, true), "a mutated caller boolean is not worker proof") && ok;
+    r.entry.release();
+    ok = say(ready(a) && r.wait_retired(a.id), "A settled and retired") && ok;
+    // Another worker's real proof for the same numeric ticket 1, and a never-issued ticket.
+    const auto o = other.submit("o");
+    ok = say(ready(o) && other.wait_retired(o.id) && o.id == a.id && o.instance != a.instance, "other worker's ticket 1 retired") && ok;
+    ok = say(!sup.consume_retirement(o, true, other.w->wait_retired(o, slice), true, true), "wrong-worker proof leaves Held") && ok;
+    W::Ticket wrong = a; wrong.id = a.id + 1;
+    ok = say(!sup.consume_retirement(wrong, true, r.w->wait_retired(wrong, slice), true, true), "wrong-ticket proof leaves Held") && ok;
+    const bool proof = r.w->wait_retired(a, slice);
+    ok = say(proof && !sup.consume_retirement(a, true, proof, false, true), "worker proof without transport retirement leaves Held") && ok;
+    ok = say(!sup.may_submit(), "still Held after partial proofs") && ok;
+    ok = say(sup.consume_retirement(a, true, r.w->wait_retired(a, slice), true, true) && sup.consumed == 1 && sup.may_submit(),
+             "paired same-A proof consumed once: next submission permitted") && ok;
+    ok = say(!sup.consume_retirement(a, true, r.w->wait_retired(a, slice), true, true) && sup.consumed == 1, "a proof is consumed once") && ok;
+    // B: unknown history stays unavailable whatever retirement says.
+    const auto b = submit("b");
+    ok = say(b.id == 2 && ready(b) && r.wait_retired(b.id), "B submitted, settled and retired") && ok;
+    ok = say(!sup.consume_retirement(b, true, r.w->wait_retired(b, slice), true, false) && !sup.may_submit(),
+             "history unknown: unavailable despite both retirements") && ok;
+    ok = say(!sup.consume_retirement(b, true, r.w->wait_retired(b, slice), true, true) && !sup.may_submit(),
+             "unknown history stays unavailable (sticky)") && ok;
+    // Latest-only retirement: a newer ticket E on the same worker (submitted outside this
+    // controller) retires after the held D. D's proof is then gone; a caller's true is re-checked
+    // and rejected, so the controller stays Held (fail closed) instead of trusting the boolean.
+    {
+        Rig z;
+        PortableSupervisor zs; zs.worker = z.w.get();
+        const auto dd = z.submit("d");
+        zs.holding = true; zs.held_instance = dd.instance; zs.held_ticket = dd.id;
+        ok = say(ready(dd) && z.wait_retired(dd.id), "D settled and retired") && ok;
+        const auto ee = z.submit("e");
+        ok = say(ready(ee) && z.wait_retired(ee.id), "a newer ticket E retired on the same worker") && ok;
+        ok = say(!z.w->wait_retired(dd, slice), "D's retirement is no longer observable (latest-only)") && ok;
+        ok = say(!zs.consume_retirement(dd, true, true, true, true) && !zs.may_submit(),
+                 "negative control: a caller's true for D is re-checked and rejected (Held)") && ok;
+    }
+    // C on a fresh controller: the settlement cutoff passes while held; a late proof never clears it.
+    Rig q;
+    PortableSupervisor qs; qs.worker = q.w.get();
+    qs.server = TD::at_connect(0); qs.server.prompt_complete(1000); qs.server.settlement_trigger(3000);   // cutoff 13000
+    q.entry.arm();
+    const auto c = q.submit("c");
+    qs.holding = true; qs.held_instance = c.instance; qs.held_ticket = c.id;
+    ok = say(q.entry.wait_reached(), "C held in the engine") && ok;
+    qs.apply_deadline(12999);
+    ok = say(!qs.quarantined, "before the settlement cutoff: not quarantined") && ok;
+    qs.apply_deadline(13000);
+    ok = say(qs.quarantined && !qs.may_submit(), "at the cutoff with no proof: Quarantined") && ok;
+    q.entry.release();
+    ok = say(ready(c) && q.wait_retired(c.id), "C settles and retires late") && ok;
+    ok = say(!qs.consume_retirement(c, true, q.w->wait_retired(c, slice), true, true) && qs.quarantined && !qs.may_submit(),
+             "late paired proof cannot clear Quarantined") && ok;
+    return ok;
+}
+
+bool sec002_deadline_dispatch() {
+    bool ok = true;
+    enum Kind : std::uint64_t { Accepted = 1, FinalWrite, AckIn, ClientFinal, ClientAck };
+    auto io = [](PortableSupervisor& s, std::uint64_t kind, std::uint64_t tick) {
+        if (kind == Accepted && !s.accepted_expired && !s.accepted) s.accepted = true;
+        if (kind == FinalWrite && !s.delivery_expired && !s.final_written) { s.final_written = true; s.server.final_written(tick); }
+        if (kind == AckIn && s.final_written && !s.receipt_expired && !s.receipt) s.receipt = true;
+        if (kind == ClientFinal && !s.client_final_expired && !s.client_final) { s.client_final = true; s.client.final_written(tick); }
+        if (kind == ClientAck && s.client_final && !s.client_ack_expired && !s.client_ack) s.client_ack = true;
+    };
+    // One serial dispatch path; the event's sequence carries the I/O kind for non-deadline events.
+    auto dispatch = [&](PortableSupervisor& s, std::vector<PortableEvent> evs) {
+        // Deterministic order: tick, then every deadline before any I/O at that tick (expiry wins
+        // at equality), then sequence. The input's arrival order never matters.
+        std::stable_sort(evs.begin(), evs.end(), [](const PortableEvent& a, const PortableEvent& b) {
+            if (a.tick != b.tick) return a.tick < b.tick;
+            if (a.deadline != b.deadline) return a.deadline;
+            return a.sequence < b.sequence;
+        });
+        for (const auto& e : evs) { if (e.deadline) s.apply_deadline(e.tick); else io(s, e.sequence, e.tick); }
+    };
+    auto session = [](PortableSupervisor& s) {
+        s.server = TD::at_connect(1000); s.server.prompt_complete(4000);   // accepted 9000, turn 244000, delivery cap 254000
+        s.client = TD::at_connect(50); s.client.prompt_complete(70);       // client clock: Final deadline 250070
+    };
+    {   // Accepted at its deadline: expiry first, even with the I/O listed first; one tick early is valid.
+        PortableSupervisor s; session(s);
+        ok = say(s.server.accepted == 9000 && s.server.turn == 244000, "server Accepted 5 s, turn 240 s") && ok;
+        dispatch(s, {{9000, Accepted, false}, {9000, 100, true}});
+        ok = say(s.accepted_expired && !s.accepted, "Accepted at the deadline tick loses to expiry (reversed input)") && ok;
+        dispatch(s, {{9500, Accepted, false}});
+        ok = say(!s.accepted, "post-expiry Accepted never restores admission") && ok;
+        PortableSupervisor e; session(e);
+        dispatch(e, {{8999, Accepted, false}, {9000, 100, true}});
+        ok = say(e.accepted && !e.accepted_expired, "Accepted one tick early is accepted") && ok;
+    }
+    {   // Server Final write at the delivery deadline, then the receipt deadline for the Ack.
+        PortableSupervisor s; session(s); s.accepted = true; s.server.sealed(100000);
+        ok = say(s.server.delivery == 110000, "delivery = min(seal + 10 s, prompt + 250 s)") && ok;
+        dispatch(s, {{110000, FinalWrite, false}, {110000, 100, true}});
+        ok = say(s.delivery_expired && !s.final_written, "Final at the delivery tick loses to expiry") && ok;
+        PortableSupervisor f; session(f); f.accepted = true; f.server.sealed(100000);
+        dispatch(f, {{109999, FinalWrite, false}, {110000, 100, true}});
+        ok = say(f.final_written && f.server.receipt == 114999, "Final one tick early; receipt = min(Final + 5 s, connect + 265 s)") && ok;
+        dispatch(f, {{114999, AckIn, false}, {114999, 100, true}});
+        ok = say(f.receipt_expired && !f.receipt, "Ack at the receipt tick loses to expiry") && ok;
+        PortableSupervisor g; session(g); g.accepted = true; g.server.sealed(100000);
+        dispatch(g, {{109999, FinalWrite, false}, {114998, AckIn, false}, {114999, 100, true}});
+        ok = say(g.receipt && !g.receipt_expired, "Ack one tick early is received") && ok;
+        dispatch(g, {{200000, FinalWrite, false}});
+        g.server.final_written(200000); g.server.sealed(200000);
+        ok = say(g.server.receipt == 114999 && g.server.delivery == 110000, "duplicate Final or seal never extends the server envelope") && ok;
+        PortableSupervisor late; session(late); late.accepted = true; late.server.sealed(252000);
+        ok = say(late.server.delivery == 254000, "late seal: delivery capped at prompt + 250 s") && ok;
+        PortableSupervisor cap; session(cap); cap.accepted = true; cap.server.sealed(253000);
+        dispatch(cap, {{253999, FinalWrite, false}, {254000, 100, true}});
+        ok = say(cap.final_written && cap.server.receipt == 258999, "latest valid Final: receipt = Final + 5 s (< connect + 265 s)") && ok;
+        TD bound = TD::at_connect(1000); bound.final_written(262000);   // unreachable through valid timing; the cap still holds
+        ok = say(bound.receipt == 266000, "receipt never later than connect + 265 s") && ok;
+    }
+    {   // Client clock: Final deadline send-complete + 250 s; Ack cap Final + 5 s; Stop notice click + 5 s.
+        PortableSupervisor s; session(s);
+        ok = say(s.client.delivery == 250070, "client Final deadline = send-complete + 250 s on the client clock") && ok;
+        dispatch(s, {{250070, ClientFinal, false}, {250070, 100, true}});
+        ok = say(s.client_final_expired && !s.client_final, "client Final at its deadline loses to expiry") && ok;
+        dispatch(s, {{260000, ClientFinal, false}});
+        ok = say(!s.client_final, "post-expiry Final never restores the client envelope") && ok;
+        PortableSupervisor c; session(c);
+        dispatch(c, {{250069, ClientFinal, false}, {250070, 100, true}});
+        ok = say(c.client_final && c.client.receipt == 255069, "client Final one tick early; Ack cap Final + 5 s") && ok;
+        dispatch(c, {{255069, ClientAck, false}, {255069, 100, true}});
+        ok = say(c.client_ack_expired && !c.client_ack, "client Ack at its cap loses to expiry") && ok;
+        PortableSupervisor k; session(k);
+        dispatch(k, {{250069, ClientFinal, false}, {255068, ClientAck, false}, {255069, 100, true}});
+        ok = say(k.client_ack, "client Ack one tick early is sent") && ok;
+        PortableSupervisor n; session(n);
+        const std::uint64_t click = 1000;
+        n.stop_notice_at = click + 5000;
+        dispatch(n, {{5999, 100, true}});
+        ok = say(!n.stop_notice, "no Stop notice before click + 5 s") && ok;
+        dispatch(n, {{6000, ClientFinal, false}, {6000, 100, true}});
+        ok = say(n.stop_notice && n.client_final, "Stop notice at click + 5 s is nonterminal: the Final still arrives") && ok;
+    }
+    {   // First settlement trigger wins; the turn deadline itself is a trigger; saturation, no wrap.
+        PortableSupervisor s; session(s);
+        ok = say(s.server.settlement == 254000, "settlement = turn + 10 s before any trigger") && ok;
+        s.server.settlement_trigger(20000); s.server.settlement_trigger(30000); s.server.settlement_trigger(19000);
+        ok = say(s.server.settlement == 29000, "first applicable (earliest) trigger wins; later ones never extend") && ok;
+        PortableSupervisor sat; sat.client.prompt_complete(TD::kNever - 5);
+        sat.apply_deadline(TD::kNever - 1);
+        ok = say(sat.client.delivery == TD::kNever && !sat.client_final_expired, "saturated client deadline never wraps") && ok;
+    }
+    return ok;
+}
+
+bool sec002_stop_wake_path() {
+    bool ok = true;
+    // Test-only notification spy (runbook 002): replaces the worker's stop notification, counts
+    // exactly one observation, forwards notify_all on the worker's retirement condition variable
+    // and so releases the supervisor's virtual wait. Policy Omit models a missing notification.
+    struct Spy {
+        PortableSupervisor* sup = nullptr;
+        bool omit = false;
+        static void notify(void* c, std::condition_variable& retirement_cv) noexcept {
+            auto* spy = static_cast<Spy*>(c);
+            if (spy->omit) return;
+            try {
+                { std::lock_guard<std::mutex> l(spy->sup->m); ++spy->sup->wake_observations; spy->sup->wake_observed = true; }
+                spy->sup->cv.notify_all();
+            } catch (...) {}
+            retirement_cv.notify_all();
+        }
+    };
+    auto run = [&](bool omit, const std::string& label) {
+        PortableSupervisor sup; Spy spy; spy.sup = &sup; spy.omit = omit;
+        Gate entry;
+        auto engine = std::make_unique<Typed>(); engine->entry = &entry;
+        WorkerTestObservers o; o.context = &spy; o.retirement_stop_notify = &Spy::notify;
+        auto w = InferenceWorkerTestAccess::make(std::move(engine), o);
+        sup.worker = w.get();
+        entry.arm();
+        W::SubmitOptions so; so.adaptive = true; so.intent = TaskIntent::QuickChat;
+        const auto t = w->submit("held", so);
+        sup.holding = true; sup.held_instance = t.instance; sup.held_ticket = t.id;
+        ok = say(entry.wait_reached(), label + ": ticket held, not retired") && ok;
+        sup.monitor = std::thread([&sup, t] {
+            if (sup.worker->wait_retired(t, std::chrono::milliseconds(1))) {
+                std::lock_guard<std::mutex> l(sup.m); sup.retired_seen = true; return;
+            }
+            // Not retired: park in the deterministic virtual wait. Only an observed stop wake (or
+            // the test's explicit abort) releases it; the watchdog is a hang guard, never a pass.
+            std::unique_lock<std::mutex> l(sup.m);
+            sup.parked = true; sup.cv.notify_all();
+            if (!sup.cv.wait_for(l, kBound, [&] { return sup.wake_observed || sup.abort; })) sup.watchdog = true;
+        });
+        {
+            std::unique_lock<std::mutex> l(sup.m);
+            ok = say(sup.cv.wait_for(l, kBound, [&] { return sup.parked; }), label + ": monitor parked before the stop") && ok;
+        }
+        bool parked_after_omitted = false;
+        if (!omit) {
+            sup.stop_monitor();   // request_stop -> the worker's notification call site -> the spy -> release
+        } else {
+            (void) w->request_stop(InferenceDispatchQueue::StopMode::DiscardPending);   // notification omitted
+            {
+                std::lock_guard<std::mutex> l(sup.m);
+                parked_after_omitted = !sup.wake_observed && sup.wake_observations == 0;
+                sup.abort = true;
+            }
+            sup.cv.notify_all();
+            sup.stop_monitor();
+        }
+        const int observed = sup.wake_observations;
+        const bool by_wake = sup.wake_observed && !sup.watchdog && !sup.retired_seen && !sup.abort;
+        const bool joined = !sup.monitor.joinable() && sup.stopped;
+        const bool still_held = !w->wait_retired(t, std::chrono::milliseconds(1)) &&
+                                !sup.consume_retirement(t, false, w->wait_retired(t, std::chrono::milliseconds(1)), true, true) &&
+                                !sup.may_submit();
+        entry.open();
+        w->stop_and_join(InferenceDispatchQueue::StopMode::DiscardPending);
+        return std::make_tuple(observed, by_wake, joined, still_held, parked_after_omitted);
+    };
+    {
+        const auto [observed, by_wake, joined, still_held, unused] = run(false, "stop wake");
+        (void) unused;
+        ok = say(observed == 1, "exactly one observed stop wake") && ok;
+        ok = say(by_wake, "monitor's virtual wait released by the observed notification") && ok;
+        ok = say(joined, "controller-owned monitor joined (no detach)") && ok;
+        ok = say(still_held, "positive retirement still required: ticket held, no next submission") && ok;
+    }
+    {
+        // Control: an omitted notification is a named missing observation (no elapsed-time test).
+        const auto [observed, by_wake, joined, still_held, parked_after_omitted] = run(true, "omitted-notification control");
+        ok = say(parked_after_omitted, "control: after the stop request the monitor is still parked (missing wake observation)") && ok;
+        ok = say(observed == 0 && !by_wake, "control: omitted notification yields no wake observation") && ok;
+        ok = say(joined && still_held, "control: monitor joined, ticket still held") && ok;
+    }
+    return ok;
+}
+
 using Fn = std::function<bool()>;
 struct Case { const char* name; Fn fn; };
 std::vector<Case> cases() {
@@ -1535,6 +1853,9 @@ std::vector<Case> cases() {
         {"sec002.tie_at_deadline", sec002_tie_at_deadline},
         {"sec002.cancel_click_clock", sec002_cancel_click_clock},
         {"sec002.quarantine_monitor_stop", sec002_quarantine_monitor_stop},
+        {"sec002.proof_before_next_submit", sec002_proof_before_next_submit},
+        {"sec002.deadline_dispatch", sec002_deadline_dispatch},
+        {"sec002.stop_wake_path", sec002_stop_wake_path},
     };
 }
 } // namespace

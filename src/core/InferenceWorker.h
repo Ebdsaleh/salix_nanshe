@@ -54,6 +54,10 @@ struct WorkerTestObservers {
     // After the job's queue slot is released (worker retirement): its result is already
     // settled and has_inflight() is false until the worker thread takes the next job.
     Observer after_retire = nullptr;
+    // NSH2-SEC-002 (runbook 002): when set, request_stop() invokes this hook with the worker's
+    // retirement condition variable in place of its own notify_all(); the hook must notify it.
+    // Unset (always, outside tests): request_stop() calls retirement_cv_.notify_all() itself.
+    void (*retirement_stop_notify)(void* context, std::condition_variable& retirement_cv) noexcept = nullptr;
 };
 
 class InferenceWorker final {

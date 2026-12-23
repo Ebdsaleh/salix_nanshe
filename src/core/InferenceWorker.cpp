@@ -202,7 +202,10 @@ std::size_t InferenceWorker::request_stop(InferenceDispatchQueue::StopMode mode)
     // Nonblocking stop: the dedicated worker will finish active decoding.
     const std::size_t discarded = queue_.request_stop(mode);
     { std::lock_guard<std::mutex> lock(mutex_); }   // order the stop before any waiter re-check
-    retirement_cv_.notify_all();                       // a stop wakes every retirement waiter
+    if (observers_.retirement_stop_notify != nullptr)
+        observers_.retirement_stop_notify(observers_.context, retirement_cv_);   // test hook notifies this cv
+    else
+        retirement_cv_.notify_all();                   // a stop wakes every retirement waiter
     return discarded;
 }
 
