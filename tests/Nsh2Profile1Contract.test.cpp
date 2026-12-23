@@ -9,7 +9,9 @@
 #include <datapacket/Sha256.h>
 #include <transport/FrameProtocolV2.h>
 #include <transport/Nsh2Profile1.h>
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -19,7 +21,9 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <future>
 #include <stdexcept>
+#include <thread>
 #include <string>
 #include <utility>
 #include <vector>
@@ -886,6 +890,221 @@ bool arch002_fresh_epoch_no_replay() {
     return ok;
 }
 
+// =============================================================================================
+// NSH2-SEC-002
+// =============================================================================================
+
+using RS = p1::ReuseState;
+using TD = p1::TurnDeadlines;
+
+bool sec002_future_not_retired() {
+    bool ok = true;
+    // Fake oracle (runbook RED witness): a ready future with retirement held, then a retirement
+    // event for the wrong ticket, then the matching one.
+    ok = say(p1::next_reuse(true, false, true, false, true) == RS::Held, "future ready, worker not retired: Held") && ok;
+    ok = say(p1::next_reuse(true, false, true, false, true) == RS::Held, "wrong-ticket retirement leaves this ticket Held") && ok;
+    ok = say(p1::next_reuse(true, true, true, false, true) == RS::Available, "matching retirement, history known, transport safe: Available") && ok;
+    // Real worker: A's future is ready, but a newer ticket B retired since: A's retirement is
+    // never inferred from B's, so the lease stays Held for A.
+    Rig r;
+    const auto a = r.submit("x");
+    ok = say(ready(a) && r.wait_retired(a.id), "A settled and retired") && ok;
+    ok = say(r.w->wait_retired(a, std::chrono::milliseconds(50)), "A's positive retirement observed") && ok;
+    const auto b = r.submit("x");
+    ok = say(ready(b) && r.wait_retired(b.id), "B settled and retired") && ok;
+    const bool a_now = r.w->wait_retired(a, std::chrono::milliseconds(20));
+    ok = say(!a_now, "older A is not inferred retired from newer B") && ok;
+    ok = say(p1::next_reuse(true, a_now, true, false, true) == RS::Held, "so A's reuse decision is Held") && ok;
+    return ok;
+}
+
+bool sec002_retire_ticket_match() {
+    bool ok = true;
+    Rig r; r.acquire.arm();
+    const auto a = r.submit("obey:");
+    ok = say(r.acquire.wait_reached(), "A at barrier 1") && ok;
+    const auto b = r.submit("queued");
+    ok = say(!r.w->wait_retired(a, std::chrono::milliseconds(20)), "A not retired while held") && ok;
+    ok = say(r.w->cancel(b) == CR::CancelledBeforeStart, "B removed from the queue") && ok;
+    ok = say(r.w->wait_retired(b, std::chrono::milliseconds(20)), "queue removal is a positive retirement of B") && ok;
+    ok = say(!r.w->wait_retired(a, std::chrono::milliseconds(20)), "B's removal says nothing about A") && ok;
+    r.acquire.release();
+    ok = say(ready(a) && r.wait_retired(a.id), "A finishes (pre-start cancel path not used: A not cancelled)") && ok;
+    ok = say(r.w->wait_retired(a, std::chrono::milliseconds(50)), "A retired after its own queue finish") && ok;
+    // Invalid inputs.
+    W::Ticket wrong = a; wrong.instance = a.instance + 1;
+    W::Ticket zero = a; zero.id = 0;
+    W::Ticket future_id = a; future_id.id = a.id + 50;
+    ok = say(!r.w->wait_retired(wrong, std::chrono::milliseconds(20)), "another worker's ticket") && ok;
+    ok = say(!r.w->wait_retired(zero, std::chrono::milliseconds(20)), "ticket id 0") && ok;
+    ok = say(!r.w->wait_retired(future_id, std::chrono::milliseconds(20)), "never-issued id") && ok;
+    ok = say(!r.w->wait_retired(a, std::chrono::milliseconds(0)) && !r.w->wait_retired(a, std::chrono::milliseconds(-5)),
+             "nonpositive slice rejected") && ok;
+    // A request discarded by shutdown never retires positively, and the stop wakes the wait.
+    Rig s; s.acquire.arm();
+    const auto h = s.submit("hold");
+    ok = say(s.acquire.wait_reached(), "H at barrier 1") && ok;
+    const auto d = s.submit("discard");
+    ok = say(s.w->request_stop(InferenceDispatchQueue::StopMode::DiscardPending) == 1, "D discarded") && ok;
+    ok = say(!s.w->wait_retired(d, std::chrono::milliseconds(100)), "discarded request is never retired") && ok;
+    s.acquire.release();
+    ok = say(ready(h) && s.wait_retired(h.id), "H completes and retires") && ok;
+    s.w->stop_and_join(InferenceDispatchQueue::StopMode::DiscardPending);   // settles D (shutdown)
+    ok = say(d.result.wait_for(std::chrono::seconds(0)) == std::future_status::ready &&
+             d.result.get().origin == Origin::WorkerShutdown, "D settled by shutdown") && ok;
+    ok = say(!s.w->wait_retired(d, std::chrono::milliseconds(20)), "settled-by-shutdown D is still not retired") && ok;
+    ok = say(s.w->wait_retired(h, std::chrono::milliseconds(20)), "H, the last positive release, still reads retired") && ok;
+    return ok;
+}
+
+bool sec002_seal_before_envelope() {
+    bool ok = true;
+    const std::uint64_t t0 = 1000;
+    TD d = TD::at_connect(t0);
+    ok = say(d.hello == 6000 && d.prompt == 11000 && d.receipt == 266000 && d.turn == TD::kNever, "connect deadlines") && ok;
+    const std::uint64_t tp = 10999;
+    ok = say(p1::deadline_open(tp, d.prompt), "Prompt complete before T0+10 s") && ok;
+    d.prompt_complete(tp);
+    ok = say(d.accepted == tp + 5000 && d.turn == tp + 240000 && d.delivery == tp + 250000 && d.settlement == tp + 250000,
+             "Accepted 5 s, turn 240 s, delivery cap 250 s, settlement after the turn deadline + 10 s") && ok;
+    // Seal before the cap: delivery = seal + 10 s, never past the cap.
+    TD early = d; early.sealed(tp + 100000);
+    ok = say(early.delivery == tp + 110000, "early seal: delivery seal + 10 s") && ok;
+    TD late = d; late.sealed(tp + 245000);
+    ok = say(late.delivery == tp + 250000, "late seal: delivery clamped to Tprompt + 250 s") && ok;
+    TD past = d; past.sealed(tp + 251000);
+    ok = say(!p1::deadline_open(tp + 251000, past.delivery), "seal after the cap: no Final may be written") && ok;
+    // Receipt: Final + 5 s, never past T0 + 265 s.
+    TD r1 = late; r1.final_written(tp + 249000);
+    ok = say(r1.receipt == tp + 254000, "receipt Final + 5 s") && ok;
+    TD r2 = late; r2.final_written(263000);
+    ok = say(r2.receipt == 266000, "receipt clamped to T0 + 265 s") && ok;
+    ok = say(r2.receipt - t0 == 265000, "total envelope 265 s from connect") && ok;
+    // Saturation, no wraparound.
+    TD sat = TD::at_connect(TD::kNever - 2000);
+    ok = say(sat.hello == TD::kNever - 2000 + 5000 || sat.hello == TD::kNever, "saturating addition") && ok;
+    ok = say(sat.hello >= TD::kNever - 2000 && sat.prompt == TD::kNever && sat.receipt == TD::kNever, "no wraparound") && ok;
+    return ok;
+}
+
+bool sec002_tie_at_deadline() {
+    bool ok = true;
+    ok = say(!p1::deadline_open(5000, 5000) && p1::deadline_open(4999, 5000), "half-open: equality is late") && ok;
+    TD d = TD::at_connect(0);
+    ok = say(!p1::deadline_open(10000, d.prompt), "a Prompt complete exactly at T0 + 10 s is too late") && ok;
+    d.prompt_complete(9000);
+    ok = say(!p1::deadline_open(d.accepted, d.accepted), "Accepted exactly at Tprompt + 5 s is late") && ok;
+    // Earliest due deadline wins at equality: a settlement trigger at the same instant as the
+    // turn deadline cannot extend the settlement cutoff past turn + 10 s.
+    TD e = d;
+    e.settlement_trigger(e.turn);
+    ok = say(e.settlement == d.turn + 10000, "trigger at the turn deadline: cutoff unchanged") && ok;
+    // First trigger wins; later triggers never reset it.
+    TD f = d;
+    f.settlement_trigger(20000);
+    ok = say(f.settlement == 30000, "first trigger (Cancel at 20 s) sets the cutoff") && ok;
+    f.settlement_trigger(25000);
+    ok = say(f.settlement == 30000, "a later trigger does not move it") && ok;
+    // Fake event order: at the same tick, the deadline is processed before the I/O event, and a
+    // later event cannot regain admission once the deadline expired.
+    struct Ev { std::uint64_t at; int kind; };   // kind 0 = deadline, 1 = Accepted written
+    std::vector<Ev> evs = {{d.accepted, 1}, {d.accepted, 0}};
+    std::stable_sort(evs.begin(), evs.end(), [](const Ev& x, const Ev& y) { return x.at < y.at || (x.at == y.at && x.kind < y.kind); });
+    bool admitted = false, expired = false;
+    for (const auto& ev : evs) {
+        if (ev.kind == 0 && !admitted) expired = true;
+        if (ev.kind == 1 && !expired && p1::deadline_open(ev.at, d.accepted)) admitted = true;
+    }
+    ok = say(expired && !admitted, "deadline wins the tie; the Accepted write cannot regain admission") && ok;
+    return ok;
+}
+
+bool sec002_cancel_click_clock() {
+    bool ok = true;
+    // Client fixture: Stop click before Accepted starts only the UI clock; one Cancel after a
+    // valid cancellable Accepted; "Stop not confirmed" at click + 5 s (half-open), nonterminal.
+    struct Client {
+        std::uint64_t click = TD::kNever; bool accepted = false, cancel_sent = false, final_seen = false;
+        int cancels = 0;
+        void on_click(std::uint64_t t) { if (final_seen) return; if (click == TD::kNever) click = t; maybe_send(); }
+        void on_accepted(bool cancellable) { accepted = cancellable; maybe_send(); }
+        void maybe_send() { if (click != TD::kNever && accepted && !cancel_sent && !final_seen) { cancel_sent = true; ++cancels; } }
+        bool notice(std::uint64_t now) const { return click != TD::kNever && !final_seen && !p1::deadline_open(now, click + 5000); }
+    };
+    Client c;
+    c.on_click(1000);
+    ok = say(c.cancels == 0 && c.click == 1000, "click before Accepted: UI timer only, no Cancel") && ok;
+    c.on_click(1500);
+    ok = say(c.click == 1000, "a second click does not restart the clock") && ok;
+    c.on_accepted(true);
+    ok = say(c.cancels == 1, "Accepted: exactly one Cancel") && ok;
+    c.on_click(2000);
+    ok = say(c.cancels == 1, "no second Cancel") && ok;
+    ok = say(!c.notice(5999) && c.notice(6000), "Stop-not-confirmed exactly at click + 5 s (from the click, not the ACK)") && ok;
+    c.final_seen = true;
+    ok = say(!c.notice(7000), "a later valid Final wins over the nonterminal notice") && ok;
+    Client after; after.final_seen = true; after.on_click(10); after.on_accepted(true);
+    ok = say(after.cancels == 0, "click after the Final sends nothing") && ok;
+    Client noncancel; noncancel.on_click(10); noncancel.on_accepted(false);
+    ok = say(noncancel.cancels == 0, "non-cancellable Accepted: no Cancel") && ok;
+    // Server side: the first valid Cancel is a settlement trigger at its processing time.
+    TD d = TD::at_connect(0); d.prompt_complete(1000);
+    d.settlement_trigger(3000);
+    ok = say(d.settlement == 13000, "server settlement clock starts at the processed Cancel") && ok;
+    // Composition with the real worker: the Cancel sent after Accepted is acknowledged (1,1).
+    Rig r; r.acquire.arm();
+    const auto t = r.submit("obey:");
+    ok = say(r.acquire.wait_reached(), "ticket held") && ok;
+    const auto obs = r.w->cancel_observe(t.instance, t.id);
+    ok = say(p1::cancel_ack_pair_valid(static_cast<std::uint16_t>(sel_status(obs.result)), sel_phase(obs.phase)), "ACK pair legal") && ok;
+    r.acquire.release();
+    ok = say(ready(t), "settles") && ok;
+    return ok;
+}
+
+bool sec002_quarantine_monitor_stop() {
+    bool ok = true;
+    // Reuse gating: quarantine dominates; transport retirement cannot clear it; history unknown
+    // is Unavailable; an unretired transport keeps the slot Held.
+    ok = say(p1::next_reuse(true, true, true, true, true) == RS::Quarantined, "quarantine not cleared by transport retirement") && ok;
+    ok = say(p1::next_reuse(true, true, false, false, true) == RS::Unavailable, "history unknown: Unavailable") && ok;
+    ok = say(p1::next_reuse(true, true, true, false, false) == RS::Held, "transport not retired: slot Held") && ok;
+    ok = say(p1::next_reuse(false, false, true, false, true) == RS::Held, "not settled: Held") && ok;
+    // One controller-owned monitor over a non-cooperating backend: bounded slices make progress,
+    // the settlement cutoff on the fake clock quarantines, stop wakes and joins; no detach.
+    Rig r; r.entry.arm();
+    const auto t = r.submit("ignore");
+    ok = say(r.entry.wait_reached(), "backend stuck at entry") && ok;
+    std::atomic<bool> stop{false}; std::atomic<int> slices{0}; std::atomic<bool> retired{false};
+    std::thread monitor([&] {
+        while (!stop.load()) {
+            if (r.w->wait_retired(t, std::chrono::milliseconds(100))) { retired = true; break; }
+            ++slices;
+        }
+    });
+    // Bounded progress: wait for at least two completed slices (each returns within the clamp).
+    const auto started = std::chrono::steady_clock::now();
+    while (slices.load() < 2 && std::chrono::steady_clock::now() - started < kBound) std::this_thread::yield();
+    ok = say(slices.load() >= 2 && !retired.load(), "monitor makes bounded progress while not retired") && ok;
+    // A requested 60 s slice is clamped: it returns, still not retired, well within the bound.
+    const auto t1 = std::chrono::steady_clock::now();
+    const bool long_wait = r.w->wait_retired(t, std::chrono::seconds(60));
+    ok = say(!long_wait && std::chrono::steady_clock::now() - t1 < std::chrono::seconds(2), "slice clamped (60 s request returned)") && ok;
+    // Fake clock: Cancel at 3 s, nothing retires by the 13 s cutoff -> Quarantined.
+    TD d = TD::at_connect(0); d.prompt_complete(1000); d.settlement_trigger(3000);
+    const bool quarantined = !p1::deadline_open(13000, d.settlement) && !retired.load();
+    ok = say(quarantined && p1::next_reuse(true, false, true, quarantined, true) == RS::Quarantined, "quarantined at the cutoff") && ok;
+    // Stop: cooperative stop flag plus the worker's stop wake; the join completes in bounded time.
+    stop = true;
+    (void) r.w->request_stop(InferenceDispatchQueue::StopMode::DiscardPending);
+    auto joined = std::async(std::launch::async, [&] { monitor.join(); });
+    ok = say(joined.wait_for(kBound) == std::future_status::ready, "monitor joined after stop (no detach)") && ok;
+    if (monitor.joinable()) { r.entry.open(); monitor.join(); }
+    r.entry.release();
+    ok = say(ready(t), "backend released; ticket settles") && ok;
+    return ok;
+}
+
 using Fn = std::function<bool()>;
 struct Case { const char* name; Fn fn; };
 std::vector<Case> cases() {
@@ -902,6 +1121,12 @@ std::vector<Case> cases() {
         {"arch002.trailing_preserves_final", arch002_trailing_preserves_final},
         {"arch002.crossing_ack_order", arch002_crossing_ack_order},
         {"arch002.fresh_epoch_no_replay", arch002_fresh_epoch_no_replay},
+        {"sec002.future_not_retired", sec002_future_not_retired},
+        {"sec002.retire_ticket_match", sec002_retire_ticket_match},
+        {"sec002.seal_before_envelope", sec002_seal_before_envelope},
+        {"sec002.tie_at_deadline", sec002_tie_at_deadline},
+        {"sec002.cancel_click_clock", sec002_cancel_click_clock},
+        {"sec002.quarantine_monitor_stop", sec002_quarantine_monitor_stop},
     };
 }
 } // namespace

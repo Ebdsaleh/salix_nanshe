@@ -1113,7 +1113,9 @@ endif()
 foreach(scenario IN ITEMS qa001.typed_table qa001.normalised_shapes qa001.fail_closed_origin
         qa001.atomic_cancel_pairs qa001.staged_compat qa001.worker_terminal_truth
         arch002.accepted_lost arch002.refusal9_epoch arch002.ack_requires_end
-        arch002.trailing_preserves_final arch002.crossing_ack_order arch002.fresh_epoch_no_replay)
+        arch002.trailing_preserves_final arch002.crossing_ack_order arch002.fresh_epoch_no_replay
+        sec002.future_not_retired sec002.retire_ticket_match sec002.seal_before_envelope
+        sec002.tie_at_deadline sec002.cancel_click_clock sec002.quarantine_monitor_stop)
     add_test(NAME "nanshe.nsh2.r02.${scenario}" COMMAND nanshe_nsh2_r02_contract_test "${scenario}")
     set_tests_properties("nanshe.nsh2.r02.${scenario}" PROPERTIES TIMEOUT 60 LABELS "nsh2")
 endforeach()

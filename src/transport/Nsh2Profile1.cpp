@@ -219,4 +219,43 @@ ReceiptDecision decide_receipt(bool valid_final, bool positive_server_end, bool 
     return d;
 }
 
+namespace {
+std::uint64_t sat_add(std::uint64_t a, std::uint64_t b) noexcept {
+    return a > TurnDeadlines::kNever - b ? TurnDeadlines::kNever : a + b;
+}
+std::uint64_t min64(std::uint64_t a, std::uint64_t b) noexcept { return a < b ? a : b; }
+} // namespace
+
+TurnDeadlines TurnDeadlines::at_connect(std::uint64_t t0) noexcept {
+    TurnDeadlines d;
+    d.hello = sat_add(t0, 5000);
+    d.prompt = sat_add(t0, 10000);
+    d.receipt = sat_add(t0, 265000);
+    return d;
+}
+void TurnDeadlines::prompt_complete(std::uint64_t t_prompt) noexcept {
+    turn = sat_add(t_prompt, 240000);
+    accepted = min64(sat_add(t_prompt, 5000), turn);
+    delivery = sat_add(t_prompt, 250000);
+    settlement = min64(settlement, sat_add(turn, 10000));
+}
+void TurnDeadlines::settlement_trigger(std::uint64_t t) noexcept { settlement = min64(settlement, sat_add(t, 10000)); }
+void TurnDeadlines::sealed(std::uint64_t t_seal) noexcept { delivery = min64(delivery, sat_add(t_seal, 10000)); }
+void TurnDeadlines::final_written(std::uint64_t t_final) noexcept { receipt = min64(receipt, sat_add(t_final, 5000)); }
+
+bool deadline_open(std::uint64_t now, std::uint64_t limit) noexcept { return now < limit; }
+
+// Quarantine dominates (transport retirement never clears it); unknown history makes the lease
+// Unavailable until an explicit fresh epoch; otherwise the lease is Held until the ticket is
+// both settled and positively retired by the worker, and the connection slot is Held until the
+// transport has retired. Readiness of the future alone never makes anything Available.
+ReuseState next_reuse(bool settled, bool worker_retired, bool history_known, bool quarantined,
+                      bool transport_retired) noexcept {
+    if (quarantined) return ReuseState::Quarantined;
+    if (!history_known) return ReuseState::Unavailable;
+    if (!settled || !worker_retired) return ReuseState::Held;
+    if (!transport_retired) return ReuseState::Held;
+    return ReuseState::Available;
+}
+
 } // namespace nanshe::transport::nsh2p1

@@ -68,4 +68,32 @@ struct ReceiptDecision {
 ReceiptDecision decide_receipt(bool valid_final, bool positive_server_end, bool trailing_bytes,
                                bool within_receipt_window) noexcept;
 
+// ---- NSH2-SEC-002: same-ticket retirement, finite supervision and deadlines ------------------
+
+// Local monotonic milliseconds of one side only (never compared across hosts). kNever means
+// "not yet scheduled". Every addition saturates. A deadline is open while now < limit, so an
+// event exactly at the limit is late.
+struct TurnDeadlines {
+    static constexpr std::uint64_t kNever = ~std::uint64_t{0};
+    std::uint64_t hello = kNever, prompt = kNever, accepted = kNever, turn = kNever, settlement = kNever,
+                  delivery = kNever, receipt = kNever;
+    // T0 (connect accepted): hello = T0 + 5 s, prompt = T0 + 10 s, receipt cap = T0 + 265 s.
+    static TurnDeadlines at_connect(std::uint64_t t0) noexcept;
+    // Tprompt (complete Prompt, already checked open against `prompt`): accepted =
+    // min(Tprompt + 5 s, Tprompt + 240 s), turn = Tprompt + 240 s, delivery cap = Tprompt +
+    // 250 s, settlement = turn + 10 s (the turn deadline is itself a settlement trigger).
+    void prompt_complete(std::uint64_t t_prompt) noexcept;
+    // A Cancel processed or the connection lost at `t`: settlement = min(settlement, t + 10 s).
+    // The first trigger wins; a later trigger never extends or resets it.
+    void settlement_trigger(std::uint64_t t) noexcept;
+    void sealed(std::uint64_t t_seal) noexcept;        // delivery = min(delivery, Tseal + 10 s)
+    void final_written(std::uint64_t t_final) noexcept; // receipt = min(receipt, Tfinal + 5 s)
+};
+bool deadline_open(std::uint64_t now, std::uint64_t limit) noexcept;
+
+// Reuse of the model lease and of the (fake) connection slot for the next admission.
+enum class ReuseState : std::uint8_t { Held, Available, Quarantined, Unavailable };
+ReuseState next_reuse(bool settled, bool worker_retired, bool history_known, bool quarantined,
+                      bool transport_retired) noexcept;
+
 } // namespace nanshe::transport::nsh2p1

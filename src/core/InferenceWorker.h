@@ -7,6 +7,8 @@
 #include <core/GenerationOutcome.h>
 #include <core/ITypedEngine.h>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <optional>
 
@@ -164,10 +166,18 @@ public:
     std::size_t request_stop(InferenceDispatchQueue::StopMode mode);
     void stop_and_join(InferenceDispatchQueue::StopMode mode);
     bool has_inflight() const;
+    // NSH2-SEC-002: positive same-ticket retirement. True only once this worker has released
+    // the ticket's queue slot (a successful queue finish or queue removal), and only while that
+    // ticket is the most recently retired one: an older id is never inferred from a newer one.
+    // False for another worker's ticket, id 0 or a never-issued id, a nonpositive slice, a
+    // ticket not yet retired when the slice ends, or a stop. The slice is clamped to 100 ms, and
+    // a stop request wakes every waiter.
+    bool wait_retired(const Ticket& ticket, std::chrono::milliseconds slice) const;
     bool is_closed() const;
 
 private:
     CancelObservation cancel_locked(std::uint64_t instance, std::uint64_t id);   // caller holds mutex_
+    void mark_retired_locked(std::uint64_t id) noexcept;                         // caller holds mutex_
     InferenceWorker(std::unique_ptr<IEngine> engine, std::size_t max_pending,
                     std::size_t max_prompt_bytes, const WorkerTestObservers& observers);
     struct Slot {
@@ -197,6 +207,8 @@ private:
     std::map<std::uint64_t, Slot> outstanding_;
     std::deque<Final> finals_;          // at most kRetainedFinals, oldest first
     std::uint64_t last_issued_ = 0;
+    mutable std::condition_variable retirement_cv_;   // notified on a positive retirement or a stop
+    std::uint64_t retired_ticket_id_ = 0;             // guarded by mutex_
     const WorkerTestObservers observers_;   // immutable; empty outside tests
     std::thread worker_;
 };

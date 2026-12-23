@@ -135,6 +135,7 @@ InferenceWorker::CancelObservation InferenceWorker::cancel_locked(std::uint64_t 
             remember_final(id, FinalOutcome::Cancelled, true);
             slot.completion.set_value(std::move(settled));
             outstanding_.erase(it);
+            mark_retired_locked(id);   // the queue removal itself released the slot
             return {CancelResult::CancelledBeforeStart, RequestPhase::Finished};
         }
         // Already handed to the worker thread, which has not started it yet: it checks the
@@ -197,7 +198,26 @@ bool InferenceWorker::cancel_pending(std::uint64_t id) {
 
 std::size_t InferenceWorker::request_stop(InferenceDispatchQueue::StopMode mode) {
     // Nonblocking stop: the dedicated worker will finish active decoding.
-    return queue_.request_stop(mode);
+    const std::size_t discarded = queue_.request_stop(mode);
+    { std::lock_guard<std::mutex> lock(mutex_); }   // order the stop before any waiter re-check
+    retirement_cv_.notify_all();                       // a stop wakes every retirement waiter
+    return discarded;
+}
+
+void InferenceWorker::mark_retired_locked(std::uint64_t id) noexcept {
+    retired_ticket_id_ = id;
+    retirement_cv_.notify_all();
+}
+
+bool InferenceWorker::wait_retired(const Ticket& ticket, std::chrono::milliseconds slice) const {
+    if (slice.count() <= 0) return false;
+    if (slice > std::chrono::milliseconds(100)) slice = std::chrono::milliseconds(100);
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (ticket.instance != instance_ || ticket.id == 0 || ticket.id > last_issued_) return false;
+    // Only a positive release recorded for exactly this ticket counts; settlement, a ready
+    // future, the status ring or a newer ticket's release never do. A stop ends the wait.
+    retirement_cv_.wait_for(lock, slice, [&] { return retired_ticket_id_ == ticket.id || queue_.is_closed(); });
+    return retired_ticket_id_ == ticket.id;
 }
 
 void InferenceWorker::stop_and_join(InferenceDispatchQueue::StopMode mode) {
@@ -308,7 +328,10 @@ void InferenceWorker::run() noexcept {
                 outstanding_.erase(it);
             }
         }
-        (void) queue_.finish(job.id);
+        if (queue_.finish(job.id)) {   // positive release of this ticket's slot only
+            std::lock_guard<std::mutex> lock(mutex_);
+            mark_retired_locked(job.id);
+        }
         if (observers_.after_retire) observers_.after_retire(observers_.context, job.id);
     }
     cancel_unresolved();
