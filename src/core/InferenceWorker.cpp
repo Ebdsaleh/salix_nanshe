@@ -23,8 +23,14 @@ std::uint64_t new_instance() {
 InferenceWorker::InferenceWorker(std::unique_ptr<IEngine> engine,
                                  std::size_t max_pending,
                                  std::size_t max_prompt_bytes)
+    : InferenceWorker(std::move(engine), max_pending, max_prompt_bytes, WorkerTestObservers{}) {}
+
+InferenceWorker::InferenceWorker(std::unique_ptr<IEngine> engine,
+                                 std::size_t max_pending,
+                                 std::size_t max_prompt_bytes,
+                                 const WorkerTestObservers& observers)
     : queue_(max_pending, max_prompt_bytes), engine_(std::move(engine)),
-      max_outstanding_(max_pending + 1), instance_(new_instance()) {
+      max_outstanding_(max_pending + 1), instance_(new_instance()), observers_(observers) {
     if (!engine_) throw std::invalid_argument("inference worker needs engine ownership");
     typed_ = dynamic_cast<ITypedEngine*>(engine_.get());
     worker_ = std::thread([this] { run(); });
@@ -197,6 +203,7 @@ void InferenceWorker::run() noexcept {
         const auto status = queue_.wait_next(job, std::chrono::seconds(30));
         if (status == Queue::TakeStatus::Stopped) break;
         if (status != Queue::TakeStatus::Acquired) continue;
+        if (observers_.after_acquire) observers_.after_acquire(observers_.context, job.id);
         Result outcome;
         SubmitOptions options;
         std::shared_ptr<std::atomic<bool>> cancel_flag;
@@ -275,6 +282,7 @@ void InferenceWorker::run() noexcept {
             }
         }
         (void) queue_.finish(job.id);
+        if (observers_.after_retire) observers_.after_retire(observers_.context, job.id);
     }
     cancel_unresolved();
 }

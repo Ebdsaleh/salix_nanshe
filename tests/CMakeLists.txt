@@ -1081,6 +1081,24 @@ foreach(scenario IN ITEMS rc01_unknown_zero_future_and_wrong_instance rc02_cance
     set_tests_properties("nanshe.cancellation.${scenario}" PROPERTIES TIMEOUT 60 LABELS "cancellation")
 endforeach()
 
+# NANSHE-NSH2 Phase A (DOT R10): deterministic cancellation after dequeue and before the engine
+# starts, through the real worker's immutable test observer and a scripted engine-entry barrier.
+add_executable(nanshe_worker_prestart_cancellation_test WorkerPreStartCancellation.test.cpp)
+target_link_libraries(nanshe_worker_prestart_cancellation_test PRIVATE nanshe_core Threads::Threads)
+if(MSVC)
+    target_compile_options(nanshe_worker_prestart_cancellation_test PRIVATE /W4 /WX /utf-8)
+else()
+    target_compile_options(nanshe_worker_prestart_cancellation_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+foreach(scenario IN ITEMS ps01_cancel_after_dequeue_before_engine ps02_queued_cancel_before_pickup
+        ps03_no_cancel_entry_control ps04_engine_entry_cancel_is_one_call ps05_duplicate_cancel_before_start
+        ps06_concurrent_cancel_before_start ps07_late_cancel_after_completion ps08_flag_installed_then_completion_wins
+        ps09_wrong_and_stale_controls_before_start ps10_seam_empty_by_default ps11_teardown_releases_held_barrier
+        ps12_watchdog_bounds_unreleased_barrier)
+    add_test(NAME "nanshe.cancellation.prestart.${scenario}" COMMAND nanshe_worker_prestart_cancellation_test "${scenario}")
+    set_tests_properties("nanshe.cancellation.prestart.${scenario}" PROPERTIES TIMEOUT 60 LABELS "cancellation")
+endforeach()
+
 # Adaptive inference portable gate (DOT A01-A08, A10-A12 portable rows); scripted backend.
 # NANSHE-RESPONSE-DELIVERY-2X-M01: the doubled effective response ceiling (adaptive grant
 # tokens + deadline), exact delivery above the old ceiling, honest Partial above the new one,

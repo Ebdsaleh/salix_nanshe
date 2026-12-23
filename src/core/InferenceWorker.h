@@ -35,7 +35,27 @@ namespace nanshe::core {
 // CancelRequested only means the flag is installed: the terminal outcome is whatever the
 // request's result (and status()) finally report: Cancelled, or Completed/Partial/Failed if
 // the request finished before it observed the flag.
+// Test-only observation seam (NANSHE-NSH2 Phase A, gap R10). It is fixed at construction,
+// before the worker thread starts, and is empty for every public constructor: production
+// code has no way to install it (only the test-access class named below, which no product
+// translation unit defines, can reach the constructor that takes it). The only production
+// cost is a null check. Each observer runs on the worker thread while no lock is held
+// (neither the dispatch queue's nor the worker's) and must not throw; the noexcept
+// function type enforces that, so run() keeps its noexcept contract. An observer must not
+// call stop_and_join() and must return in bounded time.
+struct WorkerTestObservers {
+    using Observer = void (*)(void* context, std::uint64_t request_id) noexcept;
+    void* context = nullptr;
+    // After the queue hands a job to the worker thread and before the worker records it as
+    // Running (queue removal can no longer succeed; cancel() can still set its flag).
+    Observer after_acquire = nullptr;
+    // After the job's queue slot is released (worker retirement): its result is already
+    // settled and has_inflight() is false until the worker thread takes the next job.
+    Observer after_retire = nullptr;
+};
+
 class InferenceWorker final {
+    friend class InferenceWorkerTestAccess;   // declared for tests only; never defined in product code
 public:
     enum class ResultCode { Completed, Failed, Cancelled };
     struct Result {
@@ -123,6 +143,8 @@ public:
     bool is_closed() const;
 
 private:
+    InferenceWorker(std::unique_ptr<IEngine> engine, std::size_t max_pending,
+                    std::size_t max_prompt_bytes, const WorkerTestObservers& observers);
     struct Slot {
         std::promise<Result> completion;
         SubmitOptions options;
@@ -150,6 +172,7 @@ private:
     std::map<std::uint64_t, Slot> outstanding_;
     std::deque<Final> finals_;          // at most kRetainedFinals, oldest first
     std::uint64_t last_issued_ = 0;
+    const WorkerTestObservers observers_;   // immutable; empty outside tests
     std::thread worker_;
 };
 
