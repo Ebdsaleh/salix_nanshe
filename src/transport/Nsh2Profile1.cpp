@@ -139,8 +139,15 @@ FinalDecision encode_typed(const Worker::Result& r, std::uint64_t ticket, bool s
 }
 } // namespace
 
-FinalDecision encode_final(const Worker::Result& r, std::uint64_t ticket, bool scripted) noexcept {
+FinalDecision encode_final(const Worker::Result& r, const Worker::Ticket& expected, bool scripted) noexcept {
     try {
+        // NSH2-QA-001: bind before any digest or encoding. A Result settled by another worker or
+        // for another ticket (or by no worker at all) never becomes this ticket's Final, and no
+        // final cache or status() lookup is consulted. expected.id is used only after equality.
+        if (expected.instance == 0 || expected.id == 0 || r.settled_instance != expected.instance ||
+            r.settled_ticket != expected.id)
+            return close();
+        const std::uint64_t ticket = expected.id;
         if (ticket == 0 || !r.cancel_recorded.has_value()) return close();
         const bool recorded = *r.cancel_recorded;
         using Origin = Worker::SettlementOrigin;

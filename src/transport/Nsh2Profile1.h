@@ -25,13 +25,17 @@ struct FinalDecision {
 // SHA-256 of the body at 48..79. Flags: bit 0 cancel recorded, bit 1 history committed, bit 2
 // counters unavailable, bit 3 history unknown (bits 2 and 3 only on the normalised engine-
 // exception shape); other bits zero. `scripted` permits backend Mock (4), for scripted engines
-// in tests only. Fails closed (CloseWithoutFinal) on: ticket 0, a missing recorded flag, origin
+// in tests only. NSH2-QA-001 binding: the Result must have been settled by exactly the expected
+// worker (settled_instance == expected.instance) for exactly the expected ticket (settled_ticket
+// == expected.id), both nonzero, before anything is encoded; only then is expected.id written as
+// turn_id. Fails closed (CloseWithoutFinal, all-zero payload) on: a zero or mismatched identity,
+// ticket 0, a missing recorded flag, origin
 // Unknown / WorkerShutdown / UnsupportedLegacy, an origin/shape mismatch, a typed result
 // outside the R02 B2 tuple table, a stop outside {1,2,4,5,6,7,8,9,10,11,13}, a body that is not
 // canonical UTF-8 or exceeds 16,384 bytes. Pre-admission refusals are not worker results and
 // are not produced here.
-FinalDecision encode_final(const nanshe::core::InferenceWorker::Result& result, std::uint64_t ticket,
-                           bool scripted) noexcept;
+FinalDecision encode_final(const nanshe::core::InferenceWorker::Result& result,
+                           const nanshe::core::InferenceWorker::Ticket& expected, bool scripted) noexcept;
 
 // CancelAck (status, phase) legality, R02 B3.4: statuses 1 and 2 pair with phase 1 (Queued) or
 // 2 (Running); statuses 3 and 4 pair with phase 3 (Finished); everything else is illegal.

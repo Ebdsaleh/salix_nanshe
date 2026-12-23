@@ -132,6 +132,8 @@ InferenceWorker::CancelObservation InferenceWorker::cancel_locked(std::uint64_t 
             Result settled{ResultCode::Cancelled, {}};
             settled.origin = SettlementOrigin::CancelledBeforeEngine;
             settled.cancel_recorded = true;
+            settled.settled_instance = instance_;
+            settled.settled_ticket = id;
             remember_final(id, FinalOutcome::Cancelled, true);
             slot.completion.set_value(std::move(settled));
             outstanding_.erase(it);
@@ -324,6 +326,8 @@ void InferenceWorker::run() noexcept {
                 remember_final(job.id, final_of(outcome), it->second.cancel_requested);
                 // Settlement facts are fixed in the same critical section, before readiness.
                 outcome.cancel_recorded = it->second.cancel_requested;
+                outcome.settled_instance = instance_;
+                outcome.settled_ticket = job.id;
                 it->second.completion.set_value(std::move(outcome));
                 outstanding_.erase(it);
             }
@@ -344,6 +348,8 @@ void InferenceWorker::cancel_unresolved() noexcept {
             Result settled{ResultCode::Cancelled, {}};
             settled.origin = SettlementOrigin::WorkerShutdown;
             settled.cancel_recorded = item.second.cancel_requested;
+            settled.settled_instance = instance_;
+            settled.settled_ticket = item.first;
             remember_final(item.first, FinalOutcome::Cancelled, item.second.cancel_requested);
             item.second.completion.set_value(std::move(settled));
         } catch (...) {} // Cleanup path must never throw.

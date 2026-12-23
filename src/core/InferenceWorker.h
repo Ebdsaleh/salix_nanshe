@@ -84,6 +84,11 @@ public:
         // always set by the worker (a known false is not absence).
         SettlementOrigin origin = SettlementOrigin::Unknown;
         std::optional<bool> cancel_recorded{};
+        // Settlement identity (NSH2-QA-001 binding): the settling worker's instance() and the
+        // exact ticket id whose slot this Result settled, fixed with the facts above before the
+        // future is fulfilled. Zero only in a Result no worker settled.
+        std::uint64_t settled_instance = 0;
+        std::uint64_t settled_ticket = 0;
     };
     struct Ticket {
         InferenceDispatchQueue::SubmitStatus status =

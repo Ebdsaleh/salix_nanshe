@@ -201,13 +201,13 @@ GenerationResult typed_result(TurnOutcome o, StopReason s, StructureCheck c, con
     return g;
 }
 
-// Runs one scripted typed result through the real worker and returns (ticket id, settled Result).
-std::pair<std::uint64_t, W::Result> through_worker(const GenerationResult& g) {
+// Runs one scripted typed result through the real worker and returns (its ticket, settled Result).
+std::pair<W::Ticket, W::Result> through_worker(const GenerationResult& g) {
     Rig r;
     r.typed->script["row"] = g;
     const auto t = r.submit("row");
-    if (!ready(t)) return {0, W::Result{}};
-    return {t.id, t.result.get()};
+    if (!ready(t)) return {W::Ticket{}, W::Result{}};
+    return {t, t.result.get()};
 }
 
 int sel_status(CR c) {
@@ -258,9 +258,9 @@ bool qa001_typed_table() {
         row("Refused typed after admission", TO::Refused, SR::AdmissionRefused, SC::NotRun, "", 0, 0, 0, DC::ModelDoesNotFit, false, 0),
     };
     for (const auto& r : legal) {
-        const auto [id, res] = through_worker(r.g);
-        ok = say(id != 0 && res.origin == Origin::TypedEngine && res.cancel_recorded == false, std::string(r.label) + ": worker facts") && ok;
-        ok = final_is(p1::encode_final(res, id, true), r.e, id, r.label) && ok;
+        const auto [t, res] = through_worker(r.g);
+        ok = say(t.id != 0 && res.origin == Origin::TypedEngine && res.cancel_recorded == false, std::string(r.label) + ": worker facts") && ok;
+        ok = final_is(p1::encode_final(res, t, true), r.e, t.id, r.label) && ok;
     }
     // A typed refusal keeps a true recorded cancel (DOT): cancel at engine entry, engine refuses.
     {
@@ -274,7 +274,7 @@ bool qa001_typed_table() {
         entry.release();
         ok = say(ready(t), "refusal settles") && ok;
         const auto res = t.result.get();
-        ok = final_is(p1::encode_final(res, t.id, true), Expect{3, 13, 2, 4, 9, 0, 0, 0, 2048, 0, 0, 5, 1, ""}, t.id,
+        ok = final_is(p1::encode_final(res, t, true), Expect{3, 13, 2, 4, 9, 0, 0, 0, 2048, 0, 0, 5, 1, ""}, t.id,
                       "Refused with recorded cancel") && ok;
         ok = say(entry.clean(), "refusal barrier clean") && ok;
     }
@@ -288,7 +288,7 @@ bool qa001_typed_table() {
         entry.release();
         ok = say(ready(t), "typed cancel settles") && ok;
         const auto res = t.result.get();
-        ok = final_is(p1::encode_final(res, t.id, true), Expect{5, 8, 1, 4, 0, 3, 3, 3, 0, 3, 0, 0, 1, "par"}, t.id,
+        ok = final_is(p1::encode_final(res, t, true), Expect{5, 8, 1, 4, 0, 3, 3, 3, 0, 3, 0, 0, 1, "par"}, t.id,
                       "typed Cancelled with prefix") && ok;
     }
     // Illegal tuples and domains close without a Final.
@@ -316,13 +316,14 @@ bool qa001_typed_table() {
         bad("Cancelled without a recorded cancel", c_unrecorded),
     };
     for (const auto& b : illegal) {
-        const auto [id, res] = through_worker(b.g);
-        ok = closed(p1::encode_final(res, id, b.scripted), b.label) && ok;
+        const auto [t, res] = through_worker(b.g);
+        ok = closed(p1::encode_final(res, t, b.scripted), b.label) && ok;
     }
     {
-        const auto [id, res] = through_worker(c_cap);
-        ok = say(p1::encode_final(res, id, true).disposition == p1::FinalDisposition::Emit, "body exactly 16,384 is emitted") && ok;
-        ok = closed(p1::encode_final(res, 0, true), "ticket 0 is not a worker Final") && ok;
+        const auto [t, res] = through_worker(c_cap);
+        ok = say(p1::encode_final(res, t, true).disposition == p1::FinalDisposition::Emit, "body exactly 16,384 is emitted") && ok;
+        W::Ticket zero = t; zero.id = 0;
+        ok = closed(p1::encode_final(res, zero, true), "ticket 0 is not a worker Final") && ok;
     }
     (void) c_committed;
     return ok;
@@ -341,7 +342,7 @@ bool qa001_normalised_shapes() {
         const auto res = a.result.get();
         ok = say(res.origin == Origin::CancelledBeforeEngine && res.cancel_recorded == true && r.typed->engine_calls() == 0,
                  "pre-start origin, recorded flag, zero engine calls") && ok;
-        ok = final_is(p1::encode_final(res, a.id, false), Expect{5, 8, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 1, ""}, a.id,
+        ok = final_is(p1::encode_final(res, a, false), Expect{5, 8, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 1, ""}, a.id,
                       "normalised pre-start Cancelled") && ok;
     }
     // Queue removal before pickup: same honest tuple, its own ticket.
@@ -353,7 +354,7 @@ bool qa001_normalised_shapes() {
         ok = say(r.w->cancel(b) == CR::CancelledBeforeStart, "B removed from the queue") && ok;
         const auto res = b.result.get();
         ok = say(res.origin == Origin::CancelledBeforeEngine && res.cancel_recorded == true, "queue-removal facts") && ok;
-        ok = final_is(p1::encode_final(res, b.id, false), Expect{5, 8, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 1, ""}, b.id,
+        ok = final_is(p1::encode_final(res, b, false), Expect{5, 8, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 1, ""}, b.id,
                       "normalised queue-removal Cancelled") && ok;
         r.acquire.release();
         ok = say(ready(a), "A completes") && ok;
@@ -366,7 +367,7 @@ bool qa001_normalised_shapes() {
         const auto res = t.result.get();
         ok = say(res.origin == Origin::EngineException && res.cancel_recorded == false && res.text.empty(),
                  std::string(p) + ": exception facts") && ok;
-        ok = final_is(p1::encode_final(res, t.id, false), Expect{4, 10, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 12, ""}, t.id,
+        ok = final_is(p1::encode_final(res, t, false), Expect{4, 10, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 12, ""}, t.id,
                       std::string(p) + ": normalised exception Failed") && ok;
     }
     // Exception after a recorded cancel keeps bit 0.
@@ -377,17 +378,23 @@ bool qa001_normalised_shapes() {
         ok = say(r.w->cancel(t) == CR::CancelRequested, "cancel recorded") && ok;
         entry.release();
         ok = say(ready(t), "settles") && ok;
-        ok = final_is(p1::encode_final(t.result.get(), t.id, false), Expect{4, 10, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 13, ""}, t.id,
+        ok = final_is(p1::encode_final(t.result.get(), t, false), Expect{4, 10, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 13, ""}, t.id,
                       "exception with recorded cancel") && ok;
     }
     // Inert shape mismatches never borrow a normalised tuple.
     {
+        // Fixture identity (no worker settled these Results): bound to their own fixture ticket so
+        // that only the shape decides.
+        W::Ticket fx; fx.instance = 41; fx.id = 7;
         W::Result r; r.code = W::ResultCode::Cancelled; r.origin = Origin::CancelledBeforeEngine; r.cancel_recorded = false;
-        ok = closed(p1::encode_final(r, 7, false), "pre-engine Cancelled without a recorded cancel") && ok;
+        r.settled_instance = fx.instance; r.settled_ticket = fx.id;
+        ok = closed(p1::encode_final(r, fx, false), "pre-engine Cancelled without a recorded cancel") && ok;
         W::Result x; x.code = W::ResultCode::Failed; x.origin = Origin::EngineException; x.cancel_recorded = false; x.has_typed = true;
-        ok = closed(p1::encode_final(x, 7, false), "exception origin with a typed payload") && ok;
+        x.settled_instance = fx.instance; x.settled_ticket = fx.id;
+        ok = closed(p1::encode_final(x, fx, false), "exception origin with a typed payload") && ok;
         W::Result y; y.code = W::ResultCode::Completed; y.origin = Origin::EngineException; y.cancel_recorded = false;
-        ok = closed(p1::encode_final(y, 7, false), "exception origin with a non-Failed code") && ok;
+        y.settled_instance = fx.instance; y.settled_ticket = fx.id;
+        ok = closed(p1::encode_final(y, fx, false), "exception origin with a non-Failed code") && ok;
     }
     return ok;
 }
@@ -403,7 +410,7 @@ bool qa001_fail_closed_origin() {
         ok = say(ready(t), "legacy settles") && ok;
         const auto res = t.result.get();
         ok = say(res.origin == Origin::UnsupportedLegacy && res.cancel_recorded == false, "legacy origin") && ok;
-        ok = closed(p1::encode_final(res, t.id, false), "legacy engine success") && ok;
+        ok = closed(p1::encode_final(res, t, false), "legacy engine success") && ok;
         w.stop_and_join(InferenceDispatchQueue::StopMode::DiscardPending);
     }
     {
@@ -414,7 +421,7 @@ bool qa001_fail_closed_origin() {
         ok = say(ready(t), "legacy exception settles") && ok;
         const auto res = t.result.get();
         ok = say(res.origin == Origin::UnsupportedLegacy, "legacy exception is not EngineException") && ok;
-        ok = closed(p1::encode_final(res, t.id, false), "legacy engine exception") && ok;
+        ok = closed(p1::encode_final(res, t, false), "legacy engine exception") && ok;
         w.stop_and_join(InferenceDispatchQueue::StopMode::DiscardPending);
     }
     // Worker shutdown settles a queued request: WorkerShutdown, no Final. Forced order: A held at
@@ -431,7 +438,7 @@ bool qa001_fail_closed_origin() {
         const auto res = b.result.get();
         ok = say(res.origin == Origin::WorkerShutdown && res.cancel_recorded == false && res.code == W::ResultCode::Cancelled,
                  "shutdown facts: not a requested cancel") && ok;
-        ok = closed(p1::encode_final(res, b.id, false), "worker shutdown settlement") && ok;
+        ok = closed(p1::encode_final(res, b, false), "worker shutdown settlement") && ok;
         const auto ra = a.result.get();
         ok = say(ra.origin == Origin::TypedEngine, "A itself completed normally") && ok;
     }
@@ -442,17 +449,18 @@ bool qa001_fail_closed_origin() {
         ok = say(ready(t), "record settles") && ok;
         const auto res = t.result.get();
         ok = say(res.origin == Origin::UnsupportedLegacy, "record origin") && ok;
-        ok = closed(p1::encode_final(res, t.id, false), "record job") && ok;
+        ok = closed(p1::encode_final(res, t, false), "record job") && ok;
     }
     // Default/unknown and missing flag.
     {
-        W::Result r;
-        ok = closed(p1::encode_final(r, 3, true), "origin Unknown") && ok;
-        const auto [id, good] = through_worker(typed_result(TurnOutcome::Completed, StopReason::ModelEog, StructureCheck::NotApplicable, "ok", 1, 1, 1));
+        W::Ticket fx; fx.instance = 41; fx.id = 3;   // fixture identity: only origin Unknown decides
+        W::Result r; r.settled_instance = fx.instance; r.settled_ticket = fx.id;
+        ok = closed(p1::encode_final(r, fx, true), "origin Unknown") && ok;
+        const auto [gt, good] = through_worker(typed_result(TurnOutcome::Completed, StopReason::ModelEog, StructureCheck::NotApplicable, "ok", 1, 1, 1));
         auto noflag = good; noflag.cancel_recorded.reset();
-        ok = closed(p1::encode_final(noflag, id, true), "missing recorded flag") && ok;
+        ok = closed(p1::encode_final(noflag, gt, true), "missing recorded flag") && ok;
         auto mismatch = good; mismatch.code = W::ResultCode::Failed;
-        ok = closed(p1::encode_final(mismatch, id, true), "legacy code disagrees with typed outcome") && ok;
+        ok = closed(p1::encode_final(mismatch, gt, true), "legacy code disagrees with typed outcome") && ok;
     }
     // NotCancellable on a running legacy job: an adapter fault for a stored cancellable ticket
     // (no CancelAck status exists for it), and its result has no Profile 1 Final either.
@@ -468,7 +476,7 @@ bool qa001_fail_closed_origin() {
         ok = say(sel_status(obs.result) == 0, "NotCancellable maps to no CancelAck status (fault)") && ok;
         entry.release();
         ok = say(ready(t), "legacy settles") && ok;
-        ok = closed(p1::encode_final(t.result.get(), t.id, false), "non-cancellable legacy job") && ok;
+        ok = closed(p1::encode_final(t.result.get(), t, false), "non-cancellable legacy job") && ok;
         w.stop_and_join(InferenceDispatchQueue::StopMode::DiscardPending);
     }
     return ok;
@@ -543,18 +551,18 @@ bool qa001_staged_compat() {
     ok = say(v2::decode_header(h8.data(), h8.size(), out) != v2::Status::Ok, "staged: type 8 rejected (expected staged behaviour)") && ok;
     // Field layout parity: with flags 0 the Profile 1 bytes equal the staged encoder's bytes.
     const auto g = typed_result(TurnOutcome::Completed, StopReason::ModelEog, StructureCheck::NotApplicable, "hello", 2, 1, 1);
-    const auto [id, res] = through_worker(g);
-    const auto d = p1::encode_final(res, id, true);
+    const auto [t, res] = through_worker(g);
+    const auto d = p1::encode_final(res, t, true);
     std::array<std::uint8_t, 80> staged{};
-    v2::encode_final(v2::final_from_result(res.typed, id), staged);
+    v2::encode_final(v2::final_from_result(res.typed, t.id), staged);
     ok = say(d.disposition == p1::FinalDisposition::Emit && d.payload == staged, "layout parity with the staged Final when flags are 0") && ok;
     // A Profile 1 Final with flags is not a staged Final: the staged validator rejects it.
-    const auto [id2, res2] = [] {
+    const auto [t2, res2] = [] {
         auto c = typed_result(TurnOutcome::Completed, StopReason::ModelEog, StructureCheck::NotApplicable, "hi", 1, 1, 1);
         c.history_committed = true;
         return through_worker(c);
     }();
-    const auto d2 = p1::encode_final(res2, id2, true);
+    const auto d2 = p1::encode_final(res2, t2, true);
     v2::Final f2;
     ok = say(d2.disposition == p1::FinalDisposition::Emit && v2::decode_final(d2.payload.data(), d2.payload.size(), f2) == v2::Status::BadFinal,
              "staged decoder refuses a flagged Profile 1 Final") && ok;
@@ -566,7 +574,7 @@ bool qa001_worker_terminal_truth() {
     bool ok = true;
     // Witness W1: completion wins after a recorded cancel vs no cancel; payloads now differ.
     W::Result with_cancel, without;
-    std::uint64_t id1 = 0, id2 = 0;
+    W::Ticket t1, t2;
     {
         Rig r; Gate& entry = r.entry; entry.arm();
         const auto t = r.submit("x");
@@ -574,17 +582,17 @@ bool qa001_worker_terminal_truth() {
         ok = say(r.w->cancel(t) == CR::CancelRequested, "cancel recorded") && ok;
         entry.release();
         ok = say(ready(t), "settles") && ok;
-        with_cancel = t.result.get(); id1 = t.id;
+        with_cancel = t.result.get(); t1 = t;
     }
     {
         Rig r;
         const auto t = r.submit("x");
         ok = say(ready(t), "settles") && ok;
-        without = t.result.get(); id2 = t.id;
+        without = t.result.get(); t2 = t;
     }
     ok = say(with_cancel.origin == Origin::TypedEngine && without.origin == Origin::TypedEngine &&
              with_cancel.cancel_recorded == true && without.cancel_recorded == false, "payload carries the recorded flag") && ok;
-    const auto f1 = p1::encode_final(with_cancel, id1, true), f2 = p1::encode_final(without, id2, true);
+    const auto f1 = p1::encode_final(with_cancel, t1, true), f2 = p1::encode_final(without, t2, true);
     ok = say(f1.disposition == p1::FinalDisposition::Emit && f2.disposition == p1::FinalDisposition::Emit &&
              u32(f1.payload, 36) == 1 && u32(f2.payload, 36) == 0, "Final bit 0 follows the payload, not status()") && ok;
     // Every exit path sets origin and a known recorded flag.
@@ -621,9 +629,93 @@ bool qa001_worker_terminal_truth() {
         ok = say(ready(first), "first settles") && ok;
         for (int i = 0; i < 70; ++i) { const auto t = r.submit("x"); ok = say(ready(t), "filler settles") && ok; }
         ok = say(!r.w->status(first).outcome_retained, "status ring evicted the first request") && ok;
-        ok = say(p1::encode_final(first.result.get(), first.id, true).disposition == p1::FinalDisposition::Emit,
+        ok = say(p1::encode_final(first.result.get(), first, true).disposition == p1::FinalDisposition::Emit,
                  "Final still encodable from the immutable payload") && ok;
     }
+    return ok;
+}
+
+// Runbook 002: a Result is this ticket's Final only when the worker that settled it and the
+// ticket it settled are exactly the expected ones (DOT TicketBindingWitness, now GREEN).
+bool qa001_ticket_origin_binding() {
+    bool ok = true;
+    {
+        Rig r;
+        const auto a = r.submit("first benign turn");
+        ok = say(ready(a) && r.wait_retired(a.id), "A settled and retired") && ok;
+        const auto b = r.submit("second benign turn");
+        ok = say(ready(b) && r.wait_retired(b.id) && a.id != b.id && a.instance == b.instance, "B settled and retired, distinct ticket") && ok;
+        const auto ra = a.result.get(), rb = b.result.get();
+        ok = say(ra.settled_instance == a.instance && ra.settled_ticket == a.id && rb.settled_instance == b.instance &&
+                 rb.settled_ticket == b.id, "worker records each settlement's identity") && ok;
+        const auto own_a = p1::encode_final(ra, a, true), own_b = p1::encode_final(rb, b, true);
+        ok = say(own_a.disposition == p1::FinalDisposition::Emit && u64(own_a.payload, 40) == a.id, "matched A emits, turn A") && ok;
+        ok = say(own_b.disposition == p1::FinalDisposition::Emit && u64(own_b.payload, 40) == b.id, "matched B emits, turn B") && ok;
+        if (closed(p1::encode_final(ra, b, true), "actual A paired with expected B")) std::cout << "wrong ticket: CloseWithoutFinal\n";
+        else ok = false;
+        ok = closed(p1::encode_final(rb, a, true), "actual B paired with expected A") && ok;
+    }
+    // A normalised (pre-engine) settlement binds the same way: its shape never bypasses identity.
+    {
+        Rig r; r.acquire.arm();
+        const auto a = r.submit("hold");
+        ok = say(r.acquire.wait_reached(), "A at barrier 1") && ok;
+        const auto b = r.submit("queued");
+        ok = say(r.w->cancel(b) == CR::CancelledBeforeStart, "B removed from the queue") && ok;
+        const auto rb = b.result.get();
+        ok = say(rb.origin == Origin::CancelledBeforeEngine && rb.settled_ticket == b.id, "queue removal records B's identity") && ok;
+        ok = say(p1::encode_final(rb, b, false).disposition == p1::FinalDisposition::Emit, "B's own normalised Final emits") && ok;
+        ok = closed(p1::encode_final(rb, a, false), "B's normalised settlement paired with expected A") && ok;
+        r.acquire.release();
+        ok = say(ready(a), "A completes") && ok;
+        ok = say(p1::encode_final(a.result.get(), a, true).disposition == p1::FinalDisposition::Emit, "A's own completion emits") && ok;
+        ok = closed(p1::encode_final(a.result.get(), b, true), "A's completion paired with expected B") && ok;
+    }
+    // A shutdown settlement also records its own identity (and still has no Final).
+    {
+        Rig r; r.acquire.arm();
+        const auto a = r.submit("hold");
+        ok = say(r.acquire.wait_reached(), "A at barrier 1") && ok;
+        const auto b = r.submit("queued");
+        ok = say(r.w->request_stop(InferenceDispatchQueue::StopMode::DiscardPending) == 1, "B discarded by stop") && ok;
+        r.acquire.release();
+        r.stop();
+        const auto rb = b.result.get();
+        ok = say(rb.origin == Origin::WorkerShutdown && rb.settled_instance == b.instance && rb.settled_ticket == b.id,
+                 "shutdown settlement records B's identity") && ok;
+        ok = closed(p1::encode_final(rb, b, false), "shutdown settlement has no Final") && ok;
+        ok = say(a.result.get().settled_ticket == a.id, "A records its own identity") && ok;
+    }
+    return ok;
+}
+
+bool qa001_worker_instance_binding() {
+    bool ok = true;
+    Rig one, two;
+    const auto t1 = one.submit("x");
+    const auto t2 = two.submit("x");
+    ok = say(ready(t1) && ready(t2), "both workers settle") && ok;
+    ok = say(t1.id == 1 && t2.id == 1 && t1.instance != 0 && t2.instance != 0 && t1.instance != t2.instance,
+             "same numeric ticket 1 on two workers with distinct instances") && ok;
+    const auto r1 = t1.result.get(), r2 = t2.result.get();
+    ok = say(r1.settled_instance == t1.instance && r2.settled_instance == t2.instance, "each Result names its own worker") && ok;
+    const auto own1 = p1::encode_final(r1, t1, true), own2 = p1::encode_final(r2, t2, true);
+    ok = say(own1.disposition == p1::FinalDisposition::Emit && own2.disposition == p1::FinalDisposition::Emit, "own bindings emit") && ok;
+    if (closed(p1::encode_final(r1, t2, true), "worker one's ticket-1 Result with worker two's ticket 1")) std::cout << "wrong worker: CloseWithoutFinal\n";
+    else ok = false;
+    ok = closed(p1::encode_final(r2, t1, true), "worker two's ticket-1 Result with worker one's ticket 1") && ok;
+    // Zero bindings never match, even zero against zero.
+    W::Ticket no_instance = t1; no_instance.instance = 0;
+    W::Ticket no_id = t1; no_id.id = 0;
+    W::Ticket all_zero;
+    W::Result unsettled = r1; unsettled.settled_instance = 0; unsettled.settled_ticket = 0;
+    ok = closed(p1::encode_final(r1, no_instance, true), "expected instance 0") && ok;
+    ok = closed(p1::encode_final(r1, no_id, true), "expected ticket 0") && ok;
+    ok = closed(p1::encode_final(unsettled, t1, true), "Result with no settled identity") && ok;
+    ok = closed(p1::encode_final(unsettled, all_zero, true), "zero identity against an all-zero expected ticket") && ok;
+    W::Result no_worker = r1; no_worker.settled_instance = 0;
+    W::Ticket no_worker_expected = t1; no_worker_expected.instance = 0;
+    ok = closed(p1::encode_final(no_worker, no_worker_expected, true), "instance 0 on both sides with an equal ticket id") && ok;
     return ok;
 }
 
@@ -671,7 +763,7 @@ struct FakeServer {
         progress_pending = false;   // uncommitted Progress is dropped, never owed
         for (auto f : owed) { f.seq = server_seq++; transcript.push_back(f); }
         owed.clear();
-        const auto d = p1::encode_final(ticket.result.get(), ticket.id, true);
+        const auto d = p1::encode_final(ticket.result.get(), ticket, true);
         if (d.disposition != p1::FinalDisposition::Emit) { violated = true; return; }   // adapter fault: no Final
         const std::uint32_t body = u32(d.payload, 24);
         if (body) transcript.push_back({Out::Body, server_seq++});
@@ -711,7 +803,7 @@ bool arch002_accepted_lost() {
     g.history_committed = true; r.typed->script["q"] = g;
     const auto t = r.submit("q");
     ok = say(ready(t), "server-side ticket settles") && ok;
-    const auto d = p1::encode_final(t.result.get(), t.id, true);
+    const auto d = p1::encode_final(t.result.get(), t, true);
     ok = say(d.disposition == p1::FinalDisposition::Emit && (u32(d.payload, 36) & 2u) == 2u,
              "server committed history for a ticket the client cannot confirm") && ok;
     return ok;
@@ -737,7 +829,7 @@ bool arch002_refusal9_epoch() {
     Rig r;
     const auto t = r.submit("throw:failure");
     ok = say(ready(t), "exception settles") && ok;
-    const auto d = p1::encode_final(t.result.get(), t.id, false);
+    const auto d = p1::encode_final(t.result.get(), t, false);
     const bool unknown = d.disposition == p1::FinalDisposition::Emit && (u32(d.payload, 36) & 8u) == 8u;
     ok = say(unknown && p1::observe_epoch(ES::Known, {AK::Admitted, true, 0, unknown}) == ES::Uncertain,
              "history-unknown Final makes the epoch Uncertain") && ok;
@@ -1115,6 +1207,8 @@ std::vector<Case> cases() {
         {"qa001.atomic_cancel_pairs", qa001_atomic_cancel_pairs},
         {"qa001.staged_compat", qa001_staged_compat},
         {"qa001.worker_terminal_truth", qa001_worker_terminal_truth},
+        {"qa001.ticket_origin_binding", qa001_ticket_origin_binding},
+        {"qa001.worker_instance_binding", qa001_worker_instance_binding},
         {"arch002.accepted_lost", arch002_accepted_lost},
         {"arch002.refusal9_epoch", arch002_refusal9_epoch},
         {"arch002.ack_requires_end", arch002_ack_requires_end},
