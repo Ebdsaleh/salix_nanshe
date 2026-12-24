@@ -425,7 +425,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
      echo [NANSHE] RED: CTest failed. See "%NANSHE_TEST_LOG%"
      exit /b 1
  )
- echo [NANSHE] GREEN: Windows core/transport CTests completed; model daemon still not implemented.
+ echo [NANSHE] GREEN: Windows CTests completed; runtime and integration acceptance reported separately.
  echo [NANSHE] Test log: "%NANSHE_TEST_LOG%"
  exit /b 0
 
