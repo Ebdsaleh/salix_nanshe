@@ -1144,6 +1144,7 @@ foreach(scenario IN ITEMS rd2x_grant_table_exactly_doubled rd2x_effective_reach_
         rd2x_cancellation_past_old_ceiling rd2x_byte_ceiling_partial_not_silent
         rd2x_chat_tools_byte_ceiling_not_binding rd2x_pipe_clamped_by_vccc_header_wait
         rd2x_v1_reply_carries_doubled_answer rd2x_worker_delivers_long_answer_end_to_end
+        rd2x_typed_worker_v1_canonical_composition
         rd2x_analysis_plan_states_reachable_total rd2x_native_probe_prompt_is_explain rd2x_legacy_budget_unchanged)
     add_test(NAME "nanshe.response_ceiling.${scenario}" COMMAND nanshe_response_ceiling_test "${scenario}")
     set_tests_properties("nanshe.response_ceiling.${scenario}" PROPERTIES TIMEOUT 60 LABELS "adaptive")

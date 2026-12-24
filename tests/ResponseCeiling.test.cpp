@@ -302,6 +302,30 @@ std::vector<Case> cases() { return {
         w.stop_and_join(InferenceDispatchQueue::StopMode::DiscardPending);
         return say(res.code == InferenceWorker::ResultCode::Completed && res.has_typed && res.typed.outcome == TurnOutcome::Completed &&
                    res.text == expect && res.typed.body == expect, "worker returns the whole 700-token answer"); }},
+    {"rd2x_typed_worker_v1_canonical_composition", [] {
+        // Master campaign M10: one typed worker turn -> NSH1 v1 composition -> NSH1 Response
+        // header round trip, all on the canonical body bytes (scripted engine; byte integrity
+        // only, no native backend, model quality or process-transport claim).
+        auto e = std::make_unique<PlannedEngine>();
+        e->pieces = distinct(700);
+        const std::string expected = join(e->pieces, 700);
+        InferenceWorker w(std::move(e), 1, 1024);
+        InferenceWorker::SubmitOptions o; o.adaptive = true; o.intent = TaskIntent::Explain; o.client_max_body_bytes = 65536;
+        const auto res = w.submit("Explain in detail how SDL2 event polling works.", o).result.get();
+        w.stop_and_join(InferenceDispatchQueue::StopMode::DiscardPending);
+        const auto reply = v2::compose_v1_reply(res.typed, {}, 16384);
+        nanshe::transport::FrameBytes fb{};
+        nanshe::transport::FrameHeader decoded{};
+        const bool encoded = nanshe::transport::encode_header(nanshe::transport::FrameType::Response,
+                                                              static_cast<std::uint32_t>(reply.payload.size()), fb);
+        return say(res.has_typed && res.typed.outcome == TurnOutcome::Completed && res.text == expected && res.typed.body == expected,
+                   "typed worker returned canonical bytes") &&
+               say(!reply.marked && !reply.is_error && reply.payload == expected, "unmarked NSH1 payload equals canonical bytes") &&
+               say(encoded && fb[4] == 1 && fb[5] == 0 &&
+                       nanshe::transport::decode_header(fb, nanshe::transport::FrameType::Response, decoded) ==
+                           nanshe::transport::FrameStatus::Ok &&
+                       decoded.type == nanshe::transport::FrameType::Response && decoded.length == expected.size(),
+                   "NSH1 header round-trips canonical payload length"); }},
     {"rd2x_analysis_plan_states_reachable_total", [] {
         // Before: the plan said total=640 for Analysis while 576 was the most it could deliver.
         Clock c; Backend b; b.pieces = distinct(1200);
