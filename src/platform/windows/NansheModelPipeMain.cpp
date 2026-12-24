@@ -16,12 +16,14 @@
 #include <platform/windows/NansheRepoSearch.h>
 #include <platform/windows/NansheWebResearch.h>
 #include <platform/windows/NansheFeatureExecutionV1.h>
+#include <platform/windows/NansheNsh1DeliveryV1.h>
 #include <platform/windows/WindowsNamedPipeTransport.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <future>
 #include <iostream>
 #include <limits>
@@ -250,8 +252,9 @@ public:
                                        : nanshe::core::TaskIntent::Research;
         // CP08: the answer budget leaves room for the verified-source footer and a possible
         // incomplete marker, so a complete answer is never cut just to fit the 16 KiB store.
-        turn.client_max_body_bytes = VcccV1StoreBytes - footer.size() - LegacyMarkerReserveBytes;
-        turn.client_deadline_ms = nanshe::core::SteadyMonoClock().now_ms() + PipeTurnDeadlineMs;
+        turn.client_max_body_bytes = nanshe::platform::windows::nsh1_v1::reserved_body_cap(
+            VcccV1StoreBytes, footer.size(), LegacyMarkerReserveBytes);
+        turn.client_deadline_ms = nanshe::core::SteadyMonoClock().now_ms() + turn_deadline_ms_;
         auto ticket=worker_.submit(request, turn);
         if(ticket.status !=
            nanshe::core::InferenceDispatchQueue::SubmitStatus::Accepted)
@@ -274,7 +277,8 @@ public:
             nanshe::platform::windows::fe_v1::emit_best_effort(facts);
         };
         nanshe::core::InferenceWorker::Result result;
-        try { result=ticket.result.get(); }
+        try { result=nanshe::platform::windows::nsh1_v1::wait_bound(
+                  worker_,ticket,turn.client_deadline_ms); }
         catch(...) {
             emit([&] { return nanshe::transport::v2::v1_completion_record_without_payload(
                            nullptr,false,seq,adaptive_); });
@@ -286,7 +290,7 @@ public:
         nanshe::platform::windows::fe_v1::apply_bound_result(facts,ticket,result);
         if(result.has_typed)
             std::cerr<<"[Nanshe] NSH1 turn "<<nanshe::core::describe_result(result.typed)<<"\n";
-        if(result.code!=nanshe::core::InferenceWorker::ResultCode::Completed) {
+        if(!nanshe::platform::windows::nsh1_v1::delivers_payload(result)) {
             emit([&] { return nanshe::transport::v2::v1_completion_record_without_payload(
                            result.has_typed ? &result.typed : nullptr,false,seq,adaptive_); });
             emit_feature(nanshe::platform::windows::fe_v1::Composition::Error,
@@ -327,9 +331,12 @@ private:
     nanshe::core::InferenceWorker& worker_;
     const std::wstring root_;
     const bool adaptive_ = !legacy_budget_requested();
+    std::uint64_t turn_deadline_ms_ = PipeTurnDeadlineMs;
     nanshe::platform::windows::fe_v1::ProcessSnapshot feature_{};
     bool feature_disabled_ = false;
     std::atomic<std::uint64_t> completion_seq_{0};   // process-local, one per accepted ticket
+public:
+    void set_turn_deadline_ms(std::uint64_t deadline_ms) { turn_deadline_ms_ = deadline_ms; }
 };
 class TestEngine final:public nanshe::core::IEngine {
 public:
@@ -439,7 +446,8 @@ class ScriptedTypedEngine final:public nanshe::core::IEngine, public nanshe::cor
 public:
     enum class Mode {
         Complete, Partial, CancelledPrefix, EmptyCancel, RefuseEarly, PrefillCancel,
-        EogFirst, Utf8Partial, EmptyComplete, Throw, Hold, IgnoreCancelComplete, Malformed
+        EogFirst, Utf8Partial, EmptyComplete, Throw, Hold, IgnoreCancelComplete, Malformed,
+        HoldUntilCancel
     };
     explicit ScriptedTypedEngine(Mode mode):mode_(mode) {}
     bool load_model_asset(const std::string&) override { return true; }
@@ -455,6 +463,10 @@ public:
         if(mode_==Mode::Throw) throw std::runtime_error("synthetic engine exception");
         if(mode_==Mode::Hold) {
             while(!release_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        if(mode_==Mode::HoldUntilCancel) {
+            while(!(options.cancel && options.cancel->load()))
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         if(mode_==Mode::IgnoreCancelComplete) {
             const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(2);
@@ -482,6 +494,17 @@ public:
             r.counters.emitted=2;
             r.counters.slices=1;
             r.history_committed=true;
+            break;
+        case Mode::HoldUntilCancel:
+            r.outcome=nanshe::core::TurnOutcome::Cancelled;
+            r.stop=nanshe::core::StopReason::Cancelled;
+            r.body="deadline-prefix";
+            r.counters.prompt_tokens=8;
+            r.counters.context_tokens=2048;
+            r.counters.sampled=1;
+            r.counters.accepted=1;
+            r.counters.emitted=1;
+            r.counters.slices=1;
             break;
         case Mode::Partial:
         case Mode::Utf8Partial:
@@ -570,6 +593,38 @@ private:
     Mode mode_;
     std::atomic<bool> entered_{false};
     std::atomic<bool> release_{false};
+};
+class SequenceTypedEngine final:public nanshe::core::IEngine, public nanshe::core::ITypedEngine {
+public:
+    explicit SequenceTypedEngine(std::deque<ScriptedTypedEngine::Mode> modes)
+        :modes_(std::move(modes)) {}
+    bool load_model_asset(const std::string&) override { return true; }
+    void unload_model_asset() override {}
+    std::size_t get_memory_footprint() const override { return 0; }
+    void clear_compute_state() override {}
+    std::string predict_next_sequence(const std::string&) override {
+        throw std::runtime_error("typed engine");
+    }
+    nanshe::core::GenerationResult generate_turn(
+        std::string_view prompt, const nanshe::core::TypedTurnOptions& options) override {
+        seen_.emplace_back(prompt);
+        ScriptedTypedEngine::Mode mode=ScriptedTypedEngine::Mode::Complete;
+        if(!modes_.empty()) {
+            mode=modes_.front();
+            modes_.pop_front();
+        }
+        ScriptedTypedEngine inner(mode);
+        auto result=inner.generate_turn(prompt, options);
+        if(result.outcome==nanshe::core::TurnOutcome::Completed)
+            result.body="turn-"+std::to_string(seen_.size())+":"+std::string(prompt);
+        result.history_committed=result.outcome==nanshe::core::TurnOutcome::Completed ||
+                                 result.outcome==nanshe::core::TurnOutcome::Partial;
+        return result;
+    }
+    const std::vector<std::string>& seen() const { return seen_; }
+private:
+    std::deque<ScriptedTypedEngine::Mode> modes_;
+    std::vector<std::string> seen_;
 };
 
 struct CapturedFe {
@@ -980,6 +1035,246 @@ int feature_execution_case(std::wstring_view name) {
     }
     return fail_case("unknown feature_execution case");
 }
+
+bool pipe_once(nanshe::core::IEngine& engine, const std::string& prompt,
+               nanshe::platform::windows::PipeResponse& reply) {
+    const std::wstring name=std::wstring(LR"(\\.\pipe\salix-nanshe-fn-test-)")
+        +std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
+    nanshe::platform::windows::NamedPipeServer server(engine);
+    auto future=std::async(std::launch::async,[&]{return server.serve_once(name);});
+    const bool client=nanshe::platform::windows::query_named_pipe(name,prompt,reply,5000);
+    const bool accepted=future.get();
+    return client && accepted;
+}
+
+int nsh1_functional_case(std::wstring_view name, const std::wstring& root) {
+    using nanshe::core::InferenceWorker;
+    auto run_mode=[&](ScriptedTypedEngine::Mode mode, const std::string& prompt)
+        ->std::pair<bool,std::string> {
+        auto engine=std::make_unique<ScriptedTypedEngine>(mode);
+        InferenceWorker worker(std::move(engine),1,1024);
+        WorkerPipeEngine proxy(worker, root);
+        try {
+            auto text=proxy.predict_next_sequence(prompt);
+            worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+            return {true,std::move(text)};
+        } catch(const std::exception& ex) {
+            worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+            return {false,ex.what()};
+        }
+    };
+
+    if(name==L"FN-01") {
+        if(nanshe::platform::windows::nsh1_v1::reserved_body_cap(16384,0,192)!=16192)
+            return fail_case("FN-01 empty footer cap");
+        if(nanshe::platform::windows::nsh1_v1::reserved_body_cap(16384,20000,192)!=0)
+            return fail_case("FN-01 saturating cap");
+        auto ok=run_mode(ScriptedTypedEngine::Mode::Complete,"hello");
+        if(!ok.first || ok.second!="ok") return fail_case("FN-01 complete");
+        std::cout<<"PASS FN-01\n";
+        return 0;
+    }
+    if(name==L"FN-02") {
+        auto partial=run_mode(ScriptedTypedEngine::Mode::Partial,"hello");
+        if(!partial.first) return fail_case("FN-02 partial");
+        if(partial.second.find("partial-body")==std::string::npos)
+            return fail_case("FN-02 body");
+        if(partial.second.find("[Nanshe: response incomplete")==std::string::npos)
+            return fail_case("FN-02 marker");
+        std::cout<<"PASS FN-02\n";
+        return 0;
+    }
+    if(name==L"FN-03") {
+        auto cancelled=run_mode(ScriptedTypedEngine::Mode::CancelledPrefix,"hello");
+        if(cancelled.first || cancelled.second!="generation failed")
+            return fail_case("FN-03 cancel");
+        if(cancelled.second.find("cancelled-prefix")!=std::string::npos)
+            return fail_case("FN-03 prefix leak");
+        std::cout<<"PASS FN-03\n";
+        return 0;
+    }
+    if(name==L"FN-04") {
+        auto thrown=run_mode(ScriptedTypedEngine::Mode::Throw,"hello");
+        if(thrown.first) return fail_case("FN-04 throw");
+        if(thrown.second.find("synthetic engine exception")!=std::string::npos)
+            return fail_case("FN-04 leaked exception");
+        auto refused=run_mode(ScriptedTypedEngine::Mode::RefuseEarly,"hello");
+        if(refused.first || refused.second!="generation failed")
+            return fail_case("FN-04 refuse");
+        std::cout<<"PASS FN-04\n";
+        return 0;
+    }
+    if(name==L"FN-05") {
+        auto engine=std::make_unique<SequenceTypedEngine>(
+            std::deque<ScriptedTypedEngine::Mode>{
+                ScriptedTypedEngine::Mode::CancelledPrefix,
+                ScriptedTypedEngine::Mode::Complete});
+        auto* seq=engine.get();
+        InferenceWorker worker(std::move(engine),1,1024);
+        WorkerPipeEngine proxy(worker, root);
+        bool cancelled=false;
+        try { (void)proxy.predict_next_sequence("first"); }
+        catch(...) { cancelled=true; }
+        std::string recovered;
+        try { recovered=proxy.predict_next_sequence("second"); }
+        catch(...) {
+            worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+            return fail_case("FN-05 recover");
+        }
+        worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+        if(!cancelled) return fail_case("FN-05 first cancel");
+        if(recovered!="turn-2:second") return fail_case("FN-05 recovered body");
+        if(seq->seen().size()!=2) return fail_case("FN-05 seen");
+        std::cout<<"PASS FN-05\n";
+        return 0;
+    }
+    if(name==L"FN-06") {
+        auto engine=std::make_unique<SequenceTypedEngine>(
+            std::deque<ScriptedTypedEngine::Mode>{
+                ScriptedTypedEngine::Mode::Throw,
+                ScriptedTypedEngine::Mode::Complete});
+        InferenceWorker worker(std::move(engine),1,1024);
+        WorkerPipeEngine proxy(worker, root);
+        bool failed=false;
+        try { (void)proxy.predict_next_sequence("first"); }
+        catch(...) { failed=true; }
+        std::string recovered;
+        try { recovered=proxy.predict_next_sequence("second"); }
+        catch(...) {
+            worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+            return fail_case("FN-06 recover");
+        }
+        worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+        if(!failed || recovered!="turn-2:second") return fail_case("FN-06 body");
+        std::cout<<"PASS FN-06\n";
+        return 0;
+    }
+    if(name==L"FN-07") {
+        auto engine=std::make_unique<SequenceTypedEngine>(
+            std::deque<ScriptedTypedEngine::Mode>{
+                ScriptedTypedEngine::Mode::Complete,
+                ScriptedTypedEngine::Mode::Complete});
+        auto* seq=engine.get();
+        InferenceWorker worker(std::move(engine),1,1024);
+        WorkerPipeEngine proxy(worker, root);
+        const auto first=proxy.predict_next_sequence("alpha");
+        const auto second=proxy.predict_next_sequence("beta");
+        worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+        if(first!="turn-1:alpha" || second!="turn-2:beta") return fail_case("FN-07 turns");
+        if(seq->seen().size()!=2 || seq->seen()[0]!="alpha" || seq->seen()[1]!="beta")
+            return fail_case("FN-07 history prompts");
+        std::cout<<"PASS FN-07\n";
+        return 0;
+    }
+    if(name==L"FN-08") {
+        auto engine=std::make_unique<ScriptedTypedEngine>(ScriptedTypedEngine::Mode::Utf8Partial);
+        InferenceWorker worker(std::move(engine),1,1024);
+        WorkerPipeEngine proxy(worker, root.empty()?L".":root);
+        std::string payload;
+        try { payload=proxy.predict_next_sequence("/file README.md|Granite|Which model is documented?"); }
+        catch(...) {
+            worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+            return fail_case("FN-08 compose");
+        }
+        worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+        if(payload.find("caf\xC3\xA9\r\n")==std::string::npos) return fail_case("FN-08 utf8");
+        if(payload.find("[Nanshe: response incomplete")==std::string::npos)
+            return fail_case("FN-08 marker");
+        if(payload.find("[Verified read-only source")==std::string::npos)
+            return fail_case("FN-08 footer");
+        if(payload.size()>16384) return fail_case("FN-08 store");
+        std::cout<<"PASS FN-08\n";
+        return 0;
+    }
+    if(name==L"FN-09") {
+        auto engine=std::make_unique<SequenceTypedEngine>(
+            std::deque<ScriptedTypedEngine::Mode>{
+                ScriptedTypedEngine::Mode::HoldUntilCancel,
+                ScriptedTypedEngine::Mode::Complete});
+        InferenceWorker worker(std::move(engine),1,1024);
+        WorkerPipeEngine proxy(worker, root);
+        proxy.set_turn_deadline_ms(150);
+        const auto start=std::chrono::steady_clock::now();
+        bool bounded=false;
+        try { (void)proxy.predict_next_sequence("slow"); }
+        catch(...) { bounded=true; }
+        const auto elapsed=std::chrono::steady_clock::now()-start;
+        if(!bounded) {
+            worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+            return fail_case("FN-09 deadline");
+        }
+        if(elapsed>std::chrono::seconds(3)) {
+            worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+            return fail_case("FN-09 unbounded");
+        }
+        proxy.set_turn_deadline_ms(PipeTurnDeadlineMs);
+        std::string recovered;
+        try { recovered=proxy.predict_next_sequence("after"); }
+        catch(...) {
+            worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+            return fail_case("FN-09 recover");
+        }
+        worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+        if(recovered!="turn-2:after") return fail_case("FN-09 recovered body");
+        std::cout<<"PASS FN-09\n";
+        return 0;
+    }
+    if(name==L"FN-10") {
+        auto engine=std::make_unique<ScriptedTypedEngine>(ScriptedTypedEngine::Mode::Complete);
+        InferenceWorker worker(std::move(engine),1,1024);
+        WorkerPipeEngine proxy(worker, root);
+        nanshe::platform::windows::PipeResponse reply;
+        if(!pipe_once(proxy,"pipe-hello",reply)) return fail_case("FN-10 pipe");
+        worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+        if(reply.type!=nanshe::transport::FrameType::Response || reply.text!="ok")
+            return fail_case("FN-10 response");
+        std::cout<<"PASS FN-10\n";
+        return 0;
+    }
+    if(name==L"FN-11") {
+        auto engine=std::make_unique<ScriptedTypedEngine>(ScriptedTypedEngine::Mode::CancelledPrefix);
+        InferenceWorker worker(std::move(engine),1,1024);
+        WorkerPipeEngine proxy(worker, root);
+        nanshe::platform::windows::PipeResponse reply;
+        if(!pipe_once(proxy,"pipe-cancel",reply)) return fail_case("FN-11 pipe");
+        worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+        if(reply.type!=nanshe::transport::FrameType::Error)
+            return fail_case("FN-11 error frame");
+        if(reply.text!="Request could not be processed")
+            return fail_case("FN-11 generic error");
+        if(reply.text.find("cancelled-prefix")!=std::string::npos)
+            return fail_case("FN-11 prefix leak");
+        std::cout<<"PASS FN-11\n";
+        return 0;
+    }
+    if(name==L"FN-12") {
+        auto engine=std::make_unique<SequenceTypedEngine>(
+            std::deque<ScriptedTypedEngine::Mode>{
+                ScriptedTypedEngine::Mode::Complete,
+                ScriptedTypedEngine::Mode::Partial,
+                ScriptedTypedEngine::Mode::CancelledPrefix,
+                ScriptedTypedEngine::Mode::Complete});
+        InferenceWorker worker(std::move(engine),1,1024);
+        WorkerPipeEngine proxy(worker, root);
+        nanshe::platform::windows::PipeResponse first, second, third, fourth;
+        if(!pipe_once(proxy,"one",first) || first.text!="turn-1:one")
+            return fail_case("FN-12 first");
+        if(!pipe_once(proxy,"two",second) ||
+           second.type!=nanshe::transport::FrameType::Response ||
+           second.text.find("[Nanshe: response incomplete")==std::string::npos)
+            return fail_case("FN-12 partial");
+        if(!pipe_once(proxy,"three",third) ||
+           third.type!=nanshe::transport::FrameType::Error ||
+           third.text.find("cancelled-prefix")!=std::string::npos)
+            return fail_case("FN-12 cancel");
+        if(!pipe_once(proxy,"four",fourth) || fourth.text!="turn-4:four")
+            return fail_case("FN-12 recover");
+        worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+        std::cout<<"PASS FN-12\n";
+        return 0;
+    }
+    return fail_case("unknown nsh1 functional case");
+}
 }
 
 int wmain(int argc,wchar_t** argv) {
@@ -987,6 +1282,10 @@ int wmain(int argc,wchar_t** argv) {
         return contract_test();
     if(argc==3&&std::wstring_view(argv[1])==L"--self-test-feature-execution")
         return feature_execution_case(argv[2]);
+    if(argc==3&&std::wstring_view(argv[1])==L"--self-test-nsh1-functional")
+        return nsh1_functional_case(argv[2], L".");
+    if(argc==4&&std::wstring_view(argv[1])==L"--self-test-nsh1-functional")
+        return nsh1_functional_case(argv[2], argv[3]);
     if(argc==2&&std::wstring_view(argv[1])==L"--self-test-gpu-policy") {
         int count=99;
         if(!nanshe::engine::llama::parse_gpu_layers("0",count) || count!=0 ||
