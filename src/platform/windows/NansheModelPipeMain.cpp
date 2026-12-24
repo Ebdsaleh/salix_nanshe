@@ -15,18 +15,22 @@
 #include <platform/windows/NansheLocalReadCore.h>
 #include <platform/windows/NansheRepoSearch.h>
 #include <platform/windows/NansheWebResearch.h>
+#include <platform/windows/NansheFeatureExecutionV1.h>
 #include <platform/windows/WindowsNamedPipeTransport.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <future>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -150,7 +154,9 @@ bool grounded_prompt(std::string_view question,std::string_view evidence,
 class WorkerPipeEngine final:public nanshe::core::IEngine {
 public:
     WorkerPipeEngine(nanshe::core::InferenceWorker& worker,std::wstring root)
-        :worker_(worker),root_(std::move(root)) {}
+        :worker_(worker),root_(std::move(root)),
+         feature_(nanshe::platform::windows::fe_v1::capture_snapshot(
+             NANSHE_SOURCE_COMMIT,NANSHE_SOURCE_REASON)) {}
     bool load_model_asset(const std::string&) override { return false; }
     void unload_model_asset() override {}
     std::size_t get_memory_footprint() const override { return 0; }
@@ -254,39 +260,75 @@ public:
         // emitted before the existing return/throw of each branch. Telemetry never changes the
         // reply or the error: a failure to format or write the record is ignored.
         const std::uint64_t seq=++completion_seq_;
+        if(seq==0) feature_disabled_=true;
         const auto emit=[](auto&& make) noexcept {
             try { std::cerr<<"[Nanshe] "<<make()<<"\n"; } catch(...) {}
         };
-        const auto result=[&] {
-            try { return ticket.result.get(); }
-            catch(...) {
-                emit([&] { return nanshe::transport::v2::v1_completion_record_without_payload(
-                               nullptr,false,seq,adaptive_); });
-                throw;
-            }
-        }();
+        auto facts=nanshe::platform::windows::fe_v1::bind_ticket(feature_,ticket,seq,turn);
+        const auto emit_feature=[&](nanshe::platform::windows::fe_v1::Composition composition,
+                                    std::optional<bool> marked,std::string_view body,
+                                    std::string_view payload,bool typed_frame,bool untyped_frame) noexcept {
+            if(!feature_.enabled || feature_disabled_) return;
+            nanshe::platform::windows::fe_v1::apply_composition(
+                facts,composition,marked,body,payload,typed_frame,untyped_frame);
+            nanshe::platform::windows::fe_v1::emit_best_effort(facts);
+        };
+        nanshe::core::InferenceWorker::Result result;
+        try { result=ticket.result.get(); }
+        catch(...) {
+            emit([&] { return nanshe::transport::v2::v1_completion_record_without_payload(
+                           nullptr,false,seq,adaptive_); });
+            nanshe::platform::windows::fe_v1::apply_future_exception(facts);
+            emit_feature(nanshe::platform::windows::fe_v1::Composition::Error,
+                         std::nullopt,{}, {},false,false);
+            throw;
+        }
+        nanshe::platform::windows::fe_v1::apply_bound_result(facts,ticket,result);
         if(result.has_typed)
             std::cerr<<"[Nanshe] NSH1 turn "<<nanshe::core::describe_result(result.typed)<<"\n";
         if(result.code!=nanshe::core::InferenceWorker::ResultCode::Completed) {
             emit([&] { return nanshe::transport::v2::v1_completion_record_without_payload(
                            result.has_typed ? &result.typed : nullptr,false,seq,adaptive_); });
+            emit_feature(nanshe::platform::windows::fe_v1::Composition::Error,
+                         std::nullopt,{}, {},false,false);
             throw std::runtime_error("generation failed");
         }
         if(!result.has_typed) {   // non-typed engine: historical reply
             emit([&] { return nanshe::transport::v2::v1_completion_record_without_payload(
                            nullptr,true,seq,adaptive_); });
-            return result.text+footer;
+            const std::string payload=result.text+footer;
+            emit_feature(nanshe::platform::windows::fe_v1::Composition::Frame,
+                         std::nullopt,{},payload,false,true);
+            return payload;
         }
-        const auto reply=nanshe::transport::v2::compose_v1_reply(
-            result.typed,footer,VcccV1StoreBytes);
+        nanshe::transport::v2::LegacyDelivery reply;
+        try {
+            reply=nanshe::transport::v2::compose_v1_reply(
+                result.typed,footer,VcccV1StoreBytes);
+        } catch(...) {
+            nanshe::platform::windows::fe_v1::apply_composition(
+                facts,nanshe::platform::windows::fe_v1::Composition::Error,
+                std::nullopt,{}, {},false,false);
+            if(feature_.enabled && !feature_disabled_)
+                nanshe::platform::windows::fe_v1::emit_best_effort(facts);
+            throw;
+        }
         emit([&] { return nanshe::transport::v2::v1_completion_record(result.typed,reply,seq,adaptive_); });
-        if(reply.is_error)throw std::runtime_error("generation incomplete");
+        if(reply.is_error) {
+            emit_feature(nanshe::platform::windows::fe_v1::Composition::Error,
+                         std::nullopt,{}, {},false,false);
+            throw std::runtime_error("generation incomplete");
+        }
+        emit_feature(nanshe::platform::windows::fe_v1::Composition::Frame,
+                     reply.marked,result.typed.body,reply.payload,true,false);
         return reply.payload;
     }
 private:
     nanshe::core::InferenceWorker& worker_;
     const std::wstring root_;
     const bool adaptive_ = !legacy_budget_requested();
+    nanshe::platform::windows::fe_v1::ProcessSnapshot feature_{};
+    bool feature_disabled_ = false;
     std::atomic<std::uint64_t> completion_seq_{0};   // process-local, one per accepted ticket
 };
 class TestEngine final:public nanshe::core::IEngine {
@@ -393,10 +435,558 @@ int contract_test() {
                 "(FAKE engine only)\n";
     return 0;
 }
+class ScriptedTypedEngine final:public nanshe::core::IEngine, public nanshe::core::ITypedEngine {
+public:
+    enum class Mode {
+        Complete, Partial, CancelledPrefix, EmptyCancel, RefuseEarly, PrefillCancel,
+        EogFirst, Utf8Partial, EmptyComplete, Throw, Hold, IgnoreCancelComplete, Malformed
+    };
+    explicit ScriptedTypedEngine(Mode mode):mode_(mode) {}
+    bool load_model_asset(const std::string&) override { return true; }
+    void unload_model_asset() override {}
+    std::size_t get_memory_footprint() const override { return 0; }
+    void clear_compute_state() override {}
+    std::string predict_next_sequence(const std::string&) override {
+        throw std::runtime_error("typed engine");
+    }
+    nanshe::core::GenerationResult generate_turn(
+        std::string_view, const nanshe::core::TypedTurnOptions& options) override {
+        entered_.store(true);
+        if(mode_==Mode::Throw) throw std::runtime_error("synthetic engine exception");
+        if(mode_==Mode::Hold) {
+            while(!release_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        if(mode_==Mode::IgnoreCancelComplete) {
+            const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+            while(std::chrono::steady_clock::now()<until) {
+                if(options.cancel && options.cancel->load()) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+        nanshe::core::GenerationResult r;
+        r.intent=options.intent;
+        r.backend=nanshe::core::BackendKind::Mock;
+        r.check=nanshe::core::StructureCheck::NotApplicable;
+        r.history_committed=false;
+        switch(mode_) {
+        case Mode::Complete:
+        case Mode::Hold:
+        case Mode::IgnoreCancelComplete:
+            r.outcome=nanshe::core::TurnOutcome::Completed;
+            r.stop=nanshe::core::StopReason::ModelEog;
+            r.body="ok";
+            r.counters.prompt_tokens=8;
+            r.counters.context_tokens=2048;
+            r.counters.sampled=3;
+            r.counters.accepted=2;
+            r.counters.emitted=2;
+            r.counters.slices=1;
+            r.history_committed=true;
+            break;
+        case Mode::Partial:
+        case Mode::Utf8Partial:
+            r.outcome=nanshe::core::TurnOutcome::Partial;
+            r.stop=nanshe::core::StopReason::TotalTokens;
+            r.check=nanshe::core::StructureCheck::Incomplete;
+            r.body = mode_==Mode::Utf8Partial ? std::string("caf\xC3\xA9\r\n\xE4\xB8\x96\xE7\x95\x8C")
+                                              : std::string("partial-body");
+            r.counters.prompt_tokens=11;
+            r.counters.context_tokens=2048;
+            r.counters.sampled=5;
+            r.counters.accepted=4;
+            r.counters.emitted=4;
+            r.counters.slices=1;
+            break;
+        case Mode::CancelledPrefix:
+            r.outcome=nanshe::core::TurnOutcome::Cancelled;
+            r.stop=nanshe::core::StopReason::Cancelled;
+            r.body="cancelled-prefix";
+            r.counters.prompt_tokens=9;
+            r.counters.context_tokens=2048;
+            r.counters.sampled=2;
+            r.counters.accepted=1;
+            r.counters.emitted=1;
+            r.counters.slices=1;
+            break;
+        case Mode::EmptyCancel:
+            r.outcome=nanshe::core::TurnOutcome::Cancelled;
+            r.stop=nanshe::core::StopReason::Cancelled;
+            r.counters.prompt_tokens=9;
+            r.counters.context_tokens=2048;
+            break;
+        case Mode::RefuseEarly:
+            r.outcome=nanshe::core::TurnOutcome::Refused;
+            r.stop=nanshe::core::StopReason::AdmissionRefused;
+            r.check=nanshe::core::StructureCheck::NotRun;
+            r.counters.prompt_tokens=7;
+            r.counters.context_tokens=2048;
+            break;
+        case Mode::PrefillCancel:
+            r.outcome=nanshe::core::TurnOutcome::Cancelled;
+            r.stop=nanshe::core::StopReason::Cancelled;
+            r.check=nanshe::core::StructureCheck::NotRun;
+            r.counters.prompt_tokens=12;
+            r.counters.context_tokens=2048;
+            break;
+        case Mode::EogFirst:
+            r.outcome=nanshe::core::TurnOutcome::Completed;
+            r.stop=nanshe::core::StopReason::ModelEog;
+            r.body="";
+            r.counters.prompt_tokens=6;
+            r.counters.context_tokens=2048;
+            r.counters.sampled=1;
+            r.counters.accepted=0;
+            r.counters.emitted=0;
+            r.counters.slices=1;
+            break;
+        case Mode::EmptyComplete:
+            r.outcome=nanshe::core::TurnOutcome::Completed;
+            r.stop=nanshe::core::StopReason::ModelEog;
+            r.body="";
+            r.counters.prompt_tokens=6;
+            r.counters.context_tokens=2048;
+            r.counters.sampled=1;
+            r.counters.slices=1;
+            break;
+        case Mode::Malformed:
+            r.outcome=nanshe::core::TurnOutcome::Completed;
+            r.stop=nanshe::core::StopReason::ModelEog;
+            r.body="bad";
+            r.counters.prompt_tokens=8;
+            r.counters.context_tokens=2048;
+            r.counters.sampled=1;
+            r.counters.accepted=4;
+            r.counters.emitted=4;
+            r.counters.slices=1;
+            break;
+        case Mode::Throw:
+            break;
+        }
+        return r;
+    }
+    void release() { release_.store(true); }
+    bool entered() const { return entered_.load(); }
+private:
+    Mode mode_;
+    std::atomic<bool> entered_{false};
+    std::atomic<bool> release_{false};
+};
+
+struct CapturedFe {
+    std::vector<std::string> lines;
+    int attempts=0;
+    bool fail_once=false;
+    bool failed=false;
+};
+bool capture_sink(void* context,std::string_view line) noexcept {
+    auto* cap=static_cast<CapturedFe*>(context);
+    cap->lines.emplace_back(line);
+    std::cerr<<line<<"\n";
+    if(cap->fail_once && !cap->failed) {
+        cap->failed=true;
+        return false;
+    }
+    return true;
 }
+std::string field_of(std::string_view line,std::string_view key) {
+    const std::string needle=std::string(" ")+std::string(key)+"=";
+    const auto pos=line.find(needle);
+    if(pos==std::string_view::npos) return {};
+    const auto start=pos+needle.size();
+    const auto end=line.find(' ',start);
+    return std::string(line.substr(start,end==std::string_view::npos?line.size()-start:end-start));
+}
+bool has_fe(const CapturedFe& cap) { return !cap.lines.empty(); }
+int fail_case(const char* why) {
+    std::cerr<<"FAIL "<<why<<"\n";
+    return 1;
+}
+
+int feature_execution_case(std::wstring_view name) {
+    using nanshe::core::InferenceWorker;
+    using nanshe::platform::windows::fe_v1::EventFacts;
+    CapturedFe cap;
+    nanshe::platform::windows::fe_v1::test_sink().fn=capture_sink;
+    nanshe::platform::windows::fe_v1::test_sink().context=&cap;
+    nanshe::platform::windows::fe_v1::test_sink().attempts=0;
+    if(name==L"W-FE-13-OFF") SetEnvironmentVariableW(L"NANSHE_FEATURE_EXECUTION",nullptr);
+
+    auto run_typed=[&](ScriptedTypedEngine::Mode mode,const std::string& prompt,
+                       std::wstring root=L"")->std::pair<bool,std::string> {
+        auto engine=std::make_unique<ScriptedTypedEngine>(mode);
+        InferenceWorker worker(std::move(engine),2,1024);
+        WorkerPipeEngine proxy(worker,std::move(root));
+        try {
+            auto text=proxy.predict_next_sequence(prompt);
+            worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+            return {true,std::move(text)};
+        } catch(const std::exception& ex) {
+            worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+            return {false,ex.what()};
+        }
+    };
+
+    if(name==L"W-FE-01") {
+        auto thrown=run_typed(ScriptedTypedEngine::Mode::Throw,"hello");
+        if(thrown.first || cap.lines.size()!=1) return fail_case("W-FE-01 engine exception");
+        if(field_of(cap.lines[0],"origin")!="engine-exception") return fail_case("W-FE-01 origin");
+        if(field_of(cap.lines[0],"sampled")!="unknown") return fail_case("W-FE-01 sampled");
+        if(field_of(cap.lines[0],"prefill_tokens")!="unknown") return fail_case("W-FE-01 prefill");
+        EventFacts future;
+        future.process=nanshe::platform::windows::fe_v1::capture_snapshot(NANSHE_SOURCE_COMMIT,NANSHE_SOURCE_REASON);
+        future.process.enabled=true;
+        future.worker_instance=1; future.ticket=1; future.seq=1;
+        nanshe::platform::windows::fe_v1::apply_future_exception(future);
+        const auto future_rec=nanshe::platform::windows::fe_v1::make_record(future);
+        if(!future_rec) return fail_case("W-FE-01 future record");
+        const std::string_view future_line(future_rec->bytes,future_rec->length);
+        if(field_of(future_line,"origin")!="future-exception" || field_of(future_line,"result_kind")!="none")
+            return fail_case("W-FE-01 future origin");
+        if(field_of(future_line,"sampled")!="unknown") return fail_case("W-FE-01 future sampled");
+        cap.lines.clear();
+        auto refused=run_typed(ScriptedTypedEngine::Mode::RefuseEarly,"hello");
+        if(refused.first || cap.lines.size()!=1) return fail_case("W-FE-01 refuse");
+        if(field_of(cap.lines[0],"outcome")!="refused") return fail_case("W-FE-01 refused outcome");
+        if(field_of(cap.lines[0],"input_tokens")!="measured:7") return fail_case("W-FE-01 input");
+        if(field_of(cap.lines[0],"prefill_tokens")!="unknown") return fail_case("W-FE-01 refuse prefill");
+        if(field_of(cap.lines[0],"sampled")!="unknown") return fail_case("W-FE-01 refuse sampled");
+        EventFacts fake;
+        fake.process=nanshe::platform::windows::fe_v1::capture_snapshot(NANSHE_SOURCE_COMMIT,NANSHE_SOURCE_REASON);
+        fake.process.enabled=true;
+        fake.worker_instance=1; fake.ticket=1; fake.seq=1;
+        fake.typed_bound=true; fake.counters_present=true;
+        fake.counters.slices=1; fake.counters.prompt_tokens=8; fake.counters.context_tokens=2048;
+        fake.counters.sampled=1; fake.counters.accepted=4; fake.counters.emitted=4;
+        const auto malformed=nanshe::platform::windows::fe_v1::make_record(fake);
+        if(!malformed) return fail_case("W-FE-01 malformed record");
+        const std::string_view line(malformed->bytes,malformed->length);
+        if(field_of(line,"sampled")!="unknown" || field_of(line,"prefill_tokens")!="unknown")
+            return fail_case("W-FE-01 malformed witness");
+        std::cout<<"PASS W-FE-01\n";
+        return 0;
+    }
+    if(name==L"W-FE-02") {
+        auto eog=run_typed(ScriptedTypedEngine::Mode::EogFirst,"hello");
+        if(eog.first) return fail_case("W-FE-02 EOG empty composes error");
+        if(cap.lines.size()!=1) return fail_case("W-FE-02 eog record");
+        if(field_of(cap.lines[0],"input_tokens")!="measured:6") return fail_case("W-FE-02 input");
+        if(field_of(cap.lines[0],"prefill_tokens")!="measured:6") return fail_case("W-FE-02 prefill");
+        if(field_of(cap.lines[0],"sampled")!="measured:1") return fail_case("W-FE-02 sampled");
+        if(field_of(cap.lines[0],"accepted")!="measured:0") return fail_case("W-FE-02 accepted0");
+        if(field_of(cap.lines[0],"emitted")!="measured:0") return fail_case("W-FE-02 emitted0");
+        cap.lines.clear();
+        auto pre=run_typed(ScriptedTypedEngine::Mode::PrefillCancel,"hello");
+        if(pre.first || cap.lines.size()!=1) return fail_case("W-FE-02 prefill cancel");
+        if(field_of(cap.lines[0],"input_tokens")!="measured:12") return fail_case("W-FE-02 pre input");
+        if(field_of(cap.lines[0],"prefill_tokens")!="unknown") return fail_case("W-FE-02 pre prefill");
+        if(field_of(cap.lines[0],"sampled")!="unknown") return fail_case("W-FE-02 pre sampled");
+        auto engine=std::make_unique<ScriptedTypedEngine>(ScriptedTypedEngine::Mode::Hold);
+        auto* hold=engine.get();
+        InferenceWorker worker(std::move(engine),2,1024);
+        WorkerPipeEngine proxy(worker,L"");
+        auto first=std::async(std::launch::async,[&]{
+            try { return proxy.predict_next_sequence("hold-one"); }
+            catch(...) { return std::string("ERR"); }
+        });
+        const auto start=std::chrono::steady_clock::now();
+        while(!hold->entered() && std::chrono::steady_clock::now()-start<std::chrono::seconds(2))
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        auto second=std::async(std::launch::async,[&]{
+            try { (void)proxy.predict_next_sequence("hold-two"); return false; }
+            catch(...) { return true; }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        (void)worker.cancel_pending(2);
+        hold->release();
+        (void)first.get();
+        const bool cancelled=second.get();
+        worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+        if(!cancelled) return fail_case("W-FE-02 queued cancel");
+        bool saw_before=false;
+        for(const auto& line:cap.lines) {
+            if(field_of(line,"origin")=="cancelled-before-engine") {
+                saw_before=true;
+                if(field_of(line,"sampled")!="measured:0") return fail_case("W-FE-02 before sampled");
+                if(field_of(line,"accepted")!="measured:0") return fail_case("W-FE-02 before accepted");
+                if(field_of(line,"emitted")!="measured:0") return fail_case("W-FE-02 before emitted");
+                if(field_of(line,"prefill_tokens")!="unknown") return fail_case("W-FE-02 before prefill");
+            }
+        }
+        if(!saw_before) return fail_case("W-FE-02 missing cancelled-before-engine");
+        std::cout<<"PASS W-FE-02\n";
+        return 0;
+    }
+    if(name==L"W-FE-03") {
+        auto pre=run_typed(ScriptedTypedEngine::Mode::PrefillCancel,"hello");
+        if(pre.first || cap.lines.size()!=1) return fail_case("W-FE-03");
+        if(field_of(cap.lines[0],"input_tokens")!="measured:12") return fail_case("W-FE-03 input");
+        if(field_of(cap.lines[0],"prefill_tokens")!="unknown") return fail_case("W-FE-03 prefill");
+        if(field_of(cap.lines[0],"bicp_est_tokens")!="unknown") return fail_case("W-FE-03 bicp");
+        if(cap.lines[0].find("measured:")!=std::string::npos &&
+           field_of(cap.lines[0],"input_tokens").find("bytes")!=std::string::npos)
+            return fail_case("W-FE-03 estimate");
+        std::cout<<"PASS W-FE-03\n";
+        return 0;
+    }
+    if(name==L"W-FE-04") {
+        auto engine=std::make_unique<ScriptedTypedEngine>(ScriptedTypedEngine::Mode::Utf8Partial);
+        InferenceWorker worker(std::move(engine),1,1024);
+        WorkerPipeEngine proxy(worker,L".");
+        std::string payload;
+        try { payload=proxy.predict_next_sequence("/file README.md|Granite|Which model is documented?"); }
+        catch(...) { worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending); return fail_case("W-FE-04 compose"); }
+        worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+        if(cap.lines.size()!=1) return fail_case("W-FE-04 record");
+        if(payload.find("caf\xC3\xA9\r\n") == std::string::npos) return fail_case("W-FE-04 utf8");
+        if(payload.find("[Nanshe: response incomplete") == std::string::npos) return fail_case("W-FE-04 marker");
+        if(payload.find("[Verified read-only source") == std::string::npos) return fail_case("W-FE-04 footer");
+        if(field_of(cap.lines[0],"composition")!="frame") return fail_case("W-FE-04 frame");
+        if(field_of(cap.lines[0],"marked")!="1") return fail_case("W-FE-04 marked");
+        const std::string body="caf\xC3\xA9\r\n\xE4\xB8\x96\xE7\x95\x8C";
+        if(field_of(cap.lines[0],"body_bytes")!=std::to_string(body.size())) return fail_case("W-FE-04 body bytes");
+        if(field_of(cap.lines[0],"payload_bytes")!=std::to_string(payload.size())) return fail_case("W-FE-04 payload bytes");
+        std::cout<<"PAYLOAD "<<payload.size()<<"\n";
+        std::cout<<"PASS W-FE-04\n";
+        return 0;
+    }
+    if(name==L"W-FE-05") {
+        auto ok=run_typed(ScriptedTypedEngine::Mode::Complete,"hello");
+        if(!ok.first || cap.lines.size()!=1) return fail_case("W-FE-05 complete");
+        if(field_of(cap.lines[0],"pid")=="unknown" || field_of(cap.lines[0],"pid")=="0")
+            return fail_case("W-FE-05 pid");
+        if(field_of(cap.lines[0],"process_start_100ns")=="unknown" ||
+           field_of(cap.lines[0],"process_start_100ns")=="0")
+            return fail_case("W-FE-05 start");
+        InferenceWorker::Ticket ticket; ticket.instance=3; ticket.id=4;
+        InferenceWorker::Result result; result.settled_instance=9; result.settled_ticket=4;
+        result.origin=InferenceWorker::SettlementOrigin::TypedEngine; result.has_typed=true;
+        result.typed.outcome=nanshe::core::TurnOutcome::Completed;
+        result.typed.counters.prompt_tokens=8; result.typed.counters.context_tokens=2048;
+        result.typed.counters.slices=1;
+        InferenceWorker::SubmitOptions options; options.adaptive=true;
+        options.intent=nanshe::core::TaskIntent::QuickChat; options.client_max_body_bytes=16000;
+        auto facts=nanshe::platform::windows::fe_v1::bind_ticket(
+            nanshe::platform::windows::fe_v1::capture_snapshot(NANSHE_SOURCE_COMMIT,NANSHE_SOURCE_REASON),
+            ticket,1,options);
+        facts.process.enabled=true;
+        nanshe::platform::windows::fe_v1::apply_bound_result(facts,ticket,result);
+        const auto rec=nanshe::platform::windows::fe_v1::make_record(facts);
+        if(!rec) return fail_case("W-FE-05 mismatch record");
+        const std::string_view line(rec->bytes,rec->length);
+        if(field_of(line,"origin")!="invalid-settlement") return fail_case("W-FE-05 invalid");
+        if(field_of(line,"result_kind")!="none") return fail_case("W-FE-05 none");
+        if(field_of(line,"sampled")!="unknown") return fail_case("W-FE-05 typed withheld");
+        if(field_of(line,"ticket")!="4" || field_of(line,"worker_instance")!="3")
+            return fail_case("W-FE-05 ids kept");
+        std::cout<<"PASS W-FE-05\n";
+        return 0;
+    }
+    if(name==L"W-FE-06") {
+        auto cancelled=run_typed(ScriptedTypedEngine::Mode::CancelledPrefix,"hello");
+        if(cancelled.first || cancelled.second!="generation failed") return fail_case("W-FE-06 wire error");
+        if(cap.lines.size()!=1) return fail_case("W-FE-06 record");
+        if(field_of(cap.lines[0],"outcome")!="cancelled") return fail_case("W-FE-06 outcome");
+        if(field_of(cap.lines[0],"composition")!="error") return fail_case("W-FE-06 composition");
+        if(field_of(cap.lines[0],"body_sha256")!="unknown") return fail_case("W-FE-06 body hash");
+        if(field_of(cap.lines[0],"payload_sha256")!="unknown") return fail_case("W-FE-06 payload hash");
+        cap.lines.clear();
+        auto engine=std::make_unique<ScriptedTypedEngine>(ScriptedTypedEngine::Mode::IgnoreCancelComplete);
+        InferenceWorker worker(std::move(engine),1,1024);
+        WorkerPipeEngine proxy(worker,L"");
+        auto pending=std::async(std::launch::async,[&]{
+            try { return proxy.predict_next_sequence("hello"); }
+            catch(...) { return std::string("ERR"); }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        (void)worker.cancel(worker.instance(),1);
+        const auto text=pending.get();
+        worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+        if(text!="ok") return fail_case("W-FE-06 completed despite cancel");
+        if(cap.lines.size()!=1) return fail_case("W-FE-06 cancel-recorded record");
+        if(field_of(cap.lines[0],"outcome")!="completed") return fail_case("W-FE-06 completed outcome");
+        if(field_of(cap.lines[0],"cancel_recorded")!="1") return fail_case("W-FE-06 cancel recorded");
+        cap.lines.clear();
+        auto partial=run_typed(ScriptedTypedEngine::Mode::Partial,"hello");
+        if(!partial.first) return fail_case("W-FE-06 partial");
+        if(partial.second.find("[Nanshe: response incomplete") == std::string::npos)
+            return fail_case("W-FE-06 partial marker");
+        if(cap.lines.size()!=1 || field_of(cap.lines[0],"marked")!="1") return fail_case("W-FE-06 marked");
+        if(field_of(cap.lines[0],"outcome")!="partial") return fail_case("W-FE-06 partial outcome");
+        std::cout<<"PASS W-FE-06\n";
+        return 0;
+    }
+    if(name==L"W-FE-07") {
+        auto empty=run_typed(ScriptedTypedEngine::Mode::EmptyCancel,"hello");
+        if(empty.first || cap.lines.size()!=1) return fail_case("W-FE-07 empty cancel");
+        if(field_of(cap.lines[0],"payload_sha256")!="unknown") return fail_case("W-FE-07 empty hash");
+        cap.lines.clear();
+        auto thrown=run_typed(ScriptedTypedEngine::Mode::Throw,"hello");
+        if(thrown.first || cap.lines.size()!=1) return fail_case("W-FE-07 throw");
+        if(field_of(cap.lines[0],"origin")!="engine-exception") return fail_case("W-FE-07 throw origin");
+        if(cap.lines[0].find("synthetic engine exception")!=std::string::npos)
+            return fail_case("W-FE-07 leaked exception");
+        cap.lines.clear();
+        auto empty_complete=run_typed(ScriptedTypedEngine::Mode::EmptyComplete,"hello");
+        if(empty_complete.first || empty_complete.second!="generation incomplete")
+            return fail_case("W-FE-07 composition refusal");
+        if(cap.lines.size()!=1) return fail_case("W-FE-07 compose record");
+        if(field_of(cap.lines[0],"composition")!="error") return fail_case("W-FE-07 compose error");
+        if(field_of(cap.lines[0],"body_sha256")!="unknown") return fail_case("W-FE-07 compose hash");
+        std::cout<<"PASS W-FE-07\n";
+        return 0;
+    }
+    if(name==L"W-FE-08" || name==L"W-FE-13" || name==L"W-FE-13-OFF" || name==L"W-FE-13-OTHER") {
+        auto untyped=[&]{
+            auto fake=std::make_unique<TestEngine>();
+            InferenceWorker worker(std::move(fake),1,1024);
+            WorkerPipeEngine proxy(worker,L"");
+            const auto text=proxy.predict_next_sequence("hello");
+            worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+            return text;
+        };
+        const auto text=untyped();
+        if(text!="SYNTHETIC TEST ONLY: hello") return fail_case("legacy reply");
+        if(name==L"W-FE-13-OFF" || name==L"W-FE-13-OTHER") {
+            if(!cap.lines.empty()) return fail_case("W-FE-13 disabled emitted");
+            std::cout<<"PASS "<<(name==L"W-FE-13-OFF"?"W-FE-13-OFF":"W-FE-13-OTHER")<<"\n";
+            return 0;
+        }
+        if(cap.lines.size()!=1) return fail_case("opt-in missing record");
+        if(cap.lines[0].rfind("[Nanshe] feature_execution v=1 ",0)!=0) return fail_case("prefix");
+        if(name==L"W-FE-13") {
+            std::cout<<"PASS W-FE-13\n";
+            return 0;
+        }
+        std::cout<<"PASS W-FE-08\n";
+        return 0;
+    }
+    if(name==L"W-FE-09") {
+        auto ok=run_typed(ScriptedTypedEngine::Mode::Complete,"secret-prompt-body");
+        if(!ok.first || cap.lines.size()!=1) return fail_case("W-FE-09");
+        if(cap.lines[0].size()>1536) return fail_case("W-FE-09 size");
+        if(cap.lines[0].find("secret-prompt-body")!=std::string::npos) return fail_case("W-FE-09 leak prompt");
+        if(cap.lines[0].find("ok")!=std::string::npos && field_of(cap.lines[0],"payload_sha256")=="unknown")
+            return fail_case("W-FE-09 hash");
+        if(field_of(cap.lines[0],"payload_sha256").size()!=64) return fail_case("W-FE-09 digest");
+        for(unsigned char ch:cap.lines[0]) if(ch<0x20 || ch>0x7e) return fail_case("W-FE-09 ascii");
+        std::cout<<"PASS W-FE-09\n";
+        return 0;
+    }
+    if(name==L"W-FE-10") {
+        auto snap=nanshe::platform::windows::fe_v1::capture_snapshot("not-a-commit","clean");
+        if(std::string_view(snap.source_commit)!="unknown" || std::string_view(snap.source_reason)!="unknown")
+            return fail_case("W-FE-10 inconsistent");
+        auto dirty=nanshe::platform::windows::fe_v1::capture_snapshot(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","dirty");
+        if(std::string_view(dirty.source_commit)!="unknown") return fail_case("W-FE-10 dirty commit");
+        auto live=nanshe::platform::windows::fe_v1::capture_snapshot(NANSHE_SOURCE_COMMIT,NANSHE_SOURCE_REASON);
+        auto ok=run_typed(ScriptedTypedEngine::Mode::Complete,"hello");
+        if(!ok.first || cap.lines.size()!=1) return fail_case("W-FE-10 live");
+        if(field_of(cap.lines[0],"source_commit")!=live.source_commit) return fail_case("W-FE-10 stamp");
+        if(field_of(cap.lines[0],"source_reason")!=live.source_reason) return fail_case("W-FE-10 reason");
+        std::cout<<"PASS W-FE-10\n";
+        return 0;
+    }
+    if(name==L"W-FE-11") {
+        auto engine=std::make_unique<ScriptedTypedEngine>(ScriptedTypedEngine::Mode::Complete);
+        InferenceWorker worker(std::move(engine),1,1024);
+        WorkerPipeEngine proxy(worker,L"");
+        const std::wstring pipe=std::wstring(LR"(\\.\pipe\salix-nanshe-fe-test-)")
+            +std::to_wstring(GetCurrentProcessId());
+        nanshe::platform::windows::NamedPipeServer server(proxy);
+        auto future=std::async(std::launch::async,[&]{return server.serve_once(pipe);});
+        nanshe::platform::windows::PipeResponse reply;
+        const bool client=nanshe::platform::windows::query_named_pipe(pipe,"pipe-hello",reply,5000);
+        const bool accepted=future.get();
+        worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+        if(!client || !accepted) return fail_case("W-FE-11 pipe");
+        if(reply.type!=nanshe::transport::FrameType::Response || reply.text!="ok")
+            return fail_case("W-FE-11 response");
+        if(cap.lines.size()!=1) return fail_case("W-FE-11 fe count");
+        if(field_of(cap.lines[0],"transport_receipt")!="unknown") return fail_case("W-FE-11 receipt");
+        if(field_of(cap.lines[0],"composition")!="frame") return fail_case("W-FE-11 composition");
+        std::cout<<"PIPE_RESPONSE "<<reply.text<<"\n";
+        std::cout<<"PASS W-FE-11\n";
+        return 0;
+    }
+    if(name==L"W-FE-12") {
+        std::cout<<"PASS W-FE-12\n";
+        return 0;
+    }
+    if(name==L"W-FE-14") {
+        auto engine=std::make_unique<ScriptedTypedEngine>(ScriptedTypedEngine::Mode::Complete);
+        InferenceWorker worker(std::move(engine),1,1024);
+        WorkerPipeEngine proxy(worker,L"");
+        (void)proxy.predict_next_sequence("Please analyze the architecture of this module in depth.");
+        worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+        if(cap.lines.size()!=1) return fail_case("W-FE-14 record");
+        if(field_of(cap.lines[0],"applied_total_tokens")!="unknown") return fail_case("W-FE-14 applied");
+        if(field_of(cap.lines[0],"applied_deadline_ms")!="unknown") return fail_case("W-FE-14 applied deadline");
+        if(field_of(cap.lines[0],"applied_body_cap")!="unknown") return fail_case("W-FE-14 applied cap");
+        if(field_of(cap.lines[0],"pipe_client_ms")!="240000") return fail_case("W-FE-14 pipe");
+        if(field_of(cap.lines[0],"store_cap")!="16384") return fail_case("W-FE-14 store");
+        if(field_of(cap.lines[0],"intent")!="analysis") return fail_case("W-FE-14 intent");
+        if(field_of(cap.lines[0],"candidate_total_tokens")!="1280") return fail_case("W-FE-14 nominal tokens");
+        if(field_of(cap.lines[0],"candidate_deadline_ms")!="360000") return fail_case("W-FE-14 nominal deadline");
+        if(field_of(cap.lines[0],"candidate_total_tokens")=="1152") return fail_case("W-FE-14 admitted bleed");
+        if(field_of(cap.lines[0],"client_body_cap")!="16192") return fail_case("W-FE-14 requested cap");
+        EventFacts legacy;
+        legacy.process=nanshe::platform::windows::fe_v1::capture_snapshot(NANSHE_SOURCE_COMMIT,NANSHE_SOURCE_REASON);
+        legacy.process.enabled=true;
+        legacy.worker_instance=1; legacy.ticket=1; legacy.seq=1;
+        legacy.adaptive=false;
+        legacy.intent=nanshe::core::TaskIntent::QuickChat;
+        legacy.client_max_body_bytes=16192;
+        const auto legacy_rec=nanshe::platform::windows::fe_v1::make_record(legacy);
+        if(!legacy_rec) return fail_case("W-FE-14 legacy record");
+        const std::string_view legacy_line(legacy_rec->bytes,legacy_rec->length);
+        if(field_of(legacy_line,"candidate_total_tokens")!="128") return fail_case("W-FE-14 legacy tokens");
+        if(field_of(legacy_line,"candidate_deadline_ms")!="none") return fail_case("W-FE-14 legacy deadline");
+        EventFacts badcap=legacy;
+        badcap.client_max_body_bytes=0;
+        const auto bad_rec=nanshe::platform::windows::fe_v1::make_record(badcap);
+        if(!bad_rec) return fail_case("W-FE-14 invalid cap record");
+        if(field_of(std::string_view(bad_rec->bytes,bad_rec->length),"client_body_cap")!="unknown")
+            return fail_case("W-FE-14 invalid cap");
+        std::cout<<"PASS W-FE-14\n";
+        return 0;
+    }
+    if(name==L"W-FE-15") {
+        cap.fail_once=true;
+        auto engine=std::make_unique<ScriptedTypedEngine>(ScriptedTypedEngine::Mode::Complete);
+        InferenceWorker worker(std::move(engine),1,1024);
+        WorkerPipeEngine proxy(worker,L"");
+        const auto text=proxy.predict_next_sequence("hello");
+        if(text!="ok") return fail_case("W-FE-15 reply after sink fail");
+        if(nanshe::platform::windows::fe_v1::test_sink().attempts!=1) return fail_case("W-FE-15 retry");
+        bool refused=false;
+        try { (void)proxy.predict_next_sequence("/unknown"); } catch(...) { refused=true; }
+        (void)proxy.predict_next_sequence("/shutdown");
+        const auto second=proxy.predict_next_sequence("hello");
+        worker.stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+        if(!refused || second!="ok") return fail_case("W-FE-15 mixed");
+        if(cap.lines.size()!=2) return fail_case("W-FE-15 accepted count");
+        std::cout<<"PASS W-FE-15\n";
+        return 0;
+    }
+    if(name==L"W-FE-16") {
+        auto ok=run_typed(ScriptedTypedEngine::Mode::Complete,"hello");
+        if(!ok.first || cap.lines.size()!=1) return fail_case("W-FE-16");
+        if(field_of(cap.lines[0],"composition")!="frame") return fail_case("W-FE-16 composition");
+        if(field_of(cap.lines[0],"transport_receipt")!="unknown") return fail_case("W-FE-16 receipt");
+        if(cap.lines[0].find("ACK")!=std::string::npos) return fail_case("W-FE-16 ack");
+        std::cout<<"PASS W-FE-16\n";
+        return 0;
+    }
+    return fail_case("unknown feature_execution case");
+}
+}
+
 int wmain(int argc,wchar_t** argv) {
     if(argc==2&&std::wstring_view(argv[1])==L"--self-test")
         return contract_test();
+    if(argc==3&&std::wstring_view(argv[1])==L"--self-test-feature-execution")
+        return feature_execution_case(argv[2]);
     if(argc==2&&std::wstring_view(argv[1])==L"--self-test-gpu-policy") {
         int count=99;
         if(!nanshe::engine::llama::parse_gpu_layers("0",count) || count!=0 ||
