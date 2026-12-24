@@ -1,0 +1,1 @@
+nsh1-completion v=1 seq=23 budget=adaptive outcome=cancelled stop=cancelled check=not-run backend=cpu delivery=frame marked=1 payload_bytes=81 payload_sha256=dde67c8abd84873d719e7c3aab1561718e4e11f19e0fadf4eef64a4e04ffb4dd body_bytes=3 accepted=3 fences_checked=0 fences_unchecked=0 fences_unlabelled=0 fences_unclosed=0
