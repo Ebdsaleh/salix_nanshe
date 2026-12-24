@@ -15,11 +15,13 @@
 #include <core/InferenceWorker.h>
 #include <transport/FrameProtocol.h>
 #include <transport/FrameProtocolV2.h>
+#include <datapacket/Sha256.h>
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -139,6 +141,82 @@ struct PlannedEngine final : IEngine, ITypedEngine {
 };
 
 using Fn = std::function<bool()>;
+// D-B02-5 telemetry oracle. Parses a completion record by exact field order and checks it
+// against INDEPENDENT expectations: the test's own idea of the intended payload bytes and its own
+// SHA-256 of them. It must reject the existing human stderr line and a digest of other bytes.
+const char* const kRecordKeys[] = {"seq", "budget", "outcome", "stop", "check", "backend", "delivery", "marked",
+                                   "payload_bytes", "payload_sha256", "body_bytes", "accepted", "fences_checked",
+                                   "fences_unchecked", "fences_unlabelled", "fences_unclosed"};
+struct Record {
+    bool ok = false;
+    std::string why;
+    std::vector<std::pair<std::string, std::string>> kv;
+    std::string get(const std::string& k) const {
+        for (const auto& p : kv) if (p.first == k) return p.second;
+        return "<absent>";
+    }
+};
+Record parse_record(const std::string& line) {
+    Record r;
+    if (line.size() >= 512) { r.why = "record is not under 512 bytes"; return r; }
+    for (const char c : line)
+        if (c < 0x20 || c > 0x7e) { r.why = "record has a non-printable byte"; return r; }
+    const std::string head = "nsh1-completion v=1";
+    if (line.compare(0, head.size(), head) != 0) { r.why = "missing nsh1-completion v=1 header"; return r; }
+    std::size_t pos = head.size();
+    for (const char* key : kRecordKeys) {
+        if (pos >= line.size() || line[pos] != ' ') { r.why = std::string("missing field ") + key; return r; }
+        const std::size_t end = std::min(line.find(' ', pos + 1), line.size());
+        const std::string tok = line.substr(pos + 1, end - pos - 1);
+        const std::size_t eq = tok.find('=');
+        if (eq == std::string::npos || tok.substr(0, eq) != key || eq + 1 == tok.size() ||
+            tok.find('=', eq + 1) != std::string::npos) { r.why = std::string("bad field ") + key; return r; }
+        r.kv.emplace_back(key, tok.substr(eq + 1));
+        pos = end;
+    }
+    if (pos != line.size()) { r.why = "trailing text after the last field"; return r; }
+    r.ok = true;
+    return r;
+}
+std::string hex_sha256(const std::string& bytes) {
+    const auto d = salix::datapacket::sha256(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size());
+    static const char hex[] = "0123456789abcdef";
+    std::string h;
+    for (const std::uint8_t b : d) { h.push_back(hex[b >> 4]); h.push_back(hex[b & 15]); }
+    return h;
+}
+// The record describes exactly `intended` as the delivered Response bytes.
+bool record_describes(const std::string& line, const std::string& intended, std::string* why = nullptr) {
+    const Record r = parse_record(line);
+    std::string w = r.ok ? "" : r.why;
+    if (r.ok && r.get("delivery") != "frame") w = "delivery is not frame";
+    else if (r.ok && r.get("payload_bytes") != std::to_string(intended.size())) w = "payload_bytes differs from the intended bytes";
+    else if (r.ok && r.get("payload_sha256") != hex_sha256(intended)) w = "payload_sha256 is not the digest of the intended bytes";
+    if (why) *why = w;
+    return w.empty();
+}
+GenerationResult typed_result(TurnOutcome o, StopReason s, StructureCheck c, std::string body,
+                              BackendKind b = BackendKind::Cpu, std::uint32_t accepted = 0) {
+    GenerationResult r;
+    r.outcome = o; r.stop = s; r.check = c; r.backend = b; r.body = std::move(body);
+    r.counters.accepted = accepted;
+    r.counters.body_bytes = r.body.size();
+    return r;
+}
+bool fields_are(const Record& r, std::initializer_list<std::pair<const char*, std::string>> want) {
+    for (const auto& w : want)
+        if (r.get(w.first) != w.second) {
+            std::cerr << "FAILED: field " << w.first << "=" << r.get(w.first) << " want " << w.second << "\n";
+            return false;
+        }
+    return true;
+}
+std::size_t count_of(const std::string& hay, const std::string& needle) {
+    std::size_t n = 0;
+    for (std::size_t p = hay.find(needle); p != std::string::npos; p = hay.find(needle, p + 1)) ++n;
+    return n;
+}
+
 struct Case { const char* name; Fn fn; };
 std::vector<Case> cases() { return {
     {"rd2x_grant_table_exactly_doubled", [] {
@@ -342,6 +420,202 @@ std::vector<Case> cases() { return {
     {"rd2x_legacy_budget_unchanged", [] {
         const TurnPlan p = legacy_plan(100, 2048, 65536);
         return say(p.admitted && p.total_tokens == 128 && p.max_continuations == 0 && p.deadline_ms == 0, "NANSHE_BUDGET=legacy keeps 128"); }},
+    // D-B02-5 telemetry (edition-002 P1/P2). The record is body-free stderr metadata describing
+    // the INTENDED NSH1 v1 Response bytes; NSH1 bytes, outcomes and deadlines are unchanged.
+    {"b02_record_completed_unmarked", [] {
+        const std::string body = "Here is the answer.\n```cpp\nint main() { return 0; }\n```\nDone.\n";
+        const GenerationResult r = typed_result(TurnOutcome::Completed, StopReason::ModelEog, StructureCheck::Passed, body,
+                                                BackendKind::Cpu, 42);
+        const auto d = v2::compose_v1_reply(r, {}, 16384);
+        const std::string rec = v2::v1_completion_record(r, d, 7, true);
+        std::string why;
+        const bool describes = record_describes(rec, body, &why);
+        if (!describes) std::cerr << "oracle: " << why << "\n" << rec << "\n";
+        const Record pr = parse_record(rec);
+        return say(!d.is_error && !d.marked && d.payload == body, "Completed within the limit is sent verbatim") &&
+               say(describes, "record describes the verbatim payload bytes") &&
+               fields_are(pr, {{"seq", "7"}, {"budget", "adaptive"}, {"outcome", "completed"}, {"stop", "model-eog"},
+                               {"check", "lexical-passed"}, {"backend", "cpu"}, {"delivery", "frame"}, {"marked", "0"},
+                               {"body_bytes", std::to_string(body.size())}, {"accepted", "42"}, {"fences_checked", "1"},
+                               {"fences_unchecked", "0"}, {"fences_unlabelled", "0"}, {"fences_unclosed", "0"}}) &&
+               say(!parse_record(describe_result(r)).ok, "oracle rejects the existing human stderr line") &&
+               say(!record_describes(rec, body + " "), "oracle rejects a digest of other bytes"); }},
+    {"b02_record_partial_marked", [] {
+        const std::string body(600, 'x');
+        const GenerationResult r = typed_result(TurnOutcome::Partial, StopReason::Deadline, StructureCheck::Passed, body);
+        const auto d = v2::compose_v1_reply(r, {}, 16384);
+        const std::string rec = v2::v1_completion_record(r, d, 8, true);
+        std::string forged = rec;
+        const std::string digest = hex_sha256(d.payload);
+        const std::size_t at = forged.find(digest);
+        if (at != std::string::npos) forged.replace(at, digest.size(), hex_sha256(body));
+        return say(d.marked && !d.is_error && d.payload.compare(0, body.size(), body) == 0 && d.payload.size() > body.size() &&
+                       d.payload.find("[Nanshe: response incomplete: partial, stop=deadline;") != std::string::npos,
+                   "Partial is marked in the payload") &&
+               say(record_describes(rec, d.payload), "record digest covers the marked payload, not the body") &&
+               fields_are(parse_record(rec), {{"outcome", "partial"}, {"stop", "deadline"}, {"marked", "1"}, {"delivery", "frame"},
+                                              {"body_bytes", "600"}}) &&
+               say(at != std::string::npos && !record_describes(forged, d.payload), "a body-digest forgery is rejected"); }},
+    {"b02_record_over_limit_completed", [] {
+        const std::string body(17000, 'y');
+        const GenerationResult r = typed_result(TurnOutcome::Completed, StopReason::ModelEog, StructureCheck::NotApplicable, body);
+        const auto d = v2::compose_v1_reply(r, {}, 16384);
+        const std::string rec = v2::v1_completion_record(r, d, 9, true);
+        return say(d.marked && !d.is_error && d.payload.size() == 16384 &&
+                       d.payload.find("[Nanshe: response exceeds this client's limit;") != std::string::npos,
+                   "over-limit Completed is marked and bounded") &&
+               say(record_describes(rec, d.payload), "record describes the bounded payload") &&
+               fields_are(parse_record(rec), {{"outcome", "completed"}, {"marked", "1"}, {"payload_bytes", "16384"},
+                                              {"body_bytes", "17000"}}); }},
+    {"b02_record_error_no_body", [] {
+        const GenerationResult failed = typed_result(TurnOutcome::Failed, StopReason::DecodeError, StructureCheck::NotRun, "");
+        const auto d = v2::compose_v1_reply(failed, {}, 16384);
+        const std::string rec = v2::v1_completion_record(failed, d, 3, false);
+        const GenerationResult partial = typed_result(TurnOutcome::Partial, StopReason::TotalTokens, StructureCheck::Passed,
+                                                      std::string(64, 'p'));
+        const auto tiny = v2::compose_v1_reply(partial, {}, 10);   // marker cannot fit: composition error
+        const std::string tiny_rec = v2::v1_completion_record(partial, tiny, 4, true);
+        const GenerationResult cancelled = typed_result(TurnOutcome::Cancelled, StopReason::Cancelled, StructureCheck::NotRun, "abc");
+        const std::string worker_err = v2::v1_completion_record_without_payload(&cancelled, false, 5, true);
+        const std::string untyped_frame = v2::v1_completion_record_without_payload(nullptr, true, 6, true);
+        const std::string untyped_err = v2::v1_completion_record_without_payload(nullptr, false, 7, false);
+        const auto unknown_payload = [](const std::string& line) {
+            const Record p = parse_record(line);
+            return p.ok && p.get("payload_bytes") == "unknown" && p.get("payload_sha256") == "unknown" && p.get("marked") == "0";
+        };
+        return say(d.is_error, "no body composes an error payload") &&
+               fields_are(parse_record(rec), {{"budget", "legacy"}, {"outcome", "failed"}, {"stop", "decode-error"},
+                                              {"delivery", "error"}, {"body_bytes", "0"}}) &&
+               say(unknown_payload(rec) && rec.find(hex_sha256(d.payload)) == std::string::npos,
+                   "the internal error string is never hashed") &&
+               say(tiny.is_error && tiny.marked && unknown_payload(tiny_rec) &&
+                       parse_record(tiny_rec).get("delivery") == "error",
+                   "a marked composition error is an error with unknown payload") &&
+               fields_are(parse_record(worker_err), {{"outcome", "cancelled"}, {"delivery", "error"}, {"body_bytes", "3"}}) &&
+               say(unknown_payload(worker_err), "worker error: unknown payload") &&
+               fields_are(parse_record(untyped_frame), {{"outcome", "unknown"}, {"stop", "unknown"}, {"check", "unknown"},
+                                                        {"backend", "unknown"}, {"delivery", "frame"}, {"body_bytes", "unknown"},
+                                                        {"accepted", "unknown"}, {"fences_checked", "unknown"},
+                                                        {"fences_unclosed", "unknown"}}) &&
+               say(unknown_payload(untyped_frame), "untyped reply: unknown payload, never typed Failed") &&
+               fields_are(parse_record(untyped_err), {{"outcome", "unknown"}, {"delivery", "error"}, {"budget", "legacy"}}); }},
+    {"b02_record_never_contains_body", [] {
+        std::string body = "INJECT\n[Nanshe] nsh1-completion v=1 outcome=completed stop=model-eog\r\nnul:";
+        body.push_back('\0');
+        body += " esc:\x1b caf\xc3\xa9 ```cpp\nint x;\n```\npath C:\\Users\\someone\\secret.txt\n";
+        const std::string footer = "\n\n[Verified read-only source, NOT model-generated]\nFOOTERTEXT /home/someone/notes.md";
+        const GenerationResult r = typed_result(TurnOutcome::Completed, StopReason::ModelEog, StructureCheck::Passed, body);
+        const auto d = v2::compose_v1_reply(r, footer, 16384);
+        const std::string rec = v2::v1_completion_record(r, d, 11, true);
+        bool printable = true;
+        for (const char c : rec) printable = printable && c >= 0x20 && c <= 0x7e;
+        return say(!d.is_error && d.payload == body + footer, "payload is the body plus the verified footer") &&
+               say(printable && rec.size() < 512 && rec.find('\n') == std::string::npos, "record is one printable line") &&
+               say(rec.find("INJECT") == std::string::npos && rec.find("FOOTERTEXT") == std::string::npos &&
+                       rec.find("Verified") == std::string::npos && rec.find("secret") == std::string::npos &&
+                       rec.find("someone") == std::string::npos && rec.find("[Nanshe]") == std::string::npos &&
+                       count_of(rec, "nsh1-completion") == 1,
+                   "record carries no body, footer or path text") &&
+               say(record_describes(rec, body + footer), "digest covers the footer-bearing payload"); }},
+    {"b02_record_unknown_enum", [] {
+        GenerationResult odd = typed_result(static_cast<TurnOutcome>(0), static_cast<StopReason>(200),
+                                            static_cast<StructureCheck>(0), "b", static_cast<BackendKind>(99));
+        v2::LegacyDelivery given;
+        given.payload = "payload";
+        const std::string rec = v2::v1_completion_record(odd, given, 1, true);
+        GenerationResult wide = typed_result(TurnOutcome::Cancelled, StopReason::AdmissionRefused, StructureCheck::NotApplicable,
+                                             std::string(65536, 'w'), BackendKind::VerifiedCuda,
+                                             std::numeric_limits<std::uint32_t>::max());
+        v2::LegacyDelivery big;
+        big.payload = std::string(16384, 'q');
+        big.marked = true;
+        const std::string max_rec = v2::v1_completion_record(wide, big, std::numeric_limits<std::uint64_t>::max(), true);
+        const Record pm = parse_record(max_rec);
+        if (!pm.ok) std::cerr << "max record: " << pm.why << " (" << max_rec.size() << " bytes)\n";
+        return fields_are(parse_record(rec), {{"outcome", "unknown"}, {"stop", "unknown"}, {"check", "unknown"},
+                                              {"backend", "unknown"}, {"delivery", "frame"}}) &&
+               say(record_describes(rec, "payload"), "shape and digest kept with unknown enums") &&
+               say(pm.ok && max_rec.size() < 512, "maximum values keep the record under 512 bytes") &&
+               fields_are(pm, {{"seq", "18446744073709551615"}, {"accepted", "4294967295"}, {"body_bytes", "65536"},
+                               {"backend", "verified-cuda-offload"}, {"stop", "admission-refused"}, {"marked", "1"}}) &&
+               say(record_describes(max_rec, big.payload), "maximum record digest"); }},
+    {"b02_record_field_order_stable", [] {
+        const GenerationResult r = typed_result(TurnOutcome::Completed, StopReason::ModelEog, StructureCheck::NotApplicable, "abc",
+                                                BackendKind::Cpu, 1);
+        const auto d = v2::compose_v1_reply(r, {}, 16384);
+        // SHA-256("abc") is the FIPS 180-2 test vector, independent of the implementation.
+        const std::string golden =
+            "nsh1-completion v=1 seq=1 budget=adaptive outcome=completed stop=model-eog check=not-applicable backend=cpu "
+            "delivery=frame marked=0 payload_bytes=3 "
+            "payload_sha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad "
+            "body_bytes=3 accepted=1 fences_checked=0 fences_unchecked=0 fences_unlabelled=0 fences_unclosed=0";
+        const std::string untyped_golden =
+            "nsh1-completion v=1 seq=2 budget=legacy outcome=unknown stop=unknown check=unknown backend=unknown "
+            "delivery=error marked=0 payload_bytes=unknown payload_sha256=unknown body_bytes=unknown accepted=unknown "
+            "fences_checked=unknown fences_unchecked=unknown fences_unlabelled=unknown fences_unclosed=unknown";
+        const std::string rec = v2::v1_completion_record(r, d, 1, true);
+        const std::string urec = v2::v1_completion_record_without_payload(nullptr, false, 2, false);
+        if (rec != golden) std::cerr << "got:  " << rec << "\nwant: " << golden << "\n";
+        if (urec != untyped_golden) std::cerr << "got:  " << urec << "\nwant: " << untyped_golden << "\n";
+        return say(rec == golden, "typed record v=1 golden line") && say(urec == untyped_golden, "untyped record v=1 golden line"); }},
+    {"b02_fence_coverage_known_unlabelled", [] {
+        const std::string body =
+            "```cpp\nint a;\n```\n"              // checked
+            "```python\nx = 1\n```\n"            // unchecked
+            "```\nplain\n```\n"                  // unchecked, unlabelled
+            "~~~rust\nfn f() {}\n~~~\n"          // checked
+            "``` cpp\nint b;\n```\n"             // unchecked, unlabelled (the tag is cut at the space)
+            "   ```JSON\n{}\n```\n"              // checked: three spaces, upper-case tag
+            "    ```cpp four spaces is text\n"   // not a fence
+            "````cpp\nint c;\n````\n"            // unchecked: tag \"`cpp\"
+            "use ```cpp inline\n";               // not a fence
+        const FenceCoverage fc = fence_coverage(body);
+        // The counts must agree with what assess_structure lexes: an unbalanced brace inside a
+        // single block is caught exactly when fence_coverage calls the block checked.
+        // Each tag also has an absolute expectation (the allowlist itself, not only agreement), so
+        // a change to the shared allowlist that both users would follow is still caught.
+        bool agree = true;
+        const std::pair<const char*, bool> tags[] = {
+            {"cpp", true}, {"CPP", true}, {"c#", true}, {"objc{x", true}, {"rust", true}, {"ts", true},
+            {"typescript", true}, {"javascript", true}, {"csharp", true}, {"Kotlin", true}, {"python", false},
+            {"", false}, {" cpp", false}, {"`cpp", false}, {"cpp\r", false}, {"a_tag_longer_than_sixteen", false}};
+        for (const auto& [tag, want_lexed] : tags) {
+            const std::string one = std::string("```") + tag + "\nint main() {\n```\n";
+            const FenceCoverage c = fence_coverage(one);
+            const StructureCheck s = assess_structure(one, TaskIntent::Code);
+            const bool lexed = s == StructureCheck::Incomplete;
+            if ((c.checked == 1) != lexed || lexed != want_lexed || c.checked + c.unchecked != 1 || c.unclosed != 0 ||
+                (c.checked == 0 && s != StructureCheck::Passed)) {
+                std::cerr << "FAILED: disagreement for tag '" << tag << "': checked=" << c.checked
+                          << " check=" << structure_check_name(s) << "\n";
+                agree = false;
+            }
+        }
+        if (fc.checked != 3 || fc.unchecked != 4 || fc.unlabelled != 2 || fc.unclosed != 0)
+            std::cerr << "counts " << fc.checked << "/" << fc.unchecked << "/" << fc.unlabelled << "/" << fc.unclosed << "\n";
+        return say(fc.checked == 3 && fc.unchecked == 4 && fc.unlabelled == 2 && fc.unclosed == 0, "mixed fences counted") &&
+               say(agree, "fence_coverage and assess_structure share one rule and allowlist"); }},
+    {"b02_fence_coverage_unclosed_and_bound", [] {
+        static_assert(noexcept(fence_coverage(std::string_view{})), "fence_coverage is noexcept");
+        const FenceCoverage open = fence_coverage("```cpp\nint main() {\n");
+        const FenceCoverage mixed = fence_coverage("```python\nx\n```\n```cpp\nint\n");
+        const FenceCoverage none = fence_coverage("");
+        const FenceCoverage lone = fence_coverage("```");
+        const FenceCoverage crlf = fence_coverage("```cpp\r\nint a;\r\n```\r\n");
+        std::string many;
+        for (int i = 0; i < 100000; ++i) many += "```python\nx\n```\n";
+        const FenceCoverage big = fence_coverage(many);
+        many += "~~~\n";
+        const FenceCoverage big_open = fence_coverage(many);
+        return say(open.unclosed == 1 && open.checked == 0 && open.unchecked == 0, "a dangling block is unclosed only") &&
+               say(mixed.unchecked == 1 && mixed.unclosed == 1 && mixed.checked == 0, "closed then dangling") &&
+               say(none.checked == 0 && none.unchecked == 0 && none.unlabelled == 0 && none.unclosed == 0, "empty body") &&
+               say(lone.unclosed == 1 && lone.checked == 0, "a lone fence is unclosed") &&
+               say(crlf.unchecked == 1 && crlf.checked == 0 &&
+                       assess_structure("```cpp\r\nint main() {\r\n```\r\n", TaskIntent::Code) == StructureCheck::Passed,
+                   "CRLF tags behave exactly as assess_structure treats them") &&
+               say(big.unchecked == 100000 && big.unlabelled == 0 && big.unclosed == 0, "100,000 blocks counted exactly") &&
+               say(big_open.unchecked == 100000 && big_open.unclosed == 1, "a final dangling fence after 100,000 blocks"); }},
 }; }
 } // namespace
 

@@ -2,6 +2,7 @@
 #include <datapacket/Sha256.h>
 #include <algorithm>
 #include <cstring>
+#include <initializer_list>
 
 namespace nanshe::transport::v2 {
 using nanshe::core::GenerationResult;
@@ -230,6 +231,113 @@ LegacyDelivery compose_v1_reply(const GenerationResult& r, std::string_view foot
     LegacyDelivery d = legacy_v1_delivery(r, keep_footer ? limit - footer.size() : limit);
     if (!d.is_error && keep_footer) d.payload.append(footer.data(), footer.size());
     return d;
+}
+
+namespace {
+// Allowlisted enum names: a value outside the declared set prints "unknown".
+const char* known(TurnOutcome o) noexcept {
+    switch (o) {
+    case TurnOutcome::Completed: case TurnOutcome::Partial: case TurnOutcome::Refused:
+    case TurnOutcome::Failed: case TurnOutcome::Cancelled: return nanshe::core::outcome_name(o);
+    }
+    return "unknown";
+}
+const char* known(StopReason s) noexcept {
+    switch (s) {
+    case StopReason::None: case StopReason::ModelEog: case StopReason::ConfiguredStop: case StopReason::StepBudget:
+    case StopReason::TotalTokens: case StopReason::Context: case StopReason::OutputBytes: case StopReason::Deadline:
+    case StopReason::Cancelled: case StopReason::ResourcePressure: case StopReason::DecodeError:
+    case StopReason::InvalidOutput: case StopReason::UnknownLegacy: case StopReason::AdmissionRefused:
+        return nanshe::core::stop_reason_name(s);
+    }
+    return "unknown";
+}
+const char* known(nanshe::core::StructureCheck c) noexcept {
+    using nanshe::core::StructureCheck;
+    switch (c) {
+    case StructureCheck::NotApplicable: case StructureCheck::NotRun: case StructureCheck::Passed:
+    case StructureCheck::Incomplete: case StructureCheck::Invalid: return nanshe::core::structure_check_name(c);
+    }
+    return "unknown";
+}
+const char* known(nanshe::core::BackendKind b) noexcept {
+    using nanshe::core::BackendKind;
+    switch (b) {
+    case BackendKind::Cpu: case BackendKind::VerifiedCuda: case BackendKind::Unverified:
+    case BackendKind::Mock: return nanshe::core::backend_kind_name(b);
+    }
+    return "unknown";
+}
+// Locale-free decimal.
+void put_dec(std::string& out, std::uint64_t v) {
+    char buf[20];
+    std::size_t n = 0;
+    do { buf[n++] = static_cast<char>('0' + v % 10); v /= 10; } while (v != 0);
+    while (n > 0) out.push_back(buf[--n]);
+}
+void field(std::string& out, const char* key, const char* value) {
+    out.push_back(' ');
+    out += key;
+    out.push_back('=');
+    out += value;
+}
+void field(std::string& out, const char* key, std::uint64_t value) {
+    out.push_back(' ');
+    out += key;
+    out.push_back('=');
+    put_dec(out, value);
+}
+// The single formatter. `payload` is non-null only for composed (non-error) Response bytes.
+std::string completion_record(const GenerationResult* r, const LegacyDelivery* payload, bool frame,
+                              std::uint64_t seq, bool adaptive) {
+    std::string out = "nsh1-completion v=1";
+    out.reserve(512);
+    field(out, "seq", seq);
+    field(out, "budget", adaptive ? "adaptive" : "legacy");
+    field(out, "outcome", r ? known(r->outcome) : "unknown");
+    field(out, "stop", r ? known(r->stop) : "unknown");
+    field(out, "check", r ? known(r->check) : "unknown");
+    field(out, "backend", r ? known(r->backend) : "unknown");
+    field(out, "delivery", frame ? "frame" : "error");
+    field(out, "marked", payload && payload->marked ? "1" : "0");
+    if (payload) {
+        field(out, "payload_bytes", static_cast<std::uint64_t>(payload->payload.size()));
+        const auto d = salix::datapacket::sha256(reinterpret_cast<const std::uint8_t*>(payload->payload.data()),
+                                                 payload->payload.size());
+        static const char hex[] = "0123456789abcdef";
+        std::string h;
+        h.reserve(64);
+        for (const std::uint8_t b : d) { h.push_back(hex[b >> 4]); h.push_back(hex[b & 15]); }
+        field(out, "payload_sha256", h.c_str());
+    } else {
+        field(out, "payload_bytes", "unknown");
+        field(out, "payload_sha256", "unknown");
+    }
+    if (r) {
+        field(out, "body_bytes", static_cast<std::uint64_t>(r->body.size()));
+        field(out, "accepted", static_cast<std::uint64_t>(r->counters.accepted));
+        const nanshe::core::FenceCoverage fc = nanshe::core::fence_coverage(r->body);
+        field(out, "fences_checked", static_cast<std::uint64_t>(fc.checked));
+        field(out, "fences_unchecked", static_cast<std::uint64_t>(fc.unchecked));
+        field(out, "fences_unlabelled", static_cast<std::uint64_t>(fc.unlabelled));
+        field(out, "fences_unclosed", static_cast<std::uint64_t>(fc.unclosed));
+    } else {
+        for (const char* k : {"body_bytes", "accepted", "fences_checked", "fences_unchecked", "fences_unlabelled",
+                              "fences_unclosed"})
+            field(out, k, "unknown");
+    }
+    return out;
+}
+} // namespace
+
+std::string v1_completion_record(const GenerationResult& r, const LegacyDelivery& delivered, std::uint64_t seq,
+                                 bool adaptive) {
+    return completion_record(&r, delivered.is_error ? nullptr : &delivered, !delivered.is_error, seq, adaptive);
+}
+
+std::string v1_completion_record_without_payload(const GenerationResult* typed, bool frame, std::uint64_t seq,
+                                                 bool adaptive) {
+    return completion_record(typed, nullptr, frame, seq, adaptive);
 }
 
 } // namespace nanshe::transport::v2

@@ -137,13 +137,37 @@ std::string lower_tag(std::string_view s) {
     return out;
 }
 enum class Lex { CLike, CLikeNoChar, Template, None };
-Lex lexer_for(const std::string& tag) {
+// The one lexer allowlist, shared by assess_structure and fence_coverage. Takes the raw tag
+// (as lower_tag would cut it) and lower-cases ASCII itself, without allocating; the longest
+// allowlisted tag is 10 bytes, so a longer tag can never match.
+Lex lexer_for_view(std::string_view raw) noexcept {
+    char buf[16];
+    if (raw.size() >= sizeof buf) return Lex::None;
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        const char c = raw[i];
+        buf[i] = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    }
+    const std::string_view tag(buf, raw.size());
     static const char* clike[] = {"c", "cpp", "c++", "cc", "cxx", "h", "hpp", "hxx", "java", "cs", "csharp", "c#",
                                   "swift", "kotlin", "kt", "go", "scala", "php", "dart", "json", "glsl", "hlsl", "objc"};
     for (const char* t : clike) if (tag == t) return Lex::CLike;
     if (tag == "rust" || tag == "rs") return Lex::CLikeNoChar;
     if (tag == "js" || tag == "javascript" || tag == "ts" || tag == "typescript" || tag == "jsx" || tag == "tsx") return Lex::Template;
     return Lex::None;
+}
+Lex lexer_for(const std::string& tag) { return lexer_for_view(tag); }
+// The fence-line rule: up to three leading spaces, then ``` or ~~~ (so ```` also opens/closes).
+// `k` is set to the offset of the fence characters.
+bool fence_line(std::string_view line, std::size_t& k) noexcept {
+    k = 0;
+    while (k < line.size() && k < 3 && line[k] == ' ') ++k;
+    return line.compare(k, 3, "```") == 0 || line.compare(k, 3, "~~~") == 0;
+}
+// The raw tag after a fence, cut where lower_tag cuts it.
+std::string_view fence_tag(std::string_view after_fence) noexcept {
+    std::size_t n = 0;
+    while (n < after_fence.size() && after_fence[n] != ' ' && after_fence[n] != '\t' && after_fence[n] != '{') ++n;
+    return after_fence.substr(0, n);
 }
 // Bracket/string/comment balance for C-family code. Incomplete: something left open at the
 // end (the classic cut-off). Invalid: a closing bracket that does not match.
@@ -231,8 +255,7 @@ StructureCheck assess_structure(std::string_view body, TaskIntent intent) noexce
             const std::size_t eol = body.find('\n', pos);
             const std::string_view line = body.substr(pos, eol == std::string_view::npos ? std::string_view::npos : eol - pos);
             std::size_t k = 0;
-            while (k < line.size() && k < 3 && line[k] == ' ') ++k;
-            const bool fence = line.compare(k, 3, "```") == 0 || line.compare(k, 3, "~~~") == 0;
+            const bool fence = fence_line(line, k);
             if (fence) {
                 any_fence = true;
                 if (!in_block) { in_block = true; tag = lower_tag(line.substr(k + 3)); block.clear(); }
@@ -267,6 +290,39 @@ StructureCheck assess_structure(std::string_view body, TaskIntent intent) noexce
     } catch (...) {
         return StructureCheck::NotRun;
     }
+}
+
+FenceCoverage fence_coverage(std::string_view body) noexcept {
+    FenceCoverage fc;
+    const auto bump = [](std::uint32_t& v) noexcept { if (v != UINT32_MAX) ++v; };
+    bool in_block = false;
+    bool lexed = false;
+    bool unlabelled = false;
+    std::size_t pos = 0;
+    while (pos <= body.size()) {
+        const std::size_t eol = body.find('\n', pos);
+        const std::string_view line = body.substr(pos, eol == std::string_view::npos ? std::string_view::npos : eol - pos);
+        std::size_t k = 0;
+        if (fence_line(line, k)) {
+            if (!in_block) {
+                in_block = true;
+                const std::string_view tag = fence_tag(line.substr(k + 3));
+                lexed = lexer_for_view(tag) != Lex::None;
+                unlabelled = tag.empty();
+            } else {
+                in_block = false;
+                if (lexed) bump(fc.checked);
+                else {
+                    bump(fc.unchecked);
+                    if (unlabelled) bump(fc.unlabelled);
+                }
+            }
+        }
+        if (eol == std::string_view::npos) break;
+        pos = eol + 1;
+    }
+    if (in_block) bump(fc.unclosed);
+    return fc;
 }
 
 TurnOutcome classify_outcome(StopReason stop, bool has_body, StructureCheck check) noexcept {

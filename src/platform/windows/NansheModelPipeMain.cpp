@@ -30,6 +30,14 @@
 #include <utility>
 #include <vector>
 
+// D-B02-5 P4: set by the root CMakeLists.txt (nanshe_source_provenance) on this target only.
+#ifndef NANSHE_SOURCE_COMMIT
+#define NANSHE_SOURCE_COMMIT "unknown"
+#endif
+#ifndef NANSHE_SOURCE_REASON
+#define NANSHE_SOURCE_REASON "not-configured"
+#endif
+
 namespace {
 std::atomic<bool> stop_requested{false};
 // Adaptive inference (checkpoint 07). VCCC's current NSH1 v1 client keeps at most 16,384
@@ -242,14 +250,36 @@ public:
         if(ticket.status !=
            nanshe::core::InferenceDispatchQueue::SubmitStatus::Accepted)
             throw std::runtime_error("admission failed");
-        const auto result=ticket.result.get();
+        // D-B02-5 P1: exactly one body-free completion record per accepted ticket, on stderr,
+        // emitted before the existing return/throw of each branch. Telemetry never changes the
+        // reply or the error: a failure to format or write the record is ignored.
+        const std::uint64_t seq=++completion_seq_;
+        const auto emit=[](auto&& make) noexcept {
+            try { std::cerr<<"[Nanshe] "<<make()<<"\n"; } catch(...) {}
+        };
+        const auto result=[&] {
+            try { return ticket.result.get(); }
+            catch(...) {
+                emit([&] { return nanshe::transport::v2::v1_completion_record_without_payload(
+                               nullptr,false,seq,adaptive_); });
+                throw;
+            }
+        }();
         if(result.has_typed)
             std::cerr<<"[Nanshe] NSH1 turn "<<nanshe::core::describe_result(result.typed)<<"\n";
-        if(result.code!=nanshe::core::InferenceWorker::ResultCode::Completed)
+        if(result.code!=nanshe::core::InferenceWorker::ResultCode::Completed) {
+            emit([&] { return nanshe::transport::v2::v1_completion_record_without_payload(
+                           result.has_typed ? &result.typed : nullptr,false,seq,adaptive_); });
             throw std::runtime_error("generation failed");
-        if(!result.has_typed) return result.text+footer;   // non-typed engine: historical reply
+        }
+        if(!result.has_typed) {   // non-typed engine: historical reply
+            emit([&] { return nanshe::transport::v2::v1_completion_record_without_payload(
+                           nullptr,true,seq,adaptive_); });
+            return result.text+footer;
+        }
         const auto reply=nanshe::transport::v2::compose_v1_reply(
             result.typed,footer,VcccV1StoreBytes);
+        emit([&] { return nanshe::transport::v2::v1_completion_record(result.typed,reply,seq,adaptive_); });
         if(reply.is_error)throw std::runtime_error("generation incomplete");
         return reply.payload;
     }
@@ -257,6 +287,7 @@ private:
     nanshe::core::InferenceWorker& worker_;
     const std::wstring root_;
     const bool adaptive_ = !legacy_budget_requested();
+    std::atomic<std::uint64_t> completion_seq_{0};   // process-local, one per accepted ticket
 };
 class TestEngine final:public nanshe::core::IEngine {
 public:
@@ -476,7 +507,11 @@ int wmain(int argc,wchar_t** argv) {
              <<"[Nanshe] NSH1 answer budget: "
              <<(legacy_budget_requested() ? "legacy fixed 128 tokens (NANSHE_BUDGET=legacy)"
                                           : "adaptive per turn, bounded to the 16,384-byte v1 client store")
-             <<"\n"<<std::flush;
+             <<"\n"
+             // D-B02-5 P4: one build-time source line (configure-time metadata, NOT runtime
+             // attestation of this executable).
+             <<"[Nanshe] nsh1-source v=1 commit=" NANSHE_SOURCE_COMMIT
+               " reason=" NANSHE_SOURCE_REASON " kind=build-time\n"<<std::flush;
     nanshe::core::InferenceWorker worker(std::move(engine),1,1024);
     WorkerPipeEngine proxy(worker,std::move(root));
     nanshe::platform::windows::NamedPipeServer server(proxy);

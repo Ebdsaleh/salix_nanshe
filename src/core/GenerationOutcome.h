@@ -92,6 +92,15 @@ std::size_t utf8_floor(std::string_view text, std::size_t max_bytes) noexcept;
 // lexically balanced", never "compiles" or "correct".
 StructureCheck assess_structure(std::string_view body, TaskIntent intent) noexcept;
 
+// Telemetry (D-B02-5 P2): how many fenced blocks the lexical check above could look at. Same
+// fence-line rule, tag normalisation and lexer allowlist as assess_structure; counts only, it
+// never changes a check or an outcome. A closed block is `checked` when a lexer applies,
+// otherwise `unchecked` (`unlabelled` is the subset of unchecked blocks with no tag). A block
+// still open at the end counts as `unclosed` only. Counters saturate at UINT32_MAX. Lexical
+// coverage is not semantic correctness.
+struct FenceCoverage { std::uint32_t checked = 0, unchecked = 0, unlabelled = 0, unclosed = 0; };
+FenceCoverage fence_coverage(std::string_view body) noexcept;
+
 // Outcome for a final stop. StepBudget must be mapped by the caller before calling.
 TurnOutcome classify_outcome(StopReason final_stop, bool has_body, StructureCheck check) noexcept;
 

@@ -1,4 +1,64 @@
 cmake_minimum_required(VERSION 3.15)
+
+# Telemetry (D-B02-5 P4, edition-002): build-time source identity, defined on nanshe-model-pipe
+# only. <out_commit> is the exact 40-hex HEAD only when <root> is Git's own top level and the
+# checkout, untracked files included, is clean. Otherwise it is "unknown" and <out_reason> is
+# one fixed token, never a path: git-missing, git-timeout, git-failed, not-a-repository,
+# wrong-root, bad-head or dirty ("clean" on success). Each Git command is bounded to 5 s. This
+# is configure-time metadata, not runtime attestation: a later commit needs a fresh configure.
+# tests/CMakeLists.txt loads this function in script mode (nanshe.telemetry.source_* controls).
+function(nanshe_source_provenance git root out_commit out_reason)
+    set(commit "unknown")
+    if(NOT git OR NOT EXISTS "${git}")
+        set(reason "git-missing")
+    else()
+        execute_process(COMMAND "${git}" -C "${root}" rev-parse --show-toplevel
+            RESULT_VARIABLE rc OUTPUT_VARIABLE top ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE TIMEOUT 5)
+        if(rc MATCHES "timeout")
+            set(reason "git-timeout")
+        elseif(NOT rc MATCHES "^[0-9]+$")
+            set(reason "git-failed")
+        elseif(NOT rc EQUAL 0 OR top STREQUAL "")
+            set(reason "not-a-repository")
+        else()
+            get_filename_component(top_real "${top}" REALPATH)
+            get_filename_component(root_real "${root}" REALPATH)
+            if(NOT top_real STREQUAL root_real)
+                set(reason "wrong-root")
+            else()
+                execute_process(COMMAND "${git}" -C "${root}" rev-parse --verify --quiet "HEAD^{commit}"
+                    RESULT_VARIABLE rc OUTPUT_VARIABLE head ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE TIMEOUT 5)
+                string(LENGTH "${head}" head_length)
+                if(rc MATCHES "timeout")
+                    set(reason "git-timeout")
+                elseif(NOT rc MATCHES "^[0-9]+$")
+                    set(reason "git-failed")
+                elseif(NOT rc EQUAL 0 OR NOT head MATCHES "^[0-9a-f]+$" OR NOT head_length EQUAL 40)
+                    set(reason "bad-head")
+                else()
+                    execute_process(COMMAND "${git}" -C "${root}" status --porcelain=v1 --untracked-files=all
+                        RESULT_VARIABLE rc OUTPUT_VARIABLE status ERROR_QUIET TIMEOUT 5)
+                    if(rc MATCHES "timeout")
+                        set(reason "git-timeout")
+                    elseif(NOT rc EQUAL 0)
+                        set(reason "git-failed")
+                    elseif(NOT status STREQUAL "")
+                        set(reason "dirty")
+                    else()
+                        set(commit "${head}")
+                        set(reason "clean")
+                    endif()
+                endif()
+            endif()
+        endif()
+    endif()
+    set(${out_commit} "${commit}" PARENT_SCOPE)
+    set(${out_reason} "${reason}" PARENT_SCOPE)
+endfunction()
+if(CMAKE_SCRIPT_MODE_FILE)
+    return()   # script mode (tests/CMakeLists.txt): load nanshe_source_provenance only
+endif()
+
 project(salix_nanshe LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -515,6 +575,13 @@ if(NANSHE_ENABLE_LLAMA)
             nanshe_local_read_core nanshe_github_read_core
             nanshe_web_research_core nanshe_transport_v2)
         target_compile_options(nanshe-model-pipe PRIVATE /W4 /WX)
+        find_package(Git QUIET)
+        nanshe_source_provenance("${GIT_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}"
+            nanshe_pipe_source_commit nanshe_pipe_source_reason)
+        message(STATUS "nanshe-model-pipe source: ${nanshe_pipe_source_commit} (${nanshe_pipe_source_reason})")
+        target_compile_definitions(nanshe-model-pipe PRIVATE
+            "NANSHE_SOURCE_COMMIT=\"${nanshe_pipe_source_commit}\""
+            "NANSHE_SOURCE_REASON=\"${nanshe_pipe_source_reason}\"")
         if(BUILD_TESTING)
             add_test(NAME nanshe.model_pipe.cpu_profile_contract
                 COMMAND nanshe-model-pipe --self-test-profile)

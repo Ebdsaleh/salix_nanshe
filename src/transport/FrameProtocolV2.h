@@ -109,5 +109,26 @@ LegacyDelivery legacy_v1_delivery(const nanshe::core::GenerationResult& r, std::
 LegacyDelivery compose_v1_reply(const nanshe::core::GenerationResult& r, std::string_view verified_footer,
                                 std::size_t limit);
 
+// Telemetry (D-B02-5 P1, edition-002): one body-free completion record for the NSH1 v1 Response
+// bytes `delivered` INTENDED for `r` (as compose_v1_reply composed them). Fixed field order,
+// printable ASCII, fewer than 512 bytes, no trailing newline, and never any prompt, body,
+// footer, path or credential text:
+//   nsh1-completion v=1 seq=N budget=legacy|adaptive outcome=.. stop=.. check=.. backend=..
+//   delivery=frame|error marked=0|1 payload_bytes=N|unknown payload_sha256=HEX|unknown
+//   body_bytes=N|unknown accepted=N|unknown fences_checked=N fences_unchecked=N
+//   fences_unlabelled=N fences_unclosed=N   (fence counts are N|unknown)
+// Enum values outside the known set print `unknown`. `delivery=frame` describes the intended
+// composition, not successful pipe I/O. A composition error (`delivered.is_error`) prints
+// delivery=error with unknown payload fields: the internal error string is never hashed. The
+// payload SHA-256 is a correlation value, not authentication. No NSH1 wire change.
+std::string v1_completion_record(const nanshe::core::GenerationResult& r, const LegacyDelivery& delivered,
+                                 std::uint64_t seq, bool adaptive);
+// The same record for an accepted ticket with no composed Response bytes. `typed` is null for
+// an untyped engine result (outcome, stop, check, backend, counters and fences unknown);
+// `frame` is true when the historical untyped reply is returned, false for an error ending.
+// Payload fields are always unknown.
+std::string v1_completion_record_without_payload(const nanshe::core::GenerationResult* typed, bool frame,
+                                                 std::uint64_t seq, bool adaptive);
+
 } // namespace nanshe::transport::v2
 #endif

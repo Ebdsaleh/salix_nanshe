@@ -1,3 +1,104 @@
+# Telemetry (D-B02-5 P4) provenance controls, run by CTest as `cmake -P tests/CMakeLists.txt`.
+# They call the production nanshe_source_provenance() from the root CMakeLists.txt on scratch Git
+# roots that this script creates and owns, never on the real checkout.
+if(CMAKE_SCRIPT_MODE_FILE)
+    cmake_minimum_required(VERSION 3.15)
+    include("${NANSHE_ROOT}/CMakeLists.txt")
+    find_program(nanshe_test_git git)
+    if(NOT nanshe_test_git)
+        message(FATAL_ERROR "nanshe.telemetry: git is required by this control")
+    endif()
+    set(scratch "${NANSHE_PROVENANCE_SCRATCH}")
+    file(REMOVE_RECURSE "${scratch}")
+    file(MAKE_DIRECTORY "${scratch}")
+    get_filename_component(scratch "${scratch}" REALPATH)
+    # Never let discovery climb out of the scratch area into an enclosing repository.
+    set(ENV{GIT_CEILING_DIRECTORIES} "${scratch}")
+    set(ENV{GIT_CONFIG_NOSYSTEM} "1")
+    function(scratch_git dir)
+        execute_process(COMMAND "${nanshe_test_git}" -C "${dir}" -c user.name=nanshe-test
+                -c user.email=nanshe-test@invalid -c commit.gpgsign=false -c init.defaultBranch=main ${ARGN}
+            RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 30 OUTPUT_STRIP_TRAILING_WHITESPACE)
+        if(NOT rc EQUAL 0)
+            message(FATAL_ERROR "nanshe.telemetry: scratch git ${ARGN} failed (${rc}): ${err}")
+        endif()
+        set(git_out "${out}" PARENT_SCOPE)
+    endfunction()
+    function(expect_source label git dir want_commit want_reason)
+        nanshe_source_provenance("${git}" "${dir}" got_commit got_reason)
+        if(NOT got_commit STREQUAL want_commit OR NOT got_reason STREQUAL want_reason)
+            message(FATAL_ERROR "FAIL ${label}: got ${got_commit} ${got_reason}, want ${want_commit} ${want_reason}")
+        endif()
+        message(STATUS "PASS ${label}: ${got_commit} ${got_reason}")
+    endfunction()
+    function(make_repo dir)
+        file(MAKE_DIRECTORY "${dir}/sub")
+        file(WRITE "${dir}/a.txt" "one\n")
+        file(WRITE "${dir}/sub/b.txt" "two\n")
+        scratch_git("${dir}" init -q)
+        scratch_git("${dir}" add a.txt sub/b.txt)
+        scratch_git("${dir}" commit -q -m seed)
+        scratch_git("${dir}" rev-parse HEAD)
+        set(repo_head "${git_out}" PARENT_SCOPE)
+    endfunction()
+    if(NANSHE_PROVENANCE_CASE STREQUAL "clean")
+        make_repo("${scratch}/repo")
+        expect_source(clean "${nanshe_test_git}" "${scratch}/repo" "${repo_head}" clean)
+        file(CREATE_LINK "${scratch}/repo" "${scratch}/link" RESULT link_rc SYMBOLIC)
+        if(link_rc EQUAL 0)
+            expect_source(clean_via_symlink "${nanshe_test_git}" "${scratch}/link" "${repo_head}" clean)
+        else()   # e.g. Windows without symlink rights: this one sub-check is reported, not passed
+            message(STATUS "NOT RUN clean_via_symlink: symbolic link unavailable (${link_rc})")
+        endif()
+        file(WRITE "${scratch}/repo/untracked.txt" "x\n")
+        expect_source(untracked_is_dirty "${nanshe_test_git}" "${scratch}/repo" unknown dirty)
+        file(REMOVE "${scratch}/repo/untracked.txt")
+        file(WRITE "${scratch}/repo/a.txt" "changed\n")
+        expect_source(modified_is_dirty "${nanshe_test_git}" "${scratch}/repo" unknown dirty)
+        scratch_git("${scratch}/repo" checkout -q -- a.txt)
+        expect_source(restored_is_clean "${nanshe_test_git}" "${scratch}/repo" "${repo_head}" clean)
+    elseif(NANSHE_PROVENANCE_CASE STREQUAL "unknown")
+        file(MAKE_DIRECTORY "${scratch}/plain")
+        expect_source(not_a_repository "${nanshe_test_git}" "${scratch}/plain" unknown not-a-repository)
+        make_repo("${scratch}/repo")
+        expect_source(subdirectory_is_wrong_root "${nanshe_test_git}" "${scratch}/repo/sub" unknown wrong-root)
+        expect_source(missing_git "${scratch}/no-such-git" "${scratch}/repo" unknown git-missing)
+        expect_source(empty_git_path "" "${scratch}/repo" unknown git-missing)
+        file(MAKE_DIRECTORY "${scratch}/empty")
+        scratch_git("${scratch}/empty" init -q)
+        expect_source(no_commit_is_bad_head "${nanshe_test_git}" "${scratch}/empty" unknown bad-head)
+        if(CMAKE_HOST_UNIX)
+            # A Git that hangs is bounded (5 s) and one that cannot be executed is refused.
+            file(WRITE "${scratch}/slow-git" "#!/bin/sh\nsleep 8\n")
+            execute_process(COMMAND chmod 700 "${scratch}/slow-git" RESULT_VARIABLE chmod_rc)   # file(CHMOD) needs 3.19
+            file(WRITE "${scratch}/not-executable-git" "not a program\n")
+            execute_process(COMMAND chmod 600 "${scratch}/not-executable-git" RESULT_VARIABLE chmod_rc2)
+            if(NOT chmod_rc EQUAL 0 OR NOT chmod_rc2 EQUAL 0)
+                message(FATAL_ERROR "nanshe.telemetry: chmod failed (${chmod_rc} ${chmod_rc2})")
+            endif()
+            expect_source(hanging_git_is_bounded "${scratch}/slow-git" "${scratch}/repo" unknown git-timeout)
+            expect_source(unrunnable_git_failed "${scratch}/not-executable-git" "${scratch}/repo" unknown git-failed)
+        else()
+            message(STATUS "NOT RUN hanging_git_is_bounded, unrunnable_git_failed: POSIX scripts required")
+        endif()
+        # A SHA-256 object-format repository has a 64-hex HEAD: not the exact 40-hex identity.
+        file(MAKE_DIRECTORY "${scratch}/sha256")
+        execute_process(COMMAND "${nanshe_test_git}" -C "${scratch}/sha256" init -q --object-format=sha256
+            RESULT_VARIABLE sha256_rc OUTPUT_QUIET ERROR_QUIET TIMEOUT 30)
+        if(sha256_rc EQUAL 0)
+            file(WRITE "${scratch}/sha256/a.txt" "one\n")
+            scratch_git("${scratch}/sha256" add a.txt)
+            scratch_git("${scratch}/sha256" commit -q -m seed)
+            expect_source(sha256_head_is_bad_head "${nanshe_test_git}" "${scratch}/sha256" unknown bad-head)
+        else()
+            message(STATUS "NOT RUN sha256_head_is_bad_head: this git cannot create SHA-256 repositories")
+        endif()
+    else()
+        message(FATAL_ERROR "nanshe.telemetry: unknown NANSHE_PROVENANCE_CASE '${NANSHE_PROVENANCE_CASE}'")
+    endif()
+    return()
+endif()
+
 # Tests compile real portable production code; no model, GPU, or socket needed.
 add_executable(nanshe_core_contract_test
     PromptRequestProcessor.test.cpp
@@ -1148,6 +1249,21 @@ foreach(scenario IN ITEMS rd2x_grant_table_exactly_doubled rd2x_effective_reach_
         rd2x_analysis_plan_states_reachable_total rd2x_native_probe_prompt_is_explain rd2x_legacy_budget_unchanged)
     add_test(NAME "nanshe.response_ceiling.${scenario}" COMMAND nanshe_response_ceiling_test "${scenario}")
     set_tests_properties("nanshe.response_ceiling.${scenario}" PROPERTIES TIMEOUT 60 LABELS "adaptive")
+endforeach()
+# D-B02-5 telemetry (P1 completion record, P2 fence coverage): body-free, no wire change.
+foreach(scenario IN ITEMS b02_record_completed_unmarked b02_record_partial_marked b02_record_over_limit_completed
+        b02_record_error_no_body b02_record_never_contains_body b02_record_unknown_enum b02_record_field_order_stable
+        b02_fence_coverage_known_unlabelled b02_fence_coverage_unclosed_and_bound)
+    add_test(NAME "nanshe.response_ceiling.${scenario}" COMMAND nanshe_response_ceiling_test "${scenario}")
+    set_tests_properties("nanshe.response_ceiling.${scenario}" PROPERTIES TIMEOUT 60 LABELS "adaptive;telemetry")
+endforeach()
+# D-B02-5 P4: the configure-time source-identity function on scratch Git roots (see the top).
+foreach(provenance_case IN ITEMS clean unknown)
+    add_test(NAME "nanshe.telemetry.source_${provenance_case}"
+        COMMAND "${CMAKE_COMMAND}" "-DNANSHE_ROOT=${PROJECT_SOURCE_DIR}" "-DNANSHE_PROVENANCE_CASE=${provenance_case}"
+                "-DNANSHE_PROVENANCE_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/telemetry_source_${provenance_case}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt")
+    set_tests_properties("nanshe.telemetry.source_${provenance_case}" PROPERTIES TIMEOUT 120 LABELS "telemetry")
 endforeach()
 
 add_executable(nanshe_adaptive_test AdaptiveInference.test.cpp)
