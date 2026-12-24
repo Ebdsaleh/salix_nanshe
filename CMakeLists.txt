@@ -6,6 +6,11 @@ cmake_minimum_required(VERSION 3.15)
 # one fixed token, never a path: git-missing, git-timeout, git-failed, not-a-repository,
 # wrong-root, bad-head or dirty ("clean" on success). Each Git command is bounded to 5 s. This
 # is configure-time metadata, not runtime attestation: a later commit needs a fresh configure.
+# Root identity uses Git's --show-prefix rather than CMake REALPATH: on Windows, CMake 3.28
+# REALPATH and file(REAL_PATH) leave a directory symlink unresolved while Git resolves the
+# target, which previously classified a valid root symlink as wrong-root. An empty prefix
+# means <root> is the repository top level, including through a directory symlink. A non-empty
+# prefix means a subdirectory or a symlink to a subdirectory.
 # tests/CMakeLists.txt loads this function in script mode (nanshe.telemetry.source_* controls).
 function(nanshe_source_provenance git root out_commit out_reason)
     set(commit "unknown")
@@ -21,9 +26,15 @@ function(nanshe_source_provenance git root out_commit out_reason)
         elseif(NOT rc EQUAL 0 OR top STREQUAL "")
             set(reason "not-a-repository")
         else()
-            get_filename_component(top_real "${top}" REALPATH)
-            get_filename_component(root_real "${root}" REALPATH)
-            if(NOT top_real STREQUAL root_real)
+            execute_process(COMMAND "${git}" -C "${root}" rev-parse --show-prefix
+                RESULT_VARIABLE prefix_rc OUTPUT_VARIABLE prefix ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE TIMEOUT 5)
+            if(prefix_rc MATCHES "timeout")
+                set(reason "git-timeout")
+            elseif(NOT prefix_rc MATCHES "^[0-9]+$")
+                set(reason "git-failed")
+            elseif(NOT prefix_rc EQUAL 0)
+                set(reason "git-failed")
+            elseif(NOT prefix STREQUAL "")
                 set(reason "wrong-root")
             else()
                 execute_process(COMMAND "${git}" -C "${root}" rev-parse --verify --quiet "HEAD^{commit}"
