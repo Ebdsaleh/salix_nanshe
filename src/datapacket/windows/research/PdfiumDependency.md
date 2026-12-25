@@ -1,6 +1,6 @@
 # PDFium dependency record — Grok Windows research pilot
 
-**Status:** Permission A source identity PASS. Permissions B and C HELD. Genuine extraction remains HELD.  
+**Status:** Permission A source identity PASS. Isolated B acquisition started. B compile blocked on Windows SDK 10.0.28000. C test-only extraction not started. Genuine extraction remains HELD.
 **Search result:** `toolchains/salix_nanshe/` is reserved and contains no PDFium package. No local `fpdfview.h` or `pdfium` library was found on this developer host.
 
 ## Verified source pin
@@ -23,7 +23,7 @@ Permission A verified the official source in an isolated checkout. This product 
 
 Official PDFium builds with Clang/`clang-cl`, GN, Ninja or Siso, depot_tools/`gclient`, CIPD packages and a Rust toolchain. `checkout_configuration=minimal` skips V8 and Skia checkout, but not Rust or Clang. Standalone GN must set `enable_rust=true` and `pdf_enable_v8=false`. The company package destination remains `toolchains/salix_nanshe/Windows/` and is still empty of third-party binaries.
 
-Pinned Windows scripts require SDK `10.0.28000.0` and prefer Visual Studio 2026. This host currently has Visual Studio Build Tools 2022 and SDK `10.0.26100.0`. `clang-cl`, `gn` and `gclient` are absent. B acquisition and compile remain HELD.
+Pinned Windows scripts require SDK `10.0.28000.0`. This host currently has Visual Studio Build Tools 2022 and SDK `10.0.26100.0`. Isolated B acquisition placed verified Clang, GN, Ninja and Rust under `%TEMP%\nanshe-pdfium-b-build\`. `gn gen` failed because SDK `10.0.28000.0` is absent. Non-elevated SDK install failed. No PDFium library is present.
 
 ## Required Windows x64 build, after B approval
 
@@ -42,7 +42,7 @@ Sandbox proof remains mandatory before `PdfBroker` launches a worker.
 ## Owner decision requested
 
 - **A.** PASS. Official source identity verified.
-- **B.** HELD. Acquire the pinned Windows toolchain and build an isolated V8/XFA-off package under `toolchains/salix_nanshe/Windows/`.
-- **C.** HELD. Link/enable that package only for isolated genuine extraction tests.
+- **B.** Isolated acquisition started. Compile blocked until Windows SDK 10.0.28000 is present.
+- **C.** Authorised only after a verified B package, and only for isolated test-only extraction.
 
-Until B and C are approved, do not download toolchains, compile PDFium, or enable extraction.
+Until a verified package exists, `NANSHE_ENABLE_PDFIUM` stays OFF and genuine extraction stays HELD.
