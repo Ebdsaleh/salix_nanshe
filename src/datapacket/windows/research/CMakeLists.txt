@@ -204,7 +204,15 @@ set(_pdfium_closed_cases
     duplicate_packet
     stale_packet
     ack_cancel
-    batch_backpressure)
+    batch_backpressure
+    batch_status
+    batch_cancel_queue
+    ack_replay
+    ack_out_of_order
+    batch_restart
+    concurrent_batches
+    batch_retry
+    shutdown_cancel)
 if(NOT NANSHE_ENABLE_PDFIUM)
     list(APPEND _pdfium_closed_cases
         opt_in_unlinked_held
@@ -256,7 +264,10 @@ if(NANSHE_ENABLE_PDFIUM)
         real_batch_e2e
         real_batch_mixed
         real_restart_after_crash
-        real_hang_recovery)
+        real_hang_recovery
+        real_batch_status
+        real_batch_restart
+        real_concurrent_batches)
     foreach(_case IN LISTS _pdfium_real_cases)
         add_test(NAME "nanshe.win_research.pdfium_${_case}"
                  COMMAND nanshe_windows_real_pdf_tests "${_case}")

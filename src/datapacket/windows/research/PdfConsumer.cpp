@@ -83,11 +83,17 @@ bool PdfConsumerLedger::acknowledge(const PdfChunk& chunk,
         return false;
     }
     if (acked_.count(id) != 0) {
-        error = PdfError::DuplicatePacket;
-        detail = "duplicate acknowledgement rejected";
+        error = PdfError::None;
+        detail = "acknowledgement replay accepted";
+        return true;
+    }
+    if (chunk.index != next_index(chunk.source_digest)) {
+        error = PdfError::StalePacket;
+        detail = "out-of-order acknowledgement rejected";
         return false;
     }
     acked_.insert(id);
+    next_[digest_key(chunk.source_digest)] = chunk.index + 1;
     error = PdfError::None;
     detail.clear();
     return true;
@@ -98,8 +104,8 @@ bool PdfConsumerLedger::seen(const salix::datapacket::Digest& packet_id) const {
 }
 
 std::uint32_t PdfConsumerLedger::next_index(const salix::datapacket::Digest& source) const {
-    (void)source;
-    return static_cast<std::uint32_t>(acked_.size());
+    const auto it = next_.find(digest_key(source));
+    return it == next_.end() ? 0u : it->second;
 }
 
 bool consume_pdf_outcome(const PdfOutcome& outcome,

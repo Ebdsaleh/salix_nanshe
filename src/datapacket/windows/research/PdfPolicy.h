@@ -29,6 +29,7 @@ constexpr std::uint32_t kPdfStatusIncomplete = 6;
 constexpr std::size_t kPdfChunkBytes = 16;
 constexpr std::size_t kPdfMaxBatchDocs = 4;
 constexpr std::size_t kPdfMaxInflight = 1;
+constexpr std::uint32_t kPdfMaxRetries = 1;
 
 enum class PdfError {
     None = 0,
@@ -76,6 +77,25 @@ enum class PdfCompleteness {
     Truncated,
     Incomplete,
     Partial
+};
+
+enum class PdfBatchState {
+    Queued = 0,
+    Running,
+    Complete,
+    Partial,
+    Failed,
+    Cancelled
+};
+
+enum class PdfFailureOrigin {
+    None = 0,
+    Queue,
+    Broker,
+    Helper,
+    Pdfium,
+    Sdp1,
+    Consumer
 };
 
 struct PdfPage {

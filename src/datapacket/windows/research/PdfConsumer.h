@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -45,6 +46,7 @@ public:
 private:
     std::unordered_set<std::string> seen_;
     std::unordered_set<std::string> acked_;
+    std::unordered_map<std::string, std::uint32_t> next_;
 };
 
 bool consume_pdf_outcome(const PdfOutcome& outcome,
