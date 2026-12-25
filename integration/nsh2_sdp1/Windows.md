@@ -87,3 +87,9 @@ The explicit selector is `nanshe.bat qualify-b03 DRIVER_SHA`. Supply the full lo
 * The unique Nanshe-B03 archive includes gate.txt, manifest.json and available ctest.xml and gui-receipt.txt. On PASS all four are required. The ZIP comment (Nanshe-B03-evidence-v1) covers all members. The inner Nanshe-B03-Windows-v1 manifest covers the other three, driver and runtime pins, binary hashes, commands, results, desktop counts and verified instance digest. The full GUI event and exit logs are in gate.txt. No automatic upload. Digests verify content integrity without authenticating the sender.
 
 Developer regression uses b03_tests.py through the existing launcher test runner. On POSIX it interprets the two batch files and substitutes the Windows boundaries only in a temporary copy. This cannot establish native execution.
+
+## Local resource report
+
+Rebuild the reference adapter and endpoint together. Probe [resource supervision v1](Service-v1.md#resource-supervision-v1) separately. For a model, set `Options::supervised` and `Options::report` to true. Set `policy.context`, `policy.rssMiB` and, with an explicit GPU request, `policy.vramMiB` locally. Omit unsupported settings only when they are optional for the caller.
+
+The child creates a bounded, private `.resources` file exclusively in the fresh per-launch store. No extra handle is inherited. After confirmed process exit the controller validates the file handle, reads at most 2048 bytes and marks it for deletion. Read `resourceReport()` from Child or VcccPort on the controller worker after retirement or a confirmed startup rejection. Empty means unavailable. Treat the bytes as untrusted JSON and check the v1 shape before display. Reject ambiguous values. Keep reports separate from Ack, Final, committed snapshots and the journal. A missing report does not change the verified turn outcome.

@@ -43,13 +43,13 @@ class Tokens final : public ITokenBackend {
 #ifdef PACKET_LLAMA
 using namespace nanshe::engine::llama;
 class CheckLoad final : public LoadObserver {
-    const Turn &turn;
-    Pressure loading;
+    Turn &turn;
     bool vetoed = false;
 
   public:
     Start fault = Start::ModelLoad;
-    explicit CheckLoad(const Turn &t) : turn(t), loading(t.policy) {}
+    explicit CheckLoad(Turn &t) : turn(t) {}
+    unsigned context_tokens() const noexcept override { return turn.ledger.context; }
     bool proceed(LoadPoint point, Id available, Id total) noexcept override {
         if (vetoed)
             return false;
@@ -58,9 +58,7 @@ class CheckLoad final : public LoadObserver {
             if (point == LoadPoint::Backend)
                 fault = turn.policy.gpuLayers ? Start::Cuda : Start::Backend;
             if (point == LoadPoint::Device || (point == LoadPoint::Ready && turn.policy.gpuLayers)) {
-                CapSample device;
-                device.vram_total = total;
-                demand(total && available <= total && available > gpu_reserve(device, resources(turn.policy)),
+                demand(turn.ledger.deviceRoom(turn.policy, available, total, point == LoadPoint::Device),
                        Start::DeviceBudget);
             }
             if (point == LoadPoint::Weights || point == LoadPoint::Tensor)
@@ -69,7 +67,10 @@ class CheckLoad final : public LoadObserver {
                 fault = Start::Vocab;
             if (point == LoadPoint::Context)
                 fault = Start::ContextLoad;
-            demand(!loading.poll(SteadyMonoClock{}.now_ms(), capacity), Start::Pressure);
+            const auto now = SteadyMonoClock{}.now_ms();
+            if (now >= turn.ledger.next || point != LoadPoint::Tensor)
+                demand(!turn.ledger.update(turn.policy, observe(now), SteadyMonoClock{}.now_ms()),
+                       Start::Pressure);
             return true;
         } catch (StartupError e) {
             fault = e.code;
@@ -88,37 +89,48 @@ class Engine final : public IEngine, public ITypedEngine {
     const History &history;
 #ifdef PACKET_LLAMA
     std::unique_ptr<nanshe::engine::llama::GraniteConversationEngine> model;
-    Pressure pressure;
-    std::function<bool()> probe = [this] { return pressure.poll(SteadyMonoClock{}.now_ms(), capacity); };
+    bool poll(bool force) {
+        const auto now = SteadyMonoClock{}.now_ms();
+        auto &r = turn.ledger;
+        if (r.limit != Limit::None)
+            return true;
+        if (!force && now < r.next)
+            return false;
+        const auto sample = observe(now);
+        return r.update(turn.policy, sample, SteadyMonoClock{}.now_ms()) ||
+               r.account(turn.policy, model->usage());
+    }
+    std::function<bool()> probe = [this] { return poll(false); };
 #endif
   public:
-    Engine(Turn &route, const History &h)
-        : turn(route), history(h)
-#ifdef PACKET_LLAMA
-          ,
-          pressure(route.policy)
-#endif
-    {
-    }
+    Engine(Turn &route, const History &h) : turn(route), history(h) {}
     bool load_model_asset(const std::string &path) override {
 #ifdef PACKET_LLAMA
         const SteadyMonoClock clock;
         const auto file = utf8_path(path);
         const auto footprint = inspect(file, turn.policy, turn.startup);
         const auto modified = std::filesystem::last_write_time(file);
-        const auto sample = capacity(clock.now_ms());
-        const auto load = reserve(turn.policy, footprint, sample, clock.now_ms());
+        auto &ledger = turn.ledger;
+        auto sample = observe(clock.now_ms());
+        ledger.choose(turn.policy, sample, footprint, clock.now_ms());
         const auto profile =
             turn.policy.qwen ? ConversationModelProfile::Qwen4 : ConversationModelProfile::Granite33;
-        auto pending =
-            std::make_unique<GraniteConversationEngine>(profile, GpuOffloadPolicy{load.gpu_layers, false});
-        demand(pending->set_thread_count(load.threads), Start::Backend);
+        auto pending = std::make_unique<GraniteConversationEngine>(
+            profile, GpuOffloadPolicy{static_cast<int>(turn.policy.gpuLayers), false});
+        demand(pending->set_thread_count(ledger.threads), Start::Backend);
         CheckLoad observer(turn);
         if (!pending->load_supervised(path, observer))
             throw StartupError{observer.fault};
         turn.startup.check();
         demand(pending->residency().loaded, Start::ModelLoad);
-        demand(!probe(), Start::Pressure);
+        const auto usage = pending->usage();
+        sample = observe(clock.now_ms());
+        ledger.loaded = sample.rss;
+        demand(!ledger.update(turn.policy, sample, clock.now_ms()), Start::Pressure);
+        if (ledger.account(turn.policy, usage))
+            throw StartupError{ledger.limit == Limit::Device    ? Start::DeviceBudget
+                               : ledger.limit == Limit::Buffers ? Start::Reservation
+                                                                : Start::Telemetry};
         demand(std::filesystem::file_size(file) == footprint.bytes &&
                    std::filesystem::last_write_time(file) == modified,
                Start::Changed);
@@ -158,6 +170,9 @@ class Engine final : public IEngine, public ITypedEngine {
     std::string predict_next_sequence(const std::string &) override { throw std::logic_error("typed only"); }
     GenerationResult generate_turn(std::string_view prompt, const TypedTurnOptions &opts) override {
         require(opts.cancel);
+        return turn.ledger.protect(opts.intent, [&] { return generate(prompt, opts); });
+    }
+    GenerationResult generate(std::string_view prompt, const TypedTurnOptions &opts) {
         std::string input(prompt);
         if (turn.mode != Mode::Chat) {
             bool ok = false;
@@ -182,8 +197,12 @@ class Engine final : public IEngine, public ITypedEngine {
             pairs.emplace_back(snapshot[i].text, snapshot[i + 1].text);
         auto limits = opts;
 #ifdef PACKET_LLAMA
-        if (model)
+        if (model) {
+            poll(true);
             limits.pressure = &probe;
+            limits.max_total_tokens = turn.ledger.tokenLimit(opts.max_total_tokens);
+            turn.ledger.tokens = limits.max_total_tokens;
+        }
 #endif
         auto answer = boundedStage(pairs, input, limits, [&](const auto &composed, const auto &settings) {
             return infer(composed, settings, prompt, input);
@@ -194,8 +213,16 @@ class Engine final : public IEngine, public ITypedEngine {
     GenerationResult infer(const std::string &composed, const TypedTurnOptions &opts, std::string_view prompt,
                            const std::string &input) {
 #ifdef PACKET_LLAMA
-        if (model)
-            return model->generate_stage(systemText, composed, opts);
+        if (model) {
+            auto result = model->generate_stage(systemText, composed, opts);
+            // Recheck even when prefill and decode both finished between samples.
+            if (poll(true) && result.outcome == TurnOutcome::Completed) {
+                result.outcome = result.body.empty() ? TurnOutcome::Failed : TurnOutcome::Partial;
+                result.stop = StopReason::ResourcePressure;
+                result.check = StructureCheck::NotRun;
+            }
+            return result;
+        }
 #endif
         require(turn.fixture);
         std::string answer = "Fixture: " + std::string(prompt);

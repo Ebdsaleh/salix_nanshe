@@ -10,6 +10,7 @@ struct ModelPolicy {
     bool qwen = false;
     unsigned threads = 4, gpuLayers = 0, tokens = 0, modelMiB = 0;
     unsigned ramMiB = 0, loadMs = 120000;
+    unsigned context = 2048, rssMiB = 0, vramMiB = 0;
     void validate(bool fixture) const;
     std::vector<std::string> arguments(bool fixture) const;
 };

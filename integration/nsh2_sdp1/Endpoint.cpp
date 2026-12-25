@@ -287,6 +287,26 @@ void serve(const Link &link, Worker &worker, History &history, Turn &turn, const
 } // namespace
 
 int launch(int argc, char **argv) {
+    if (argc == 2 && std::string(argv[1]) == "--describe-resources") {
+        const auto host = observe(now());
+        const auto number = [](Count n) { return n ? std::to_string(*n) : std::string("null"); };
+        Buffers device;
+#ifdef PACKET_LLAMA
+        constexpr bool cpu = true;
+        device = nanshe::engine::llama::Llama_Engine::probe_cuda();
+#else
+        constexpr bool cpu = false;
+#endif
+        const bool vram = device.device && device.total_vram && device.free_vram <= device.total_vram;
+        std::printf(
+            R"({"contract":"nanshe.resources/1","cpu_build":%s,"cpu_threads":%s,"rss_bytes":%s,"ram_available_bytes":%s,"cuda_device":%s,"vram_free_bytes":%s,"vram_total_bytes":%s,"context_step":256,"max_context":2048,"max_report_bytes":2048})"
+            "\n",
+            cpu ? "true" : "false", number(host.host.cpu_threads).c_str(), number(host.rss).c_str(),
+            number(host.host.ram_available).c_str(), device.device ? "true" : "false",
+            vram ? number(device.free_vram).c_str() : "null",
+            vram ? number(device.total_vram).c_str() : "null");
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--describe-startup") {
         // Legacy service discovery has a closed schema. Keep supervision separate.
         std::fputs(
@@ -322,11 +342,11 @@ int launch(int argc, char **argv) {
     // No options supplied by packet content. One explicit launch per user
     // gesture.
 #ifdef _WIN32
-    require(argc >= 10 && argc <= 18 && std::string(argv[1]) == "--windows");
+    require(argc >= 10 && argc <= 22 && std::string(argv[1]) == "--windows");
     auto parent = win::launcher(argv[9]);
     constexpr int modelIndex = 10;
 #else
-    require(argc >= 8 && argc <= 16 && std::string(argv[1]) == "--inherited");
+    require(argc >= 8 && argc <= 20 && std::string(argv[1]) == "--inherited");
     constexpr int modelIndex = 8;
 #endif
     Turn turn;
@@ -346,6 +366,10 @@ int launch(int argc, char **argv) {
     const bool supervised = !turn.fixture && argc > first && std::string(argv[first]) == "--startup-v1";
     if (supervised)
         ++first;
+    if (supervised && first < argc && std::string(argv[first]) == "--resources-v1") {
+        turn.ledger.report = true;
+        ++first;
+    }
     turn.policy = options(backend, std::vector<std::string>(argv + first, argv + argc));
     turn.online = network == "online";
     turn.scriptedWeb = network == "scripted";
@@ -366,6 +390,25 @@ int launch(int argc, char **argv) {
     };
 #endif
     std::unique_ptr<Worker> worker;
+    // Report only after joining. A report can never replace, grant or revoke a receipt.
+    auto report = [&]() noexcept {
+        if (!turn.ledger.report)
+            return;
+        try {
+            const auto host = observe(now());
+            turn.ledger.finalRss = host.rss;
+            if (host.peak && (!turn.ledger.peak || *host.peak > *turn.ledger.peak))
+                turn.ledger.peak = host.peak;
+            const auto data = turn.ledger.json(turn.policy);
+#ifdef _WIN32
+            history.resourceReport(data);
+#else
+            std::puts(data.c_str());
+#endif
+        } catch (...) {
+            std::fputs("resource report unavailable\n", stderr);
+        }
+    };
     const auto fault = attempt([&] {
         auto engine = makeEngine(turn, history);
         if (!turn.fixture)
@@ -380,6 +423,10 @@ int launch(int argc, char **argv) {
                      : turn.policy.qwen ? "qwen4"
                                         : "granite",
                      turn.policy.gpuLayers ? "cuda" : "cpu", reason(fault));
+        if (fault == Start::Allocation)
+            turn.ledger.blocked(Limit::Allocation);
+        worker.reset();
+        report();
         return supervised ? static_cast<int>(fault) : 2;
     }
     turn.startup.cancelled = {};
@@ -388,7 +435,15 @@ int launch(int argc, char **argv) {
 #else
     link.bootstrap();
 #endif
-    serve(link, *worker, history, turn, argv[3]);
+    try {
+        serve(link, *worker, history, turn, argv[3]);
+    } catch (...) {
+        worker.reset();
+        report();
+        throw;
+    }
+    worker.reset();
+    report();
     return 0;
 }
 } // namespace interop

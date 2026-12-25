@@ -86,6 +86,8 @@ Child::Child(const Options &o) : path(fresh()), name(token()), key(o.key) {
                     (o.network == "offline" ||
                      (research && (o.model.empty() ? o.network == "scripted" : o.network == "online"))));
     NSH_LOCAL_CHECK(!o.supervised || !o.model.empty());
+    NSH_LOCAL_CHECK(!o.report || o.supervised);
+    measure = o.report;
     const auto settings = o.policy.arguments(o.model.empty());
     auto parent = duplicate(GetCurrentProcess(), rights, true);
     HANDLE inherited = parent.get();
@@ -102,6 +104,8 @@ Child::Child(const Options &o) : path(fresh()), name(token()), key(o.key) {
         cmd += L" " + argument(o.model);
         if (o.supervised)
             cmd += L" --startup-v1";
+        if (measure)
+            cmd += L" --resources-v1";
     }
     for (const auto &option : settings)
         cmd += L" " + wide(option);
@@ -123,6 +127,15 @@ Child::Child(const Options &o) : path(fresh()), name(token()), key(o.key) {
         throw;
     }
 }
+void Child::collect(const Store &store) noexcept {
+    if (!measure)
+        return;
+    try {
+        metrics = store.takeReport();
+        measure = false;
+    } catch (...) {
+    }
+}
 Child::~Child() {
     disconnect();
     // The VCCC client can abandon a turn before retire(), e.g. a journal
@@ -133,7 +146,13 @@ Child::~Child() {
         if (GetExitCodeProcess(child.get(), &code) &&
             (code == 2 || (startupLimit && code >= 40 && code <= 61))) {
             try {
-                if (Store(path).load(key + ".sdp").empty())
+                bool empty = false;
+                {
+                    Store store(path);
+                    collect(store);
+                    empty = store.load(key + ".sdp").empty();
+                }
+                if (empty)
                     RemoveDirectoryW(wide(path).c_str());
                 return;
             } catch (...) {
@@ -169,6 +188,11 @@ Link &Child::connect(Id limit, const std::atomic<bool> *stop) {
         DWORD code = 0;
         if (WaitForSingleObject(child.get(), 250) != WAIT_OBJECT_0 || !GetExitCodeProcess(child.get(), &code))
             throw LocalFailure("Nanshe startup unconfirmed, process quarantined");
+        if (measure)
+            try {
+                collect(Store(path));
+            } catch (...) {
+            }
         if (code < 40 || code > 61)
             throw;
         throw LocalFailure(std::string("Nanshe startup ") + reason(static_cast<Start>(code)) +
@@ -199,6 +223,7 @@ Bytes Child::retire(Id limit, DWORD expectedExit) {
     NSH_LOCAL_CHECK(now() < limit);
     disconnect();
     Store store(path);
+    collect(store);
     Bytes saved = store.load(key + ".sdp");
     NSH_LOCAL_CHECK(now() < limit);
     retired = true;

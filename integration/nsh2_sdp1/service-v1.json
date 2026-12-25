@@ -102,7 +102,16 @@
     "failed": 4,
     "cancelled": 5
   },
+  "resources": {
+    "contract": "nanshe.resources/1",
+    "context_step": 256,
+    "max_context": 2048,
+    "max_report_bytes": 2048
+  },
   "operator": {
+    "context": [256, 2048],
+    "rss-mib": [1, 4294967295],
+    "vram-mib": [1, 4294967295],
     "tokens": [
       1,
       2048

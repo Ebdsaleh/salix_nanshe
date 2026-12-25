@@ -298,6 +298,7 @@ void modelStartup(const std::wstring &granite, const std::wstring &qwen) {
     auto launch = options();
     launch.model = granite;
     launch.supervised = true;
+    launch.report = true;
     launch.policy.threads = 1;
     launch.policy.ramMiB = 1;
     {
@@ -323,6 +324,7 @@ void modelStartup(const std::wstring &granite, const std::wstring &qwen) {
         one.prompt("hello");
         one.terminal(1, 1);
         auto saved = one.commit();
+        NSH_LOCAL_CHECK(one.process.resourceReport().find("nanshe.resources/1") != std::string::npos);
         NSH_LOCAL_CHECK(one.body == "Z" && !saved.empty());
         launch.pin = pin(saved);
         Exchange two(launch);
@@ -383,6 +385,11 @@ void storage() {
     auto full = wide(path + "\\" + file), alias = full + L".alias";
     {
         Store s(path, true);
+        NSH_LOCAL_CHECK(s.takeReport().empty());
+        s.publishReport("one");
+        refused([&] { s.publishReport("two"); });
+        NSH_LOCAL_CHECK(s.takeReport() == "one" && s.takeReport().empty());
+        refused([&] { s.publishReport(std::string(2049, 'x')); });
         require(!s.startupHeld());
         {
             auto permit = s.holdStartup();

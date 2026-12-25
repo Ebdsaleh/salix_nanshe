@@ -52,6 +52,38 @@ Store::Store(const std::string &path, bool create) {
     NSH_LOCAL_CHECK(bool(lock));
     inspect(lock.get(), false, true);
 }
+// Optional local observations, never part of the snapshot. No replace or
+// arbitrary filename. The controller reads only after confirmed process exit.
+void Store::publishReport(const std::string &data) const {
+    NSH_LOCAL_CHECK(!data.empty() && data.size() <= 2048);
+    Security sec(false);
+    Handle file(CreateFileW((directory + L".resources").c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+                            sec.attributes(), CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    NSH_LOCAL_CHECK(bool(file));
+    inspect(file.get(), false, true);
+    DWORD bytes = 0;
+    NSH_LOCAL_CHECK(WriteFile(file.get(), data.data(), static_cast<DWORD>(data.size()), &bytes, nullptr) &&
+                    bytes == data.size());
+}
+std::string Store::takeReport() const {
+    Handle file(CreateFileW((directory + L".resources").c_str(), GENERIC_READ | DELETE, 0, nullptr,
+                            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!file) {
+        NSH_LOCAL_CHECK(GetLastError() == ERROR_FILE_NOT_FOUND);
+        return {};
+    }
+    inspect(file.get(), false, true);
+    LARGE_INTEGER n{};
+    NSH_LOCAL_CHECK(GetFileSizeEx(file.get(), &n) && n.QuadPart > 0 && n.QuadPart <= 2048);
+    std::string data(static_cast<size_t>(n.QuadPart), '\0');
+    DWORD bytes = 0;
+    NSH_LOCAL_CHECK(ReadFile(file.get(), data.data(), static_cast<DWORD>(data.size()), &bytes, nullptr) &&
+                    bytes == data.size());
+    FILE_DISPOSITION_INFO disposition{TRUE};
+    NSH_LOCAL_CHECK(
+        SetFileInformationByHandle(file.get(), FileDispositionInfo, &disposition, sizeof disposition));
+    return data;
+}
 // Only the launching controller owns the startup permit. No extra inherited
 // handle, user content, signalling pipe or access to the parent's address space.
 Handle Store::holdStartup() const {

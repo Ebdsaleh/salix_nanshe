@@ -1,12 +1,13 @@
 #pragma once
 #include "History.h"
-#include "Startup.h"
+#include "Resources.h"
 namespace interop {
 enum class Mode : unsigned { Chat, SearchAndOpenFirst, OpenPage };
 struct Turn {
     Mode mode = Mode::Chat;
     ModelPolicy policy;
     Startup startup{};
+    Ledger ledger;
     bool fixture = false, online = false, scriptedWeb = false;
     std::string model, url;
     // Written by the worker, read by the connection owner only after settlement.

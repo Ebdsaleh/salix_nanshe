@@ -1,4 +1,4 @@
-#include "Startup.h"
+#include "Resources.h"
 #include <core/GenerationTurn.h>
 #include <iostream>
 
@@ -76,6 +76,86 @@ void serviceTests() {
     require(attempt([] { options("granite", {"--load-ms=1", "--load-ms=1"}); }) == Start::Internal);
     std::cout << "PASS startup budget boundaries, headroom, overflow, telemetry, deadline, cancellation, "
                  "allocation exception and invalid settings\n";
+    {
+        HostUse u;
+        u.host = roomy(100);
+        u.rss = 10 * mb;
+        const Footprint f{mb, 128 * mb, 2048, 12};
+        Ledger constrained;
+        auto small = options("granite", {"--ram-mib=97", "--context=1792"});
+        constrained.choose(small, u, f, 100);
+        require(constrained.context == 512 && constrained.cost.kv == 32 * mb && constrained.reduced);
+        auto soft = options("granite", {"--rss-mib=100", "--tokens=200"});
+        Ledger active;
+        active.choose(soft, u, f, 100);
+        require(active.warning && active.context == 1024 && active.tokens == 64 && active.tokenLimit(1) == 1);
+        u.rss = 100 * mb;
+        require(!active.update(soft, u, 100));
+        u.rss = 100 * mb + 1;
+        require(active.update(soft, u, 100) && active.limit == Limit::Rss);
+        u.rss = mb;
+        require(active.update(soft, u, 100));
+        Ledger fresh;
+        require(!fresh.update(soft, u, 100));
+        u.rss.reset();
+        require(fresh.update(soft, u, 100) && fresh.limit == Limit::Unknown);
+        u.rss = mb;
+        Ledger cg, commit;
+        u.cgroupHigh = 2 * mb;
+        u.cgroupCurrent = 2 * mb;
+        require(cg.update(soft, u, 100) && cg.limit == Limit::Cgroup);
+        u.cgroupHigh.reset();
+        u.commitFree = mb;
+        require(commit.update(soft, u, 100) && commit.limit == Limit::Commit);
+        u.commitFree.reset();
+        Ledger unavailable;
+        require(unavailable.update(soft, u, 2101) && unavailable.limit == Limit::Unknown);
+        Ledger r;
+        r.choose(small, u, f, 100);
+        Buffers b;
+        b.breakdown = true;
+        b.context_tokens = r.context;
+        b.batch_tokens = 512;
+        b.model = mb;
+        b.tensor_bytes = mb;
+        b.context = 32 * mb;
+        b.compute = 64 * mb;
+        require(!r.account(small, b));
+        b.compute++;
+        require(r.account(small, b) && r.limit == Limit::Buffers);
+        auto request = options("qwen4", {"--gpu-layers=12", "--vram-mib=193"});
+        auto policy = options("qwen4", request.arguments(false));
+        require(policy.vramMiB == 193 && policy.gpuLayers == 12);
+        Ledger good;
+        good.choose(policy, u, f, 100);
+        // 25% of 4 GiB reserved, plus 193 MiB for weights/cache/scratch.
+        require(good.deviceRoom(policy, 1217 * mb, 4096 * mb, true));
+        require(good.deviceEstimate == 193 * mb);
+        Ledger denied = good;
+        require(!denied.deviceRoom(policy, 1217 * mb - 1, 4096 * mb, true));
+        denied = good;
+        require(!denied.deviceRoom(policy, 1, 0, true));
+        denied = good;
+        require(!denied.deviceRoom(policy, 5000 * mb, 4096 * mb, true));
+        denied = good;
+        require(!denied.deviceRoom(policy, 1024 * mb, 4096 * mb, false));
+        b.context_tokens = 2048;
+        b.device = true;
+        b.free_vram = 1500 * mb;
+        b.total_vram = 4096 * mb;
+        b.device_total = 193 * mb;
+        denied = good;
+        require(denied.account(policy, b) && denied.limit == Limit::Device);
+        b.device_model = mb;
+        require(!good.account(policy, b));
+        b.device_total++;
+        require(good.account(policy, b) && good.limit == Limit::Device);
+        for (const auto &arg : {"--context=0", "--context=513", "--context=2304", "--rss-mib=0",
+                                "--vram-mib=1", "--rss-mib=4294967296"})
+            require(attempt([&] { options("granite", {arg}); }) != Start::Ready);
+        std::cout << "PASS resource boundaries, dynamic context, RSS, sticky pressure, stale samples, "
+                     "synthetic platform and GPU admission, no device fallback\n";
+    }
     const std::vector<PairText> prior = {{"old\nline", "old reply"}, {"new", "new reply"}};
     TypedTurnOptions opts;
     unsigned calls = 0;

@@ -211,6 +211,6 @@ Footprint inspect(const std::filesystem::path &path, const ModelPolicy &policy, 
         estimate_kv_bytes(layers, 2048, width("attention.key_length"), width("attention.value_length"));
     demand(kv && kv != UINT64_MAX, Start::Reservation);
     s.check();
-    return {bytes, kv, train};
+    return {bytes, kv, train, layers};
 }
 } // namespace interop

@@ -15,6 +15,9 @@ Use the authenticated [Linux launcher](run_turn.py) or [Windows launcher](WinLau
 | `--model-mib=N` | Models | Positive uint32 weight-file allowance in MiB. Omitted means only host admission applies. |
 | `--gpu-layers=N` | Models | 0–128. Default CPU. An unavailable GPU request fails without CPU fallback. |
 | `--ram-mib=N` | Models | Positive uint32 total admission ceiling in MiB. Omission keeps the host headroom test. |
+| `--context=N` | Models | Maximum allocated window in steps of 256 from 256 through 2048. Default 2048. |
+| `--rss-mib=N` | Models | Positive uint32 ceiling on sampled process RSS or working set. Omission disables this additional check. |
+| `--vram-mib=N` | CUDA requests | Positive uint32 ceiling for device estimates and allocated device buffers. |
 | `--load-ms=N` | Models | 1–120000. The default is 120000. The handshake and turn retain their own clocks. |
 
 ## Local startup supervision v1
@@ -25,7 +28,7 @@ The Linux operator client selects supervision for model turns. A direct supervis
 
 The child checks a trusted single-file GGUF v2/v3 before calling llama.cpp. The bounded parser inspects at most 128 MiB of header and metadata with at most 4096 keys and 65536 declared tensors. It checks duplicate keys, split count, architecture, template, layer and attention geometry and training context (64 through 16777216). The loader still validates tensors. The Granite profile requires the existing Granite 3.3 formatter. Qwen4 uses the existing Qwen family architecture check and native template. Only install vetted weights in a stable trusted directory. Size and modification time checks detect some accidental changes during startup. They cannot authenticate model contents or prevent every path race. No research response, packet or snapshot can select weights.
 
-The service charges the whole file, estimated f16 KV at 2048 positions using the model's attention geometry, and 64 MiB working allowance against both fresh headroom and any total ceiling. Available host RAM is reduced by the governor reserve (larger of 256 MiB or 20 percent of total). Linux also accounts for a finite cgroup-v2 ceiling where visible at the mounted root. A stale or absent RAM sample refuses admission. Pressure checks latch on low or unknown headroom during load and generation with a 250 ms sampling interval and a fresh post-load check. A positive GPU layer request requires the GPU backend and free memory above its reserve before loading and again before publication. No CPU retry. Configured layers cannot attest actual offload. Admission estimates do not limit peak RSS or guarantee survival of an OS OOM kill.
+The service checks fresh RAM headroom and file, KV and working allowances before allocating. See [resource supervision](#resource-supervision-v1) for the selection rules. Admission cannot guarantee survival of a sudden OS or backend allocation failure.
 
 Each reference controller allows one outstanding model child with no queue. Separate controller processes need their own scheduling. The caller measures a monotonic budget from launch and the endpoint checks its own startup deadline. Parent loss, loss of the Linux socket or revocation of the Windows permit stops loading cooperatively, including at tensor progress and before publishing the context. A blocking OS or backend call can outlive this deadline. On a missed deadline close the link and withhold the slot until the original process exits. Never terminate a PID by name, infer retirement from elapsed time or replay the prompt. The sample waits up to one extra second after abandonment. The Linux reaper observes a late exit while the controller remains alive. Windows retains the handle until a later admission can observe exit. Keep an uncertain store isolated for reconciliation.
 
@@ -36,6 +39,28 @@ On Linux, `run_turn.py` exits 4 with one startup JSON object on supervised launc
 ```json
 {"contract":"nanshe.startup/1","phase":"startup","profile":"granite","backend_requested":"cuda","reason":"cuda_unavailable","trigger":"unconfirmed","process_exit":48,"retired":true,"quarantined":false,"receipt":"none"}
 ```
+
+## Resource supervision v1
+
+Probe `nanshe-packet --describe-resources` for `nanshe.resources/1` before passing new options. This separate local probe reports the CPU model build, detected thread count, process RSS, available RAM, CUDA device availability and reported free and total VRAM. Recheck at launch. Never use a probe to grant a session. Old probes, wire negotiation, controller defaults and history formats stay compatible. A client that requires a cap must refuse an older endpoint that cannot enforce it.
+
+For a supervised model the Linux operator can add `--resources`. The launcher passes `--startup-v1 --resources-v1` in this order after the path and before limits. After observed child exit it reads one optional ASCII JSON object of at most 2048 bytes plus a newline on child stdout. See [Windows delivery](Windows.md#local-resource-report). The operator exposes it as `resources` on a confirmed result or startup rejection. Missing or invalid reports give null. The report is private diagnostic data. It never changes a receipt, grants retry permission or enters NSH2, SDP1, conversation context or source evidence.
+
+| Field group | Interpretation |
+| --- | --- |
+| `requested`, `gpu_layers_requested`, `placement` | Local CPU/CUDA request and observed cpu_buffers, cuda_buffers or unavailable. A device buffer cannot prove a kernel ran. Keep the Final backend and telemetry separate. |
+| `samples`, `rss_initial_bytes`, `rss_loaded_bytes`, `rss_after_release_bytes`, `rss_peak_bytes` | Host samples, pre-load, post-load, after worker destruction and OS process high water. The last snapshot precedes process exit. Allocator retention can leave pages resident. |
+| `ram_available_min_bytes`, `commit_free_min_bytes`, `cgroup_high_bytes`, `cgroup_peak_sample_bytes` | Minimum observed available RAM, Windows available commit, Linux visible memory.high and highest sampled memory.current. Linux also bounds RAM by finite memory.max at the mounted cgroup v2 root. Nested limits outside that view may be missing. |
+| `file_bytes`, `tensor_bytes`, `model_buffer_bytes`, `context_buffer_bytes`, `compute_buffer_bytes`, `batch_tokens` | GGUF file size, logical tensor bytes, llama.cpp buffer breakdown and configured batch capacity. These quantities overlap. Never sum them with RSS. |
+| `kv_positions_peak`, `kv_used_estimate_bytes`, `kv_estimate_bytes`, `scratch_estimate_bytes` | Maximum sampled sequence extent, estimated occupied and planned F16 KV bytes from attention geometry, and 64 MiB working allowance. Context allocation can include padding or other state. |
+| `vram_free_before_bytes`, `vram_free_min_bytes`, `vram_total_bytes`, `device_buffer_bytes`, `device_model_bytes`, `vram_estimate_bytes` | Device-reported free/total memory and non-host buffer totals including the model subset. Projection uses the requested fraction of layers times file plus KV, rounded up, plus the working allowance. |
+| `cpu_threads_available_min`, `threads_selected`, `context_requested`, `context_selected`, `context_reduced`, `token_ceiling`, `warning`, `limit` | Detected and selected capacity, applied operator or warning ceiling, latched warning and first hard limit. A null token ceiling delegates to the existing bounded planner. |
+
+All fields are required for a v1 report. Measurements and counts are unsigned integers or null where unavailable. Flags are booleans. Reject duplicate keys, extra fields, oversized reports and unknown labels. See [reference validation](witness.py) and [executable examples](resource_tests.py). Startup reason and Final retain priority over any local `limit`.
+
+Admission reserves the larger of 256 MiB or 20 percent of RAM. When visible, apply the remaining cgroup high allowance and keep 256 MiB of Windows commit free. Choose the largest whole 256-position block within requested, training and memory constraints. For training windows below 256, allocation is padded to 256 and the planner enforces the smaller training limit. Charge the file, selected cache and working allowance. Recheck the optional RAM ceiling against model, context and compute buffers. CPU pins an empty device list and disables KQV and operation offload. A positive GPU request requires the first CUDA registry GPU, a valid memory sample, reserve of the larger of 512 MiB or 25 percent and measured model allocation on that device. Never retry on CPU.
+
+Below 128 MiB remaining headroom, latch a warning. At admission also consider the projected charge and cap the context at 1024. At stage entry cap generation at 64 tokens or the lower explicit limit. Never expand an active window or replay a sampled turn. Check pressure at loader stages, before and after inference, and at tensor, prefill and generation checkpoints with 50 ms sampling throttling. This interval is not a real-time bound on blocking calls. Check CPU prefill cancellation and deadline inside kernel callbacks. A hard withdrawal latches `missing_sample`, `host_reserve`, `commit_reserve`, `cgroup_high`, `rss_ceiling`, `device_reserve`, `buffer_budget` or `allocation`. Otherwise the limit is `none`. A caught allocation failure or pressure stop cannot commit partial output. An interrupted process with uncertain retirement keeps its slot quarantined.
 
 ## Transaction and recovery
 
@@ -55,7 +80,7 @@ Use the [standalone build and first-turn example](README.md#reproduce). With the
 fresh=$(mktemp -d)
 printf recall | python3 -B "$client" "$bin" "$fresh" "$key" "$pin" --fixture --context-file "$store/$key.sdp"
 printf willow | python3 -B "$client" "$bin" "$(mktemp -d)" "$key" new --fixture --scripted --search-open-first
-ctest --test-dir ../packet-build -R '^sdp1\.(vectors|golden|service|lifecycle|controller.model_vccc)$' --output-on-failure
+ctest --test-dir ../packet-build -R '^sdp1\.(vectors|golden|service|resources|lifecycle|controller.model_vccc)$' --output-on-failure
 ```
 
 Expect the first answer to contain the previous fixture reply and the second to return `White willow is Salix alba [1].` with separate source metadata. Research requires a network-enabled build. The fixture uses a scripted hop only. A real model requires an explicit approved page or search gesture. Questions over 200 UTF-8 bytes are refused before acquisition. The existing fetcher, destination checks, TLS policy, DPM1 and DPR1 remain in force.

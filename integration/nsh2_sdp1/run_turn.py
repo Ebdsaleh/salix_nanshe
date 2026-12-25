@@ -37,7 +37,20 @@ def main():
         "--context-file", type=Path, help="acknowledged snapshot for an empty private store"
     )
     parser.add_argument("--scripted", action="store_true", help="fixture research only, no network")
-    for name in ("threads", "tokens", "model-mib", "gpu-layers", "load-ms", "ram-mib"):
+    parser.add_argument(
+        "--resources", action="store_true", help="include local resource measurements in the result"
+    )
+    for name in (
+        "threads",
+        "tokens",
+        "model-mib",
+        "gpu-layers",
+        "load-ms",
+        "ram-mib",
+        "context",
+        "rss-mib",
+        "vram-mib",
+    ):
         parser.add_argument("--" + name)
     online = parser.add_mutually_exclusive_group()
     online.add_argument(
@@ -58,8 +71,15 @@ def main():
         parser.error("invalid conversation key")
     if args.expected != "new" and not re.fullmatch("[0-9a-f]{64}", args.expected):
         parser.error("expected new or a full acknowledged digest")
+    if args.fixture and args.resources:
+        parser.error("resource measurements require a model")
+    if args.vram_mib and args.gpu_layers in (None, "0"):
+        parser.error("VRAM limit requires GPU layers")
     settings = []
     for field, lo, hi in (
+        ("context", 256, 2048),
+        ("rss_mib", 1, 4294967295),
+        ("vram_mib", 1, 4294967295),
         ("threads", 1, 4),
         ("tokens", 1, 2048),
         ("gpu_layers", 0, 128),
@@ -74,6 +94,7 @@ def main():
             (args.fixture and field != "tokens")
             or not re.fullmatch("0|[1-9][0-9]{0,9}", value)
             or not lo <= int(value) <= hi
+            or (field == "context" and int(value) % 256)
         ):
             parser.error("invalid operator limit " + field)
         settings.append("--" + field.replace("_", "-") + "=" + value)
@@ -111,6 +132,7 @@ def main():
             profile=profile,
             settings=settings,
             supervised=True,
+            report=args.resources,
             stop=lambda: click is not None,
             network="offline" if route == "chat" else "scripted" if args.scripted else "online",
         )
@@ -143,6 +165,7 @@ def main():
                     "diagnostic": c.final[32],
                     "source": c.source.decode(),
                     "answer": c.body.decode(),
+                    **({"resources": c.resources} if args.resources else {}),
                     "next_pin": peer.pins.get(c.key, args.expected),
                 }
             )
@@ -161,6 +184,7 @@ def main():
                     "process_exit": failure.process_exit,
                     "retired": failure.process_exit is not None,
                     "quarantined": failure.pending,
+                    **({"resources": c.resources if c else None} if args.resources else {}),
                     "receipt": "none",
                 }
             )

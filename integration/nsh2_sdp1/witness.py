@@ -2,6 +2,7 @@
 
 import ctypes
 import hashlib
+import json
 import os
 import re
 import select
@@ -257,6 +258,80 @@ class StartupFailure(RuntimeError):
         super().__init__(reason)
 
 
+def resource_report(raw):
+    """Fail closed on ambiguous or unexpected local observations. Never a receipt."""
+    raw = raw.removesuffix(b"\n")
+    if not raw or len(raw) > 2048:
+        return None
+    limits = {
+        "none",
+        "missing_sample",
+        "host_reserve",
+        "commit_reserve",
+        "cgroup_high",
+        "rss_ceiling",
+        "device_reserve",
+        "allocation",
+        "buffer_budget",
+    }
+    numeric = {
+        "samples",
+        "cpu_threads_available_min",
+        "threads_selected",
+        "rss_initial_bytes",
+        "rss_loaded_bytes",
+        "rss_after_release_bytes",
+        "rss_peak_bytes",
+        "ram_available_min_bytes",
+        "commit_free_min_bytes",
+        "cgroup_high_bytes",
+        "cgroup_peak_sample_bytes",
+        "file_bytes",
+        "kv_estimate_bytes",
+        "scratch_estimate_bytes",
+        "context_requested",
+        "context_selected",
+        "token_ceiling",
+        "tensor_bytes",
+        "batch_tokens",
+        "model_buffer_bytes",
+        "context_buffer_bytes",
+        "compute_buffer_bytes",
+        "kv_positions_peak",
+        "kv_used_estimate_bytes",
+        "gpu_layers_requested",
+        "device_buffer_bytes",
+        "device_model_bytes",
+        "vram_estimate_bytes",
+        "vram_free_before_bytes",
+        "vram_free_min_bytes",
+        "vram_total_bytes",
+    }
+
+    def unique(pairs):
+        check(len(dict(pairs)) == len(pairs))
+        return dict(pairs)
+
+    try:
+        obj = json.loads(raw.decode("ascii"), object_pairs_hook=unique)
+        check(
+            type(obj) is dict
+            and set(obj)
+            == numeric | {"requested", "placement", "limit", "warning", "context_reduced", "contract"}
+        )
+        check(obj["contract"] == "nanshe.resources/1" and obj["requested"] in ("cpu", "cuda"))
+        check(
+            obj["placement"] in ("cpu_buffers", "cuda_buffers", "unavailable") and obj["limit"] in limits
+        )
+        check(type(obj["warning"]) is bool and type(obj["context_reduced"]) is bool)
+        for k in numeric:
+            n = obj[k]
+            check(n is None or (type(n) is int and 0 <= n < 2**64))
+        return obj
+    except (ValueError, TypeError, RecursionError):
+        return None
+
+
 class ModelSlot:
     """One live model per controller, with no admission queue."""
 
@@ -264,7 +339,7 @@ class ModelSlot:
         self.lock = threading.Lock()
         self.proc = None
 
-    def launch(self, argv, channel):
+    def launch(self, argv, channel, report=False):
         with self.lock:
             if self.proc is not None and self.proc.poll() is None:
                 raise StartupFailure("model_busy")
@@ -273,7 +348,7 @@ class ModelSlot:
                     argv,
                     stdin=channel,
                     start_new_session=True,
-                    stdout=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE if report else subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
             except OSError:
@@ -296,6 +371,7 @@ class Client:
         profile="granite",
         settings=(),
         supervised=False,
+        report=False,
         stop=None,
     ):
         self.test, self.route, self.key = test, route, key
@@ -308,6 +384,8 @@ class Client:
         self.deadline = None
         self.eligible = False
         self.supervised = supervised and not self.fixture
+        check(not report or self.supervised)
+        self.resources = None
         self.stop = stop
         self.waited = False
         self.previous = expected if expected is not None else test.pins.get(key, "new")
@@ -316,6 +394,8 @@ class Client:
             if stop and stop():
                 raise StartupFailure("stop_requested")
             backend.append("--startup-v1")
+            if report:
+                backend.append("--resources-v1")
             ms = next((int(x[10:]) for x in settings if x.startswith("--load-ms=")), 120000)
             check(1 <= ms <= 120000)
             self.deadline = time.monotonic() + ms / 1000
@@ -340,13 +420,25 @@ class Client:
                     argv, stdin=other, start_new_session=True, stderr=subprocess.PIPE
                 )
             else:
-                self.proc = _models.launch(argv, other)
+                self.proc = _models.launch(argv, other, report)
         except BaseException:
             self.s.close()
             raise
         finally:
             other.close()
         self.peer = (self.proc.pid, os.getuid(), os.getgid())
+
+    def collect(self):
+        stream = self.proc.stdout
+        if not stream or stream.closed:
+            return
+        with stream:
+            if self.proc.poll() is not None:
+                try:
+                    os.set_blocking(stream.fileno(), False)
+                    self.resources = resource_report(os.read(stream.fileno(), 2050))
+                except OSError:
+                    pass
 
     def reap_later(self):
         # At most one quarantined model. Keep the same Popen for future admission checks.
@@ -365,6 +457,7 @@ class Client:
                 self.reap_later()
                 return None
             finally:
+                self.collect()
                 if self.proc.stderr:
                     self.proc.stderr.close()
         return self.proc.poll()
@@ -565,8 +658,14 @@ class Client:
             self.s.close()
         self.waited = True
         try:
-            _, err = self.proc.communicate(timeout=10)
+            if self.proc.stdout:
+                self.proc.wait(timeout=10)
+                self.collect()
+                err = None
+            else:
+                _, err = self.proc.communicate(timeout=10)
         except subprocess.TimeoutExpired:
+            self.collect()
             if self.proc.stderr:
                 self.proc.stderr.close()
             self.reap_later()

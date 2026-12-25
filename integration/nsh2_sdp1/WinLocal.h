@@ -91,6 +91,8 @@ class Store {
 
   public:
     explicit Store(const std::string &path, bool create = false);
+    void publishReport(const std::string &data) const;
+    std::string takeReport() const;
     Handle holdStartup() const;
     bool startupHeld() const;
     Bytes load(const std::string &name) const;

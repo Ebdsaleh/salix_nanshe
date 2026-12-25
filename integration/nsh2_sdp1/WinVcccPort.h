@@ -127,6 +127,8 @@ class VcccPort final : public vccc_windows::nsh2::Port {
 
   public:
 #ifndef B03_PROCESS_TEST
+    // Optional local observations become available after child retirement.
+    const std::string &resourceReport() const noexcept { return child.resourceReport(); }
     // Only during launch. After Accepted, use the ticket-bound NSH2 Stop.
     void requestStartupStop() noexcept { startupStop.store(true); }
 #endif

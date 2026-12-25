@@ -42,7 +42,15 @@ namespace nanshe::engine::llama {
     // Optional synchronous load checkpoints. The caller retains ownership until return.
     // No callback is retained by the engine. Returning false vetoes publication.
     enum class LoadPoint { Backend, Device, Weights, Tensor, Vocabulary, Context, Ready };
+    // Instantaneous backend allocation counts, never a process RSS estimate.
+    struct ModelUsage {
+        std::uint64_t tensor_bytes = 0, model = 0, context = 0, compute = 0;
+        std::uint64_t device_model = 0, device_total = 0, free_vram = 0, total_vram = 0;
+        std::uint32_t context_tokens = 0, batch_tokens = 0, kv_positions = 0;
+        bool breakdown = false, device = false;
+    };
     struct LoadObserver {
+        virtual std::uint32_t context_tokens() const noexcept { return 2048; }
         virtual bool proceed(LoadPoint point, std::uint64_t free_bytes = 0,
                              std::uint64_t total_bytes = 0) noexcept = 0;
         virtual ~LoadObserver() = default;
@@ -59,6 +67,9 @@ namespace nanshe::engine::llama {
         std::string last_generation_metrics() const;
         // IEngine Contract
         bool load_model_asset(const std::string& asset_path) override;
+        // Query only on the owning thread, between backend calls.
+        ModelUsage usage() const;
+        static ModelUsage probe_cuda();
         bool load_supervised(const std::string& asset_path, LoadObserver* observer);
         void unload_model_asset() override;
         // Loaded-model identity for residency checks (any thread).

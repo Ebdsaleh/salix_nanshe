@@ -42,6 +42,7 @@ public:
         history_.clear();
         return model_.load_supervised(path, &observer);
     }
+    ModelUsage usage() const { return model_.usage(); }
     std::string backend_diagnostics() const;
     void unload_model_asset() override;
     std::string predict_next_sequence(const std::string& input) override;

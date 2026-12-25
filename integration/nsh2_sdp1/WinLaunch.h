@@ -15,6 +15,7 @@ struct Options {
     std::wstring model;
     ModelPolicy policy{};
     bool supervised = false;
+    bool report = false;
 };
 struct ModelSlot;
 class Child {
@@ -23,7 +24,9 @@ class Child {
     std::unique_ptr<ModelSlot> slot;
     Id startupLimit = 0;
     std::unique_ptr<Link> channel;
-    bool retired = false;
+    bool retired = false, measure = false;
+    std::string metrics;
+    void collect(const Store &store) noexcept;
 
   public:
     explicit Child(const Options &options);
@@ -33,6 +36,7 @@ class Child {
     Link &link();
     void disconnect();
     Bytes retire(Id limit, DWORD expectedExit = 0);
+    const std::string &resourceReport() const noexcept { return metrics; }
     HANDLE process() const { return child.get(); }
 };
 } // namespace interop::win

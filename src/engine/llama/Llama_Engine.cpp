@@ -4,6 +4,9 @@
 #include <core/GenerationTurn.h>
 #include <optional>
 #include <llama.h>
+#ifdef NANSHE_PACKET_MEMORY
+#include <llama-ext.h>
+#endif
 #include <ggml-backend.h>
 // OpenBSD's pre-existing nanshe-d directly compiles this translation unit.
 #ifndef NANSHE_WITH_CUDA
@@ -124,6 +127,7 @@ std::string legacy_text(const EngineTurn& t) {
 struct Llama_Engine::Pimpl {
     llama_model* model = nullptr;
     llama_context* context = nullptr;
+    ggml_backend_dev_t selected[2]{};
     const llama_vocab* vocab = nullptr;
     GpuOffloadPolicy gpu_policy{};
     bool cpu_fallback_used = false;
@@ -202,6 +206,65 @@ bool Llama_Engine::load_model_asset(const std::string& asset_path) {
     return load_supervised(asset_path, nullptr);
 }
 
+namespace {
+ggml_backend_dev_t selected_cuda() {
+    if (!NANSHE_WITH_CUDA || !llama_supports_gpu_offload()) return nullptr;
+    auto reg = ggml_backend_reg_by_name("CUDA");
+    if (!reg || !ggml_backend_reg_dev_count(reg)) return nullptr;
+    auto dev = ggml_backend_reg_dev_get(reg, 0);
+    return dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU ? dev : nullptr;
+}
+}
+ModelUsage Llama_Engine::probe_cuda() {
+    ModelUsage use;
+    ensure_backend();
+    if (auto dev = selected_cuda()) {
+        size_t available = 0, total = 0;
+        ggml_backend_dev_memory(dev, &available, &total);
+        use.device = true;
+        use.free_vram = available;
+        use.total_vram = total;
+    }
+    return use;
+}
+
+ModelUsage Llama_Engine::usage() const {
+    ModelUsage use;
+    if (!pimpl->context || !pimpl->model) return use;
+    use.tensor_bytes = llama_model_size(pimpl->model);
+    use.context_tokens = llama_n_ctx(pimpl->context);
+    use.batch_tokens = llama_n_batch(pimpl->context);
+    if (auto mem = llama_get_memory(pimpl->context)) {
+        const auto last = llama_memory_seq_pos_max(mem, 0);
+        if (last >= 0) use.kv_positions = static_cast<std::uint32_t>(last) + 1u;
+    }
+    auto device = pimpl->selected[0];
+    if (device) {
+        size_t available = 0, total = 0;
+        ggml_backend_dev_memory(device, &available, &total);
+        use.free_vram = available;
+        use.total_vram = total;
+        use.device = true;
+    }
+#ifdef NANSHE_PACKET_MEMORY
+    // Pinned vendor extension. Report the allocated buffers separately from
+    // logical tensor size and occupied sequence positions.
+    for (const auto& entry : llama_get_memory_breakdown(pimpl->context)) {
+        const auto& mb = entry.second;
+        use.model += mb.model;
+        use.context += mb.context;
+        use.compute += mb.compute;
+        if (device && ggml_backend_buft_get_device(entry.first) == device &&
+            !ggml_backend_buft_is_host(entry.first)) {
+            use.device_model += mb.model;
+            use.device_total += mb.total();
+        }
+        use.breakdown = true;
+    }
+#endif
+    return use;
+}
+
 bool Llama_Engine::load_supervised(const std::string& asset_path, LoadObserver* observer) {
     unload_model_asset();
     pimpl->load_status = "invalid_model_path";
@@ -224,6 +287,13 @@ bool Llama_Engine::load_supervised(const std::string& asset_path, LoadObserver* 
     ggml_backend_dev_t gpu = gpu_supported
         ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)
         : nullptr;
+    pimpl->selected[0] = nullptr;
+    if (observer) {
+        // Pin a single real CUDA device. The generic GPU class may contain
+        // non-CUDA backends. An explicit CPU request gets an empty device list.
+        gpu = pimpl->gpu_policy.layers > 0 ? selected_cuda() : nullptr;
+        pimpl->selected[0] = gpu;
+    }
     if (gpu) {
         pimpl->gpu_runtime_available = true;
         const char* device_name = ggml_backend_dev_name(gpu);
@@ -251,6 +321,9 @@ bool Llama_Engine::load_supervised(const std::string& asset_path, LoadObserver* 
         llama_model_params model_params = llama_model_default_params();
         model_params.n_gpu_layers = layers;
         if (observer) {
+            model_params.devices = pimpl->selected;
+            model_params.split_mode = LLAMA_SPLIT_MODE_NONE;
+            model_params.main_gpu = layers ? 0 : -1;
             if (!observer->proceed(LoadPoint::Weights)) return false;
             model_params.progress_callback = [](float, void* opaque) noexcept {
                 return static_cast<LoadObserver*>(opaque)->proceed(LoadPoint::Tensor);
@@ -267,7 +340,12 @@ bool Llama_Engine::load_supervised(const std::string& asset_path, LoadObserver* 
         }
         if (observer && !observer->proceed(LoadPoint::Context)) return false;
         llama_context_params context_params = llama_context_default_params();
-        context_params.n_ctx = ContextTokens;
+        context_params.n_ctx = observer ? observer->context_tokens() : ContextTokens;
+        if (context_params.n_ctx < 256 || context_params.n_ctx > ContextTokens) return false;
+        if (observer && !layers) {
+            context_params.offload_kqv = false;
+            context_params.op_offload = false;
+        }
         context_params.n_batch = BatchTokens;
         context_params.n_ubatch = BatchTokens;
         context_params.n_threads = static_cast<int32_t>(pimpl->threads);
@@ -492,10 +570,10 @@ EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnReq
     // prompt takes 20-26 s to prefill, before the first token boundary. Each 512-token batch
     // is a checkpoint, and llama.cpp's abort callback lets the CPU backend stop inside a batch.
     // The KV state left by an aborted batch is cleared at the start of the next request.
-    auto cancelled = [&]() {
+    auto interrupted = [&](StopReason reason) {
         EngineTurn t;
-        t.result.outcome = TurnOutcome::Cancelled;
-        t.result.stop = StopReason::Cancelled;
+        t.result.outcome = reason == StopReason::Cancelled ? TurnOutcome::Cancelled : TurnOutcome::Failed;
+        t.result.stop = reason;
         t.result.check = StructureCheck::NotRun;
         t.result.intent = request.intent;
         t.result.backend = backend;
@@ -505,21 +583,34 @@ EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnReq
         t.result.plan = describe_plan(plan);
         return record(std::move(t));
     };
+    auto stop = [&]() {
+        if (request.cancel && request.cancel->load()) return StopReason::Cancelled;
+        if (plan.deadline_ms && clock.now_ms() >= plan.deadline_ms) return StopReason::Deadline;
+        if (request.pressure && *request.pressure && (*request.pressure)()) return StopReason::ResourcePressure;
+        return StopReason::None;
+    };
     struct AbortGuard {
         llama_context* ctx;
-        AbortGuard(llama_context* c, const std::atomic<bool>* flag) : ctx(c) {
-            if (flag)
-                llama_set_abort_callback(ctx, [](void* data) { return static_cast<const std::atomic<bool>*>(data)->load(); },
-                                         const_cast<std::atomic<bool>*>(flag));
+        const std::atomic<bool>* cancel;
+        std::uint64_t deadline;
+        AbortGuard(llama_context* c, const std::atomic<bool>* flag, std::uint64_t end)
+            : ctx(c), cancel(flag), deadline(end) {
+            // The kernel callback never allocates, reads files or re-enters the loader.
+            if (flag || end)
+                llama_set_abort_callback(ctx, [](void* data) noexcept {
+                    const auto& g = *static_cast<const AbortGuard*>(data);
+                    return (g.cancel && g.cancel->load()) ||
+                           (g.deadline && SteadyMonoClock{}.now_ms() >= g.deadline);
+                }, this);
         }
         ~AbortGuard() { llama_set_abort_callback(ctx, nullptr, nullptr); }
         AbortGuard(const AbortGuard&) = delete;
         AbortGuard& operator=(const AbortGuard&) = delete;
     };
     {   // the abort callback covers prefill only; generation stops at token boundaries
-        const AbortGuard abort_guard(pimpl->context, request.cancel);
+        const AbortGuard abort_guard(pimpl->context, request.cancel, plan.deadline_ms);
         for (std::size_t offset = 0; offset < tokens.size();) {
-            if (request.cancel && request.cancel->load()) return cancelled();
+            if (auto reason = stop(); reason != StopReason::None) return interrupted(reason);
             const auto take = std::min<std::size_t>(
                 BatchTokens, tokens.size() - offset);
             for (std::size_t i = 0; i < take; ++i) {
@@ -532,8 +623,8 @@ EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnReq
             }
             batch.value.n_tokens = static_cast<int32_t>(take);
             const int32_t decoded = llama_decode(pimpl->context, batch.value);
+            if (auto reason = stop(); reason != StopReason::None) return interrupted(reason);
             if (decoded != 0) {
-                if (request.cancel && request.cancel->load()) return cancelled();   // aborted (2) on request
                 return failed("Error: Cannot decode prompt.");
             }
             offset += take;

@@ -9,6 +9,8 @@
 namespace interop {
 using namespace core;
 void ModelPolicy::validate(bool fixture) const {
+    require(context >= 256 && context <= 2048 && context % 256 == 0 && (!vramMiB || gpuLayers));
+    require(!fixture || (!rssMiB && !vramMiB && context == 2048));
     require(loadMs >= 1 && loadMs <= 120000 && (!fixture || (!ramMiB && loadMs == 120000)));
     require(threads && threads <= 4 && gpuLayers <= 128 && tokens <= PlannerPolicy{}.max_total_tokens);
     require(!fixture || (!qwen && !gpuLayers && !modelMiB && threads == 4));
@@ -16,6 +18,12 @@ void ModelPolicy::validate(bool fixture) const {
 std::vector<std::string> ModelPolicy::arguments(bool fixture) const {
     validate(fixture);
     std::vector<std::string> result;
+    if (context != 2048)
+        result.push_back("--context=" + std::to_string(context));
+    if (rssMiB)
+        result.push_back("--rss-mib=" + std::to_string(rssMiB));
+    if (vramMiB)
+        result.push_back("--vram-mib=" + std::to_string(vramMiB));
     if (ramMiB)
         result.push_back("--ram-mib=" + std::to_string(ramMiB));
     if (loadMs != 120000)
@@ -47,6 +55,12 @@ ModelPolicy options(const std::string &backend, const std::vector<std::string> &
                 std::to_string(n) == arg.substr(equal + 1));
         if (name == "--tokens" && n)
             p.tokens = n;
+        else if (!fixture && name == "--context")
+            p.context = n;
+        else if (!fixture && name == "--rss-mib" && n)
+            p.rssMiB = n;
+        else if (!fixture && name == "--vram-mib" && n)
+            p.vramMiB = n;
         else if (!fixture && name == "--ram-mib" && n)
             p.ramMiB = n;
         else if (!fixture && name == "--load-ms")

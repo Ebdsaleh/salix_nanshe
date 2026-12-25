@@ -62,7 +62,7 @@ struct Startup {
 };
 struct Footprint {
     Id bytes = 0, kv = 0;
-    unsigned training = 0;
+    unsigned training = 0, layers = 0;
     // Conservative working allowance. The runtime may use more.
     static constexpr Id scratch = Id{64} << 20;
     Id reservation() const;

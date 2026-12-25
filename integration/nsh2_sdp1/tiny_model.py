@@ -14,7 +14,7 @@ def string(value):
     return struct.pack("<Q", len(raw)) + raw
 
 
-def write(path, arch, context=2048):
+def write(path, arch, context=2048, *, repeat=False):
     # Standard GPT-2 mapping of byte values to reversible unicode symbols.
     visible = set(range(33, 127)) | set(range(161, 173)) | set(range(174, 256))
     other = iter(range(256, 512))
@@ -95,7 +95,7 @@ def write(path, arch, context=2048):
     output = tensor("output.weight", len(tokens))
     chosen = ord("Z")
     for i in range(len(tokens)):
-        struct.pack_into("<f", weights, embed + 4 * (i * d + int(i == chosen)), 1)
+        struct.pack_into("<f", weights, embed + 4 * (i * d + int(i == chosen and not repeat)), 1)
     struct.pack_into("<f", weights, output + 4 * chosen * d, 1)
     struct.pack_into("<f", weights, output + 4 * (eos * d + 1), 1)
     for name in ("output_norm", "blk.0.attn_norm", "blk.0.ffn_norm"):

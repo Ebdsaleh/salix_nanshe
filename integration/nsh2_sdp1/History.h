@@ -41,6 +41,7 @@ class History {
     History(const std::string &directory, const std::string &conversation, const std::string &expected,
             bool fixture);
 #ifdef _WIN32
+    void resourceReport(const std::string &data) const { dir.publishReport(data); }
     bool startupHeld() const { return dir.startupHeld(); }
 #endif
     bool supplied() const { return !pending.empty(); }
