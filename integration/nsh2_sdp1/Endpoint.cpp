@@ -63,6 +63,9 @@ class Link {
                 peer.pid == parent && peer.uid == getuid() && peer.gid == getgid() && getuid() == geteuid() &&
                 getgid() == getegid());
         alive();
+    }
+    void bootstrap() const {
+        alive();
         // On a socketpair SO_PEERCRED identifies the creator at both ends. Prove
         // the child to the launcher via the kernel credentials on a bootstrap
         // record.
@@ -284,6 +287,17 @@ void serve(const Link &link, Worker &worker, History &history, Turn &turn, const
 } // namespace
 
 int launch(int argc, char **argv) {
+    if (argc == 2 && std::string(argv[1]) == "--describe-startup") {
+        // Legacy service discovery has a closed schema. Keep supervision separate.
+        std::fputs(
+            R"({"contract":"nanshe.startup/1","service":"nanshe.nsh2-sdp1/1","max_load_ms":120000,"slots":1,"exits":{)",
+            stdout);
+        for (auto i = static_cast<unsigned>(Start::Missing); i <= static_cast<unsigned>(Start::Internal); ++i)
+            std::printf("%s\"%u\":\"%s\"", i == static_cast<unsigned>(Start::Missing) ? "" : ",", i,
+                        reason(static_cast<Start>(i)));
+        std::puts("}}");
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--describe-service") {
         // Offline local discovery. The peer must still negotiate the exact Hello.
         std::printf(
@@ -308,11 +322,11 @@ int launch(int argc, char **argv) {
     // No options supplied by packet content. One explicit launch per user
     // gesture.
 #ifdef _WIN32
-    require(argc >= 10 && argc <= 15 && std::string(argv[1]) == "--windows");
+    require(argc >= 10 && argc <= 18 && std::string(argv[1]) == "--windows");
     auto parent = win::launcher(argv[9]);
     constexpr int modelIndex = 10;
 #else
-    require(argc >= 8 && argc <= 13 && std::string(argv[1]) == "--inherited");
+    require(argc >= 8 && argc <= 16 && std::string(argv[1]) == "--inherited");
     constexpr int modelIndex = 8;
 #endif
     Turn turn;
@@ -329,6 +343,9 @@ int launch(int argc, char **argv) {
         require(argc > first);
         turn.model = argv[first++];
     }
+    const bool supervised = !turn.fixture && argc > first && std::string(argv[first]) == "--startup-v1";
+    if (supervised)
+        ++first;
     turn.policy = options(backend, std::vector<std::string>(argv + first, argv + argc));
     turn.online = network == "online";
     turn.scriptedWeb = network == "scripted";
@@ -337,14 +354,41 @@ int launch(int argc, char **argv) {
 #ifndef PACKET_NET
     require(network == "offline");
 #endif
+    turn.startup.deadline = now() + turn.policy.loadMs;
+#ifndef _WIN32
+    Link link;
+    turn.startup.cancelled = [&link] { return link.ready(0); };
+#endif
     History history(argv[2], argv[3], argv[4], turn.fixture);
-    Worker worker(makeEngine(turn, history), 1, maxPrompt);
+#ifdef _WIN32
+    turn.startup.cancelled = [&] {
+        return WaitForSingleObject(parent.get(), 0) != WAIT_TIMEOUT || (supervised && !history.startupHeld());
+    };
+#endif
+    std::unique_ptr<Worker> worker;
+    const auto fault = attempt([&] {
+        auto engine = makeEngine(turn, history);
+        if (!turn.fixture)
+            turn.startup.check();
+        worker = std::make_unique<Worker>(std::move(engine), 1, maxPrompt);
+        if (!turn.fixture)
+            turn.startup.check();
+    });
+    if (fault != Start::Ready) {
+        std::fprintf(stderr, "NANSHE startup/1 profile=%s backend=%s reason=%s\n",
+                     turn.fixture       ? "fixture"
+                     : turn.policy.qwen ? "qwen4"
+                                        : "granite",
+                     turn.policy.gpuLayers ? "cuda" : "cpu", reason(fault));
+        return supervised ? static_cast<int>(fault) : 2;
+    }
+    turn.startup.cancelled = {};
 #ifdef _WIN32
     Link link(std::move(parent), argv[8], true, now() + 5000);
 #else
-    Link link;
+    link.bootstrap();
 #endif
-    serve(link, worker, history, turn, argv[3]);
+    serve(link, *worker, history, turn, argv[3]);
     return 0;
 }
 } // namespace interop

@@ -1,4 +1,7 @@
 #include "WinLaunch.h"
+#include "Startup.h"
+#include <mutex>
+#include <algorithm>
 #include <filesystem>
 
 namespace interop::win {
@@ -35,6 +38,27 @@ std::string fresh() {
 }
 constexpr DWORD rights = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
 } // namespace
+// Serialize only model admission in this controller. A timed-out process
+// retains its reservation until the kernel confirms exit on that very handle.
+struct ModelSlot {
+    static inline std::mutex mutex;
+    static inline Handle pending{nullptr};
+    static inline bool active = false;
+    Handle &process;
+    explicit ModelSlot(Handle &value) : process(value) {
+        std::lock_guard<std::mutex> guard(mutex);
+        if (active || (pending && WaitForSingleObject(pending.get(), 0) != WAIT_OBJECT_0))
+            throw LocalFailure("Nanshe model_busy");
+        pending = Handle{};
+        active = true;
+    }
+    ~ModelSlot() {
+        std::lock_guard<std::mutex> guard(mutex);
+        if (process && WaitForSingleObject(process.get(), 0) != WAIT_OBJECT_0)
+            pending = std::move(process);
+        active = false;
+    }
+};
 Handle launchOne(const std::wstring &exe, std::wstring command, HANDLE inherited) {
     DWORD flags = 0;
     NSH_LOCAL_CHECK(std::filesystem::path(exe).is_absolute() && !command.empty() && command.size() < 32767 &&
@@ -61,6 +85,7 @@ Child::Child(const Options &o) : path(fresh()), name(token()), key(o.key) {
     NSH_LOCAL_CHECK((o.route == "chat" || research) &&
                     (o.network == "offline" ||
                      (research && (o.model.empty() ? o.network == "scripted" : o.network == "online"))));
+    NSH_LOCAL_CHECK(!o.supervised || !o.model.empty());
     const auto settings = o.policy.arguments(o.model.empty());
     auto parent = duplicate(GetCurrentProcess(), rights, true);
     HANDLE inherited = parent.get();
@@ -73,12 +98,30 @@ Child::Child(const Options &o) : path(fresh()), name(token()), key(o.key) {
                wide(name) + L" " + std::to_wstring(reinterpret_cast<uintptr_t>(inherited));
     if (!o.model.empty()) {
         NSH_LOCAL_CHECK(std::filesystem::path(o.model).is_absolute());
+        slot = std::make_unique<ModelSlot>(child);
         cmd += L" " + argument(o.model);
+        if (o.supervised)
+            cmd += L" --startup-v1";
     }
     for (const auto &option : settings)
         cmd += L" " + wide(option);
-    Store(path, true);
-    child = launchOne(o.executable, std::move(cmd), inherited);
+    bool created = false;
+    try {
+        {
+            Store store(path, true);
+            created = true;
+            if (o.supervised)
+                permit = store.holdStartup();
+        }
+        if (o.supervised)
+            startupLimit = now() + o.policy.loadMs;
+        child = launchOne(o.executable, std::move(cmd), inherited);
+    } catch (...) {
+        permit = Handle{};
+        if (created)
+            RemoveDirectoryW(wide(path).c_str());
+        throw;
+    }
 }
 Child::~Child() {
     disconnect();
@@ -87,7 +130,8 @@ Child::~Child() {
     // chance to exit. A timeout or unexpected exit never confirms a receipt.
     if (!retired && child && WaitForSingleObject(child.get(), 1000) == WAIT_OBJECT_0) {
         DWORD code = 0;
-        if (GetExitCodeProcess(child.get(), &code) && code == 2) {
+        if (GetExitCodeProcess(child.get(), &code) &&
+            (code == 2 || (startupLimit && code >= 40 && code <= 61))) {
             try {
                 if (Store(path).load(key + ".sdp").empty())
                     RemoveDirectoryW(wide(path).c_str());
@@ -110,17 +154,36 @@ Child::~Child() {
         RemoveDirectoryW(wide(path).c_str());
     }
 }
-Link &Child::connect(Id limit) {
+Link &Child::connect(Id limit, const std::atomic<bool> *stop) {
     NSH_LOCAL_CHECK(!channel && !retired && !name.empty());
     auto launch = std::exchange(name, {});
-    channel = std::make_unique<Link>(duplicate(child.get(), rights, false), launch, false, limit);
+    if (startupLimit)
+        limit = std::min(limit, startupLimit);
+    try {
+        channel = std::make_unique<Link>(duplicate(child.get(), rights, false), launch, false, limit, stop);
+        permit = Handle{};
+    } catch (...) {
+        if (!startupLimit)
+            throw;
+        permit = Handle{};
+        DWORD code = 0;
+        if (WaitForSingleObject(child.get(), 250) != WAIT_OBJECT_0 || !GetExitCodeProcess(child.get(), &code))
+            throw LocalFailure("Nanshe startup unconfirmed, process quarantined");
+        if (code < 40 || code > 61)
+            throw;
+        throw LocalFailure(std::string("Nanshe startup ") + reason(static_cast<Start>(code)) +
+                           " exit=" + std::to_string(code));
+    }
     return *channel;
 }
 Link &Child::link() {
     NSH_LOCAL_CHECK(channel != nullptr);
     return *channel;
 }
-void Child::disconnect() { channel.reset(); }
+void Child::disconnect() {
+    permit = Handle{};
+    channel.reset();
+}
 Bytes Child::retire(Id limit, DWORD expectedExit) {
     NSH_LOCAL_CHECK(!retired);
     auto t = now();
@@ -139,6 +202,7 @@ Bytes Child::retire(Id limit, DWORD expectedExit) {
     Bytes saved = store.load(key + ".sdp");
     NSH_LOCAL_CHECK(now() < limit);
     retired = true;
+    slot.reset();
     return saved;
 }
 } // namespace interop::win

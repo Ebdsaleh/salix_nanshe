@@ -14,8 +14,28 @@ Use the authenticated [Linux launcher](run_turn.py) or [Windows launcher](WinLau
 | `--threads=N` | Models | 1–4. The governor may lower the default ceiling of four. |
 | `--model-mib=N` | Models | Positive uint32 weight-file allowance in MiB. Omitted means only host admission applies. |
 | `--gpu-layers=N` | Models | 0–128. Default CPU. An unavailable GPU request fails without CPU fallback. |
+| `--ram-mib=N` | Models | Positive uint32 total admission ceiling in MiB. Omission keeps the host headroom test. |
+| `--load-ms=N` | Models | 1–120000. The default is 120000. The handshake and turn retain their own clocks. |
 
-The governor charges the whole weight file against fresh known available RAM after reserve. This excludes unknown future KV and scratch costs and cannot guarantee peak RSS. A cooperative pressure check samples at most every 250 ms during generation and latches a stop on low or unknown memory. Model loading precedes the handshake. Bound start separately and keep the controller responsive.
+## Local startup supervision v1
+
+Use `--describe-startup` separately. Verify `contract=nanshe.startup/1`, matching service ID and the selected profile in `--describe-service`. The latter keeps the original closed v1 schema. Older builds may reject the new probe. Never infer readiness or silently change profiles on probe failure. The existing Hello, mask, SDP1, Final, Ack and context bytes are unchanged.
+
+The Linux operator client selects supervision for model turns. A direct supervising launcher places `--startup-v1` immediately after the trusted model path and before limits. Windows clients opt in through [Options](Windows.md). Never pass the flag with the fixture. Legacy unsupervised endpoints preserve generic exit 2 on startup rejection. Discovery, operator input errors and malformed invocations have no NSH2 result.
+
+The child checks a trusted single-file GGUF v2/v3 before calling llama.cpp. The bounded parser inspects at most 128 MiB of header and metadata with at most 4096 keys and 65536 declared tensors. It checks duplicate keys, split count, architecture, template, layer and attention geometry and training context (64 through 16777216). The loader still validates tensors. The Granite profile requires the existing Granite 3.3 formatter. Qwen4 uses the existing Qwen family architecture check and native template. Only install vetted weights in a stable trusted directory. Size and modification time checks detect some accidental changes during startup. They cannot authenticate model contents or prevent every path race. No research response, packet or snapshot can select weights.
+
+The service charges the whole file, estimated f16 KV at 2048 positions using the model's attention geometry, and 64 MiB working allowance against both fresh headroom and any total ceiling. Available host RAM is reduced by the governor reserve (larger of 256 MiB or 20 percent of total). Linux also accounts for a finite cgroup-v2 ceiling where visible at the mounted root. A stale or absent RAM sample refuses admission. Pressure checks latch on low or unknown headroom during load and generation with a 250 ms sampling interval and a fresh post-load check. A positive GPU layer request requires the GPU backend and free memory above its reserve before loading and again before publication. No CPU retry. Configured layers cannot attest actual offload. Admission estimates do not limit peak RSS or guarantee survival of an OS OOM kill.
+
+Each reference controller allows one outstanding model child with no queue. Separate controller processes need their own scheduling. The caller measures a monotonic budget from launch and the endpoint checks its own startup deadline. Parent loss, loss of the Linux socket or revocation of the Windows permit stops loading cooperatively, including at tensor progress and before publishing the context. A blocking OS or backend call can outlive this deadline. On a missed deadline close the link and withhold the slot until the original process exits. Never terminate a PID by name, infer retirement from elapsed time or replay the prompt. The sample waits up to one extra second after abandonment. The Linux reaper observes a late exit while the controller remains alive. Windows retains the handle until a later admission can observe exit. Keep an uncertain store isolated for reconciliation.
+
+Read the [exit map](service-v1.json) only for a supervised, authenticated launch before Hello. Exits 40–46 cover file and profile admission, 47–53 cover backend and resources, 54–55 report observed cancellation and timeout, and 56–61 cover allocation, loader, context, file change and internal errors. Exit 56 requires a caught allocation exception. A loader that simply returns failure reports its stage. Process loss, malformed bootstrap and unexpected exits cannot establish the cause. A pre-Hello failure creates no ticket, CancelAck, Final, receipt or new pin. A Stop after Accepted must use NSH2.
+
+On Linux, `run_turn.py` exits 4 with one startup JSON object on supervised launch or readiness failure. Read `trigger` for the controller observation, `reason` for a known child reason or local cause, and `process_exit` for the observed code or null. `retired` requires observed exit. `quarantined` means this attempt left a live or unconfirmed process. A busy refusal launched no child. Keep the old pin. Example for an unavailable requested CUDA backend follows.
+
+```json
+{"contract":"nanshe.startup/1","phase":"startup","profile":"granite","backend_requested":"cuda","reason":"cuda_unavailable","trigger":"unconfirmed","process_exit":48,"retired":true,"quarantined":false,"receipt":"none"}
+```
 
 ## Transaction and recovery
 
@@ -35,9 +55,11 @@ Use the [standalone build and first-turn example](README.md#reproduce). With the
 fresh=$(mktemp -d)
 printf recall | python3 -B "$client" "$bin" "$fresh" "$key" "$pin" --fixture --context-file "$store/$key.sdp"
 printf willow | python3 -B "$client" "$bin" "$(mktemp -d)" "$key" new --fixture --scripted --search-open-first
-ctest --test-dir ../packet-build -R '^sdp1\.(vectors|golden|service)$' --output-on-failure
+ctest --test-dir ../packet-build -R '^sdp1\.(vectors|golden|service|lifecycle|controller.model_vccc)$' --output-on-failure
 ```
 
 Expect the first answer to contain the previous fixture reply and the second to return `White willow is Salix alba [1].` with separate source metadata. Research requires a network-enabled build. The fixture uses a scripted hop only. A real model requires an explicit approved page or search gesture. Questions over 200 UTF-8 bytes are refused before acquisition. The existing fetcher, destination checks, TLS policy, DPM1 and DPR1 remain in force.
 
 With llama.cpp enabled, conformance generates small untrained Granite and Qwen2-format files locally and exercises CPU prefill, sampling, EOG, refusal and limited decode. The synthetic answer is `Z`. The Qwen2-format file tests the Qwen4 profile path. Production model quality, GPU execution, live HTTPS and Windows behaviour require their own evidence.
+
+Set `VCCC_CLIENT_ROOT` to a compatible read-only checkout for the optional model pairing test. With llama.cpp enabled, `sdp1.controller.model_vccc` exercises the real non-fixture client journal over the Linux process adapter. Both synthetic profiles complete a turn, withhold a partial answer from history, and complete another turn after restart. The Windows equivalents are `sdp1.windows.startup` and `sdp1.windows.model_vccc`. Run them on Windows for native evidence.

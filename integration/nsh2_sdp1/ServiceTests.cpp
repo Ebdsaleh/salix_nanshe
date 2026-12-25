@@ -1,4 +1,4 @@
-#include "Service.h"
+#include "Startup.h"
 #include <core/GenerationTurn.h>
 #include <iostream>
 
@@ -45,6 +45,37 @@ void serviceTests() {
             pressure.poll(700, roomy));
     std::cout << "PASS weight budget, stale/unknown/low memory, GPU refusal, throttled sticky pressure\n";
 
+    auto device = roomy(10);
+    device.vram_free = 1;
+    require(attempt([&] { reserve(gpu, {100, 200, 2048}, device, 10); }) == Start::DeviceBudget);
+    const auto budget = options("granite", {"--ram-mib=66", "--load-ms=115", "--model-mib=1"});
+    const auto roundtrip = options("granite", budget.arguments(false));
+    require(roundtrip.loadMs == 115 && roundtrip.ramMiB == 66);
+    auto admission = [&](Footprint f, CapSample sample) {
+        return attempt([&] { reserve(budget, f, sample, 10000); });
+    };
+    constexpr Id mb = 1 << 20;
+    require(admission({mb, mb, 2048}, roomy(10000)) == Start::Ready);
+    require(admission({mb + 1, mb, 2048}, roomy(10000)) == Start::Weights);
+    require(admission({mb, mb + 1, 2048}, roomy(10000)) == Start::Reservation);
+    require(admission({mb, UINT64_MAX, 2048}, roomy(10000)) == Start::Reservation);
+    require(admission({mb, mb, 2048}, low(10000)) == Start::Pressure);
+    require(admission({mb, mb, 2048}, {}) == Start::Telemetry);
+    require(admission({mb, mb, 2048}, roomy(7999)) == Start::Telemetry);
+    auto tight = roomy(10000);
+    tight.ram_available = ram_reserve(tight, resources(budget)) + 66 * mb - 1;
+    require(admission({mb, mb, 2048}, tight) == Start::Reservation);
+    require(attempt([] { Startup{0, {}}.check(); }) == Start::Timeout);
+    require(attempt([] { Startup{0, [] { return true; }}.check(); }) == Start::Cancelled);
+    require(attempt([] { throw std::bad_alloc(); }) == Start::Allocation);
+    require(attempt([] { throw 1; }) == Start::Internal);
+    for (const auto &arg :
+         {"--load-ms=0", "--load-ms=120001", "--ram-mib=0", "--ram-mib=0001", "--ram-mib=4294967296"}) {
+        require(attempt([&] { options("granite", {arg}); }) == Start::Internal);
+    }
+    require(attempt([] { options("granite", {"--load-ms=1", "--load-ms=1"}); }) == Start::Internal);
+    std::cout << "PASS startup budget boundaries, headroom, overflow, telemetry, deadline, cancellation, "
+                 "allocation exception and invalid settings\n";
     const std::vector<PairText> prior = {{"old\nline", "old reply"}, {"new", "new reply"}};
     TypedTurnOptions opts;
     unsigned calls = 0;

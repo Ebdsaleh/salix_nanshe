@@ -39,6 +39,14 @@ namespace nanshe::engine::llama {
         nanshe::core::GenerationResult result;
         std::string legacy_error;    // exact historical "Error: ..." text for legacy callers
     };
+    // Optional synchronous load checkpoints. The caller retains ownership until return.
+    // No callback is retained by the engine. Returning false vetoes publication.
+    enum class LoadPoint { Backend, Device, Weights, Tensor, Vocabulary, Context, Ready };
+    struct LoadObserver {
+        virtual bool proceed(LoadPoint point, std::uint64_t free_bytes = 0,
+                             std::uint64_t total_bytes = 0) noexcept = 0;
+        virtual ~LoadObserver() = default;
+    };
     class Llama_Engine : public nanshe::core::IEngine {
     public:
         Llama_Engine();
@@ -51,6 +59,7 @@ namespace nanshe::engine::llama {
         std::string last_generation_metrics() const;
         // IEngine Contract
         bool load_model_asset(const std::string& asset_path) override;
+        bool load_supervised(const std::string& asset_path, LoadObserver* observer);
         void unload_model_asset() override;
         // Loaded-model identity for residency checks (any thread).
         nanshe::core::ModelResidency residency() const noexcept;

@@ -40,13 +40,56 @@ class Tokens final : public ITokenBackend {
     }
     bool decode(std::int32_t, std::uint32_t) override { return true; }
 };
+#ifdef PACKET_LLAMA
+using namespace nanshe::engine::llama;
+class CheckLoad final : public LoadObserver {
+    const Turn &turn;
+    Pressure loading;
+    bool vetoed = false;
+
+  public:
+    Start fault = Start::ModelLoad;
+    explicit CheckLoad(const Turn &t) : turn(t), loading(t.policy) {}
+    bool proceed(LoadPoint point, Id available, Id total) noexcept override {
+        if (vetoed)
+            return false;
+        try {
+            turn.startup.check();
+            if (point == LoadPoint::Backend)
+                fault = turn.policy.gpuLayers ? Start::Cuda : Start::Backend;
+            if (point == LoadPoint::Device || (point == LoadPoint::Ready && turn.policy.gpuLayers)) {
+                CapSample device;
+                device.vram_total = total;
+                demand(total && available <= total && available > gpu_reserve(device, resources(turn.policy)),
+                       Start::DeviceBudget);
+            }
+            if (point == LoadPoint::Weights || point == LoadPoint::Tensor)
+                fault = Start::ModelLoad;
+            if (point == LoadPoint::Vocabulary)
+                fault = Start::Vocab;
+            if (point == LoadPoint::Context)
+                fault = Start::ContextLoad;
+            demand(!loading.poll(SteadyMonoClock{}.now_ms(), capacity), Start::Pressure);
+            return true;
+        } catch (StartupError e) {
+            fault = e.code;
+        } catch (const std::bad_alloc &) {
+            fault = Start::Allocation;
+        } catch (...) {
+            fault = Start::Internal;
+        }
+        vetoed = true;
+        return false;
+    }
+};
+#endif
 class Engine final : public IEngine, public ITypedEngine {
     Turn &turn;
     const History &history;
 #ifdef PACKET_LLAMA
     std::unique_ptr<nanshe::engine::llama::GraniteConversationEngine> model;
     Pressure pressure;
-    std::function<bool()> probe = [this] { return pressure.poll(SteadyMonoClock{}.now_ms()); };
+    std::function<bool()> probe = [this] { return pressure.poll(SteadyMonoClock{}.now_ms(), capacity); };
 #endif
   public:
     Engine(Turn &route, const History &h)
@@ -59,29 +102,31 @@ class Engine final : public IEngine, public ITypedEngine {
     }
     bool load_model_asset(const std::string &path) override {
 #ifdef PACKET_LLAMA
-        using namespace nanshe::engine::llama;
-        const auto file = utf8_path(path);
-        if (!std::filesystem::is_regular_file(file))
-            return false;
-        const auto bytes = std::filesystem::file_size(file);
         const SteadyMonoClock clock;
-        const auto sample = sample_host(clock.now_ms());
-        const auto load = admitWeights(turn.policy, bytes, sample, clock.now_ms());
-        std::fprintf(stderr, "[Nanshe] %s\n", describe_admission(load).c_str());
-        if (!load.admit || static_cast<unsigned>(load.gpu_layers) != turn.policy.gpuLayers)
-            return false;
-        auto profile =
+        const auto file = utf8_path(path);
+        const auto footprint = inspect(file, turn.policy, turn.startup);
+        const auto modified = std::filesystem::last_write_time(file);
+        const auto sample = capacity(clock.now_ms());
+        const auto load = reserve(turn.policy, footprint, sample, clock.now_ms());
+        const auto profile =
             turn.policy.qwen ? ConversationModelProfile::Qwen4 : ConversationModelProfile::Granite33;
-        model =
+        auto pending =
             std::make_unique<GraniteConversationEngine>(profile, GpuOffloadPolicy{load.gpu_layers, false});
-        if (!model->set_thread_count(load.threads) || !model->load_model_asset(path)) {
-            std::fputs("[Nanshe] requested model or backend unavailable, no fallback\n", stderr);
-            return false;
-        }
-        return model->residency().loaded && !probe();
+        demand(pending->set_thread_count(load.threads), Start::Backend);
+        CheckLoad observer(turn);
+        if (!pending->load_supervised(path, observer))
+            throw StartupError{observer.fault};
+        turn.startup.check();
+        demand(pending->residency().loaded, Start::ModelLoad);
+        demand(!probe(), Start::Pressure);
+        demand(std::filesystem::file_size(file) == footprint.bytes &&
+                   std::filesystem::last_write_time(file) == modified,
+               Start::Changed);
+        model = std::move(pending);
+        return true;
 #else
         (void)path;
-        return false;
+        throw StartupError{Start::Backend};
 #endif
     }
     void unload_model_asset() override {

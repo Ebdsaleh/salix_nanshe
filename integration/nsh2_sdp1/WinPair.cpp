@@ -108,6 +108,49 @@ void interrupted(const std::wstring &exe) {
     }
 }
 
+// Feed actual untrained GGUF through the real non-fixture VCCC journal and
+// exchange code. The controller reopens its journal before every new child.
+void modelPair(const std::wstring &exe, const std::wstring &granite, const std::wstring &qwen) {
+    for (bool useQwen : {false, true}) {
+        Memory memory;
+        Options o;
+        o.executable = exe;
+        o.model = useQwen ? qwen : granite;
+        o.policy.qwen = useQwen;
+        o.policy.ramMiB = 65;
+        o.policy.threads = 1;
+        o.supervised = true;
+        o.key = client::conversation_key(useQwen ? "model-q" : "model-g");
+        for (unsigned i = 0; i < 3; ++i) {
+            client::Journal journal(memory, o.key, false);
+            client::View before, after;
+            NSH_LOCAL_CHECK(journal.load(before) && !before.uncertain &&
+                            before.context.size() == (i ? 1u : 0u));
+            o.pin = before.pin;
+            o.policy.tokens = i == 1 ? 1 : 8;
+            VcccPort port(o);
+            client::Status status;
+            auto r = client::exchange(port, journal,
+                                      {i ? "continue" : "hello", client::Research::Offline, "", true}, o.pin,
+                                      status);
+            if (!r.settled)
+                std::cerr << "model exchange failed at " << r.stage << " " << port.failure() << std::endl;
+            NSH_LOCAL_CHECK(r.settled && r.acknowledged && !r.violation && r.final.size() == 80 &&
+                            r.final[3] == 1 && journal.load(after) && !after.uncertain);
+            if (i == 1) {
+                NSH_LOCAL_CHECK(!r.committed && r.outcome == client::Outcome::Partial &&
+                                after.snapshot == before.snapshot && after.pin == before.pin);
+            } else {
+                NSH_LOCAL_CHECK(r.committed && r.outcome == client::Outcome::Completed &&
+                                after.pin != before.pin &&
+                                after.context.size() == before.context.size() + 1 &&
+                                after.chat.messages.back().text == "Z");
+            }
+            std::cout << "PASS model VCCC " << (useQwen ? "qwen4" : "granite") << " step=" << i + 1
+                      << " committed=" << r.committed << std::endl;
+        }
+    }
+}
 void pair(const std::wstring &exe) {
     Memory memory;
     using client::Outcome;
@@ -176,6 +219,11 @@ int main(int argc, char **argv) {
 int wmain(int argc, wchar_t **argv) {
 #endif
     try {
+        if (argc == 5 && std::filesystem::path(argv[2]) == "startup") {
+            modelPair(std::filesystem::path(argv[1]).wstring(), std::filesystem::path(argv[3]).wstring(),
+                      std::filesystem::path(argv[4]).wstring());
+            return 0;
+        }
         NSH_LOCAL_CHECK(argc == 2);
         pair(std::filesystem::path(argv[1]).wstring());
         return 0;

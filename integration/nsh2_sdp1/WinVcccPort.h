@@ -38,6 +38,9 @@ class VcccPort final : public vccc_windows::nsh2::Port {
     Bytes nonce;
     bool cancelConfirmed = false;
 
+#ifndef B03_PROCESS_TEST
+    std::atomic<bool> startupStop{false};
+#endif
     std::string diagnostic;
     // exchange() catches port exceptions. Keep only controlled locations and
     // numeric status, never arbitrary what() text or packet data.
@@ -123,6 +126,10 @@ class VcccPort final : public vccc_windows::nsh2::Port {
     }
 
   public:
+#ifndef B03_PROCESS_TEST
+    // Only during launch. After Accepted, use the ticket-bound NSH2 Stop.
+    void requestStartupStop() noexcept { startupStop.store(true); }
+#endif
     const std::string &failure() const { return diagnostic; }
     explicit VcccPort(const Options &o)
         : child(o), model(!o.model.empty()), context(o.pin != "new"), page(o.route == "page") {}
@@ -132,7 +139,12 @@ class VcccPort final : public vccc_windows::nsh2::Port {
             return 0;
         }
         phase = Phase::Broken;
-        peer = child.connect(now() + (model ? 120000 : 5000)).identity();
+        auto limit = now() + (model ? 120000 : 5000);
+#ifdef B03_PROCESS_TEST
+        peer = child.connect(limit).identity();
+#else
+        peer = child.connect(limit, model ? &startupStop : nullptr).identity();
+#endif
         phase = Phase::Hello;
         return peer;
     } catch (...) {

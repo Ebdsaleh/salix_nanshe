@@ -141,7 +141,7 @@ struct PipeOperation {
     }
 };
 Link::~Link() = default;
-Link::Link(Handle process, const std::string &name, bool endpoint, Id limit)
+Link::Link(Handle process, const std::string &name, bool endpoint, Id limit, const std::atomic<bool> *stop)
     : peer(std::move(process)), pid(GetProcessId(peer.get())) {
     authenticate(peer.get(), pid);
     NSH_LOCAL_CHECK(name.size() == 32 && name.find_first_not_of("0123456789abcdef") == name.npos &&
@@ -159,6 +159,8 @@ Link::Link(Handle process, const std::string &name, bool endpoint, Id limit)
     for (;;) {
         alive();
         remaining(limit);
+        if (stop && stop->load())
+            throw LocalFailure("startup stop requested");
         tx = Handle(CreateFileW(writeName.c_str(), accessMask, 0, nullptr, OPEN_EXISTING,
                                 FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                                 nullptr));
@@ -170,7 +172,17 @@ Link::Link(Handle process, const std::string &name, bool endpoint, Id limit)
     ULONG server = 0, client = 0;
     NSH_LOCAL_CHECK(GetNamedPipeServerProcessId(tx.get(), &server) && server == pid);
     Transfer connect(pipe::Action::Connect, rx.get(), peer.get(), Bytes{});
+    if (stop && stop->load())
+        throw LocalFailure("startup stop requested");
+    if (stop) {
+        while (!connect.poll(std::min<DWORD>(20, remaining(limit)))) {
+            if (stop->load())
+                throw LocalFailure("startup stop requested");
+        }
+    }
     connect.finish(remaining(limit));
+    if (stop && stop->load())
+        throw LocalFailure("startup stop requested");
     NSH_LOCAL_CHECK(GetNamedPipeClientProcessId(rx.get(), &client) && client == pid);
     authenticate(peer.get(), pid);
     remaining(limit);

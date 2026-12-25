@@ -86,7 +86,7 @@ struct Exchange {
         put(b, ticket + wrong, 8);
         link.write(Cancel, 2, input++, b, limit);
     }
-    void terminal(unsigned expected) {
+    void terminal(unsigned expected, unsigned backend = 4) {
         auto f = next();
         if (f.type == Source) {
             NSH_LOCAL_CHECK(f.request == 2 && f.sequence == seq++);
@@ -103,7 +103,7 @@ struct Exchange {
         NSH_LOCAL_CHECK(f.type == Final && f.request == 2 && f.sequence == seq && b.size() == 80 &&
                         b[0] == expected && readLE(b, 40, 8) == ticket && readLE(b, 24, 4) == body.size() &&
                         std::equal(digest.begin(), digest.end(), b.begin() + 48) &&
-                        (expected != 1 || (!body.empty() && b[3] == 4)) &&
+                        (expected != 1 || (!body.empty() && b[3] == backend)) &&
                         (expected != 5 || (b[1] == 8 && b[36] == 1)));
         NSH_LOCAL_CHECK(link.message(limit, 1).empty());
     }
@@ -293,6 +293,47 @@ template <class F> void refused(F fn) {
     NSH_LOCAL_CHECK(failed);
 }
 #ifndef B03_PROCESS_TEST
+// Enabled only in a model-enabled build, with offline generated assets.
+void modelStartup(const std::wstring &granite, const std::wstring &qwen) {
+    auto launch = options();
+    launch.model = granite;
+    launch.supervised = true;
+    launch.policy.threads = 1;
+    launch.policy.ramMiB = 1;
+    {
+        Child under(launch);
+        refused([&] { Child busy(launch); });
+        refused([&] { under.connect(now() + 10000); });
+        NSH_LOCAL_CHECK(under.retire(now() + 5000, 51).empty());
+    }
+    launch.policy.ramMiB = 65;
+    for (bool useQwen : {false, true}) {
+        launch.model = useQwen ? qwen : granite;
+        launch.policy.qwen = useQwen;
+        {
+            Child cancelled(launch);
+            std::atomic<bool> stop{true};
+            refused([&] { cancelled.connect(now() + 10000, &stop); });
+            NSH_LOCAL_CHECK(WaitForSingleObject(cancelled.process(), 10000) == WAIT_OBJECT_0);
+            DWORD code = 0;
+            NSH_LOCAL_CHECK(GetExitCodeProcess(cancelled.process(), &code) && (code == 54 || code == 2));
+            NSH_LOCAL_CHECK(cancelled.retire(now() + 5000, code).empty());
+        }
+        Exchange one(launch);
+        one.prompt("hello");
+        one.terminal(1, 1);
+        auto saved = one.commit();
+        NSH_LOCAL_CHECK(one.body == "Z" && !saved.empty());
+        launch.pin = pin(saved);
+        Exchange two(launch);
+        two.context(saved);
+        two.prompt("again");
+        two.terminal(1, 1);
+        auto next = two.commit();
+        NSH_LOCAL_CHECK(two.body == "Z" && !next.empty() && next != saved && one.cid != two.cid);
+        launch.pin = "new";
+    }
+}
 void peer() {
     // The kernel object and SID must match as well as the numeric PID.
     auto invalid = options();
@@ -342,6 +383,13 @@ void storage() {
     auto full = wide(path + "\\" + file), alias = full + L".alias";
     {
         Store s(path, true);
+        require(!s.startupHeld());
+        {
+            auto permit = s.holdStartup();
+            require(s.startupHeld());
+            refused([&] { s.holdStartup(); });
+        }
+        require(!s.startupHeld());
         refused([&] { Store concurrent(path); });
         refused([&] { s.load("../file"); });
         refused([&] { s.load(first + ".sdp:stream"); });
@@ -429,6 +477,12 @@ int wmain(int argc, wchar_t **argv) {
         NSH_LOCAL_CHECK(argc == 3 || argc == 5);
         executable = argv[1];
         auto group = utf8(argv[2]);
+        if (group == "startup") {
+            NSH_LOCAL_CHECK(argc == 5);
+            modelStartup(argv[3], argv[4]);
+            std::cout << "PASS controller model startup, busy, cancellation, CPU receipt and restart\n";
+            return 0;
+        }
         if (group == "crash-child") {
             NSH_LOCAL_CHECK(argc == 5);
             Handle gate(reinterpret_cast<HANDLE>(std::stoull(argv[4])));

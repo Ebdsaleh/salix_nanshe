@@ -118,6 +118,14 @@
     "model-mib": [
       1,
       4294967295
+    ],
+    "load-ms": [
+      1,
+      120000
+    ],
+    "ram-mib": [
+      1,
+      4294967295
     ]
   },
   "deadlines_ms": {
@@ -131,5 +139,37 @@
     "settlement_from_trigger": 10000,
     "receipt_from_connect": 265000,
     "receipt_from_final": 5000
-  }
+  },
+  "startup": "nanshe.startup/1",
+  "startup_exits": {
+    "40": "file_missing",
+    "41": "file_type",
+    "42": "file_read",
+    "43": "gguf_header",
+    "44": "gguf_metadata",
+    "45": "profile_mismatch",
+    "46": "context_size",
+    "47": "backend_unavailable",
+    "48": "cuda_unavailable",
+    "49": "telemetry_unknown",
+    "50": "weight_budget",
+    "51": "ram_reservation",
+    "52": "memory_pressure",
+    "53": "device_budget",
+    "54": "load_cancelled",
+    "55": "load_deadline",
+    "56": "allocation_failed",
+    "57": "model_load",
+    "58": "vocabulary",
+    "59": "context_load",
+    "60": "asset_changed",
+    "61": "startup_internal"
+  },
+  "startup_controller": [
+    "stop_requested",
+    "controller_deadline",
+    "launch_failed",
+    "model_busy",
+    "unconfirmed"
+  ]
 }

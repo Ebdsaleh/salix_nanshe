@@ -4,7 +4,7 @@
 #if !defined(__linux__) || !defined(B03_PROCESS_TEST) || defined(_WIN32)
 #error Only the standalone Linux contract tests may use this adapter
 #endif
-#include "Wire.h"
+#include "Service.h"
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -30,6 +30,8 @@ inline Id now() {
 }
 struct Options {
     std::wstring executable, model;
+    ModelPolicy policy{};
+    bool supervised = false;
     std::string key, pin = "new", route = "chat", network = "offline";
 };
 struct File {
@@ -105,10 +107,22 @@ class Child {
 
   public:
     explicit Child(const Options &o) : key(o.key) {
-        NSH_LOCAL_CHECK(o.model.empty() && o.network != "online" && key.size() == 32 &&
+        NSH_LOCAL_CHECK(o.network != "online" && key.size() == 32 &&
                         key.find_first_not_of("0123456789abcdef") == key.npos);
         auto exe = std::filesystem::path(o.executable).string();
         auto pin = o.pin == "new" ? o.pin : "supply:" + o.pin;
+        const auto model = std::filesystem::path(o.model).string();
+        std::vector<std::string> backend;
+        if (model.empty()) {
+            require(!o.supervised);
+            backend.emplace_back("fixture");
+        } else {
+            require(o.supervised && std::filesystem::path(model).is_absolute() && o.route == "chat" &&
+                    o.network == "offline");
+            backend = {o.policy.qwen ? "qwen4" : "granite", model, "--startup-v1"};
+            for (const auto &arg : o.policy.arguments(false))
+                backend.push_back(arg);
+        }
         int s[2], yes = 1;
         NSH_LOCAL_CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, s));
         io.socket.fd = s[0];
@@ -119,13 +133,18 @@ class Child {
         char tmp[] = "/tmp/nanshe-b03-XXXXXX";
         NSH_LOCAL_CHECK(mkdtemp(tmp));
         dir = tmp;
+        std::vector<std::string> args = {exe, "--inherited", dir, key, pin, o.route, o.network};
+        args.insert(args.end(), backend.begin(), backend.end());
+        std::vector<char *> argv;
+        for (auto &arg : args)
+            argv.push_back(arg.data());
+        argv.push_back(nullptr);
         io.pid = fork();
         NSH_LOCAL_CHECK(io.pid >= 0);
         if (!io.pid) {
             if (dup2(other.fd, STDIN_FILENO) < 0)
                 _exit(126);
-            execl(exe.c_str(), exe.c_str(), "--inherited", dir.c_str(), key.c_str(), pin.c_str(),
-                  o.route.c_str(), o.network.c_str(), "fixture", static_cast<char *>(nullptr));
+            execv(exe.c_str(), argv.data());
             _exit(127);
         }
         io.held.fd = static_cast<int>(syscall(SYS_pidfd_open, io.pid, 0));

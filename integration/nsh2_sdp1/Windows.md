@@ -7,7 +7,7 @@ Build this directory as a standalone CMake project. The shipping builds and NSH1
 Use WinLaunch.cpp and WinVcccPort.h as the reference for one direct, supervised launch per turn. The client chooses every launch parameter outside the conversation. It must trust the installed executable, launcher, model, route, network consent and history pin. The two processes do not share a model, application state or an NSH1 side channel. They share a local operating system trust boundary. No public listener is installed.
 
 ```text
-nanshe-packet.exe --windows DIRECTORY KEY PREVIOUS ROUTE NETWORK BACKEND LAUNCH_ID PARENT_HANDLE [GGUF] [LIMITS...]
+nanshe-packet.exe --windows DIRECTORY KEY PREVIOUS ROUTE NETWORK BACKEND LAUNCH_ID PARENT_HANDLE [GGUF [--startup-v1]] [LIMITS...]
 ```
 
 * DIRECTORY is an absolute local fixed-drive path without a trailing separator, at most 210 UTF-16 units. Use an empty, fresh, private directory per child. Store(path, true) creates and checks one below an existing private parent. The reference launcher uses the user's local temporary folder. Do not use a junction, shared directory or UNC path.
@@ -15,6 +15,16 @@ nanshe-packet.exe --windows DIRECTORY KEY PREVIOUS ROUTE NETWORK BACKEND LAUNCH_
 * PREVIOUS is new or supply: followed immediately by the trusted 64-hex SHA-256 of the last committed snapshot. The latter requires Context on this connection. A bare pin instead reopens that exact file in an existing store. The supervised adapter always uses fresh destinations.
 * ROUTE is chat, search-open-first or page. NETWORK is offline by default. The controller must pass the explicit word. For a research route only, scripted requires the fixture and online requires a model plus intentional approval of the search and first result or the specific URL. BACKEND is fixture, granite or qwen4. Both model profiles require an absolute GGUF path and NANSHE_ENABLE_LLAMA=ON. See [service v1](Service-v1.md) for optional local limits and build discovery. Load occurs before Hello. No network or model option can be supplied by a packet.
 * PARENT_HANDLE is an inherited real handle to the launcher in unsigned decimal. Duplicate the current-process pseudo-handle with only PROCESS_QUERY_LIMITED_INFORMATION and SYNCHRONIZE. Use CreateProcessW with an absolute application path and a one-entry PROC_THREAD_ATTRIBUTE_HANDLE_LIST. Keep the child process handle through exit. The child clears inheritance, matches the recorded parent PID and checks the live process handle. Each side compares user SID, logon authentication ID and Windows session ID. Do not allow other launches to inherit the temporary handle.
+
+## Supervise model startup
+
+Use the [local startup contract](Service-v1.md#local-startup-supervision-v1) after confirming the dedicated discovery response. Rebuild the adapter with the matching headers. Set `Options::supervised=true` for a trusted model and select `policy.qwen`, `policy.gpuLayers`, `policy.modelMiB`, `policy.ramMiB`, `policy.loadMs`, `policy.threads` and `policy.tokens` locally. Defaults keep the original fixture interface. Existing clients may continue with unsupervised launch and generic startup errors.
+
+The reference Child creates a non-inheritable, owner-only delete-on-close permit named `.startup` in the fresh private directory. The endpoint checks it during loading and refuses missing, linked, reparse or incorrectly protected files. It confers no peer or packet authority. Only the original parent handle is inherited. A live permit does not replace the process identity, pipe DACL or transcript checks.
+
+On a worker thread use `Child::connect(absoluteLimit, &stop)` with a live atomic boolean or use the reference VcccPort. Latch `requestStartupStop()` on that port only while authenticating a model. Keep the object alive until the worker returns. A failure, cancellation or timeout closes the permit. A successful authenticated connection releases it after startup. If Stop crosses readiness, withhold an unsent prompt or use ordinary ticket-bound cancellation after Accepted. No acknowledgement is generated for a startup stop. Read `failure()` on the worker after a rejected exchange. Treat a process still unconfirmed after the 250 ms diagnostic wait as quarantined. Destruction allows another bounded second for cooperative exit. No termination privilege or additional control transport is required.
+
+Model-enabled builds register a synthetic CPU startup witness. With the client checkout they also register the non-fixture journal pairing test. These extra tests are separate from historical model-free acceptance.
 
 ## Bind the live processes before Hello
 

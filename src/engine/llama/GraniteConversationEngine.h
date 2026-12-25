@@ -38,6 +38,10 @@ public:
         ConversationModelProfile profile = ConversationModelProfile::Granite33,
         GpuOffloadPolicy offload = {});
     bool load_model_asset(const std::string& path) override;
+    bool load_supervised(const std::string& path, LoadObserver& observer) {
+        history_.clear();
+        return model_.load_supervised(path, &observer);
+    }
     std::string backend_diagnostics() const;
     void unload_model_asset() override;
     std::string predict_next_sequence(const std::string& input) override;

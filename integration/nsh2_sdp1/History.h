@@ -40,6 +40,9 @@ class History {
   public:
     History(const std::string &directory, const std::string &conversation, const std::string &expected,
             bool fixture);
+#ifdef _WIN32
+    bool startupHeld() const { return dir.startupHeld(); }
+#endif
     bool supplied() const { return !pending.empty(); }
     void receive(const Frame &, Id);
     core::ConversationHistory context() const;

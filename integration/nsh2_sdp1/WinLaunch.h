@@ -14,10 +14,14 @@ struct Options {
     std::string key, pin = "new", route = "chat", network = "offline";
     std::wstring model;
     ModelPolicy policy{};
+    bool supervised = false;
 };
+struct ModelSlot;
 class Child {
     std::string path, name, key;
-    Handle child;
+    Handle child, permit;
+    std::unique_ptr<ModelSlot> slot;
+    Id startupLimit = 0;
     std::unique_ptr<Link> channel;
     bool retired = false;
 
@@ -25,7 +29,7 @@ class Child {
     explicit Child(const Options &options);
     Child(const Child &) = delete;
     ~Child();
-    Link &connect(Id limit);
+    Link &connect(Id limit, const std::atomic<bool> *stop = nullptr);
     Link &link();
     void disconnect();
     Bytes retire(Id limit, DWORD expectedExit = 0);

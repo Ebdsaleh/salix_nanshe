@@ -52,6 +52,26 @@ Store::Store(const std::string &path, bool create) {
     NSH_LOCAL_CHECK(bool(lock));
     inspect(lock.get(), false, true);
 }
+// Only the launching controller owns the startup permit. No extra inherited
+// handle, user content, signalling pipe or access to the parent's address space.
+Handle Store::holdStartup() const {
+    Security sec(false);
+    Handle file(CreateFileW((directory + L".startup").c_str(), GENERIC_READ | DELETE,
+                            FILE_SHARE_READ | FILE_SHARE_DELETE, sec.attributes(), CREATE_NEW,
+                            FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    NSH_LOCAL_CHECK(bool(file));
+    inspect(file.get(), false, true);
+    return file;
+}
+bool Store::startupHeld() const {
+    Handle file(CreateFileW((directory + L".startup").c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                            FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!file)
+        return false;
+    inspect(file.get(), false, true);
+    return true;
+}
 Bytes Store::load(const std::string &name) const {
     auto path = directory + leaf(name);
     Handle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,

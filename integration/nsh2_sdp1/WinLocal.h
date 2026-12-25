@@ -3,6 +3,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <atomic>
 #include <memory>
 #include <utility>
 #include <windows.h>
@@ -67,7 +68,8 @@ class Link {
     void alive() const;
 
   public:
-    Link(Handle process, const std::string &name, bool endpoint, Id limit);
+    Link(Handle process, const std::string &name, bool endpoint, Id limit,
+         const std::atomic<bool> *stop = nullptr);
     ~Link();
     DWORD identity() const {
         alive();
@@ -89,6 +91,8 @@ class Store {
 
   public:
     explicit Store(const std::string &path, bool create = false);
+    Handle holdStartup() const;
+    bool startupHeld() const;
     Bytes load(const std::string &name) const;
     void publish(const std::string &name, Id id, const Bytes &bytes) const;
 };

@@ -10,7 +10,16 @@ import sys
 import time
 from pathlib import Path
 
-from witness import Client, Codec, Tests, check, digest, read_saved, snapshot_rows
+from witness import (
+    Client,
+    Codec,
+    StartupFailure,
+    Tests,
+    check,
+    digest,
+    read_saved,
+    snapshot_rows,
+)
 
 
 def main():
@@ -28,7 +37,7 @@ def main():
         "--context-file", type=Path, help="acknowledged snapshot for an empty private store"
     )
     parser.add_argument("--scripted", action="store_true", help="fixture research only, no network")
-    for name in ("threads", "tokens", "model-mib", "gpu-layers"):
+    for name in ("threads", "tokens", "model-mib", "gpu-layers", "load-ms", "ram-mib"):
         parser.add_argument("--" + name)
     online = parser.add_mutually_exclusive_group()
     online.add_argument(
@@ -54,6 +63,8 @@ def main():
         ("threads", 1, 4),
         ("tokens", 1, 2048),
         ("gpu_layers", 0, 128),
+        ("ram_mib", 1, 4294967295),
+        ("load_ms", 1, 120000),
         ("model_mib", 1, 4294967295),
     ):
         value = getattr(args, field)
@@ -80,16 +91,6 @@ def main():
     url = read(sys.stdin.buffer.readline(1027)) if args.page else ""
     user = read(sys.stdin.buffer.read(1027))
     peer = Tests(args.private_store, str(args.endpoint.absolute()), Codec(args.codec))
-    c = Client(
-        peer,
-        key=args.conversation,
-        route=route,
-        expected=("supply:" if snapshot else "") + args.expected,
-        model=args.granite or args.qwen4,
-        profile="qwen4" if args.qwen4 else "granite",
-        settings=settings,
-        network="offline" if route == "chat" else "scripted" if args.scripted else "online",
-    )
     click = None
 
     def latch(*unused):
@@ -98,7 +99,21 @@ def main():
             click = time.monotonic()
 
     signal.signal(signal.SIGINT, latch)
+    c = None
+    profile = "qwen4" if args.qwen4 else "granite"
     try:
+        c = Client(
+            peer,
+            key=args.conversation,
+            route=route,
+            expected=("supply:" if snapshot else "") + args.expected,
+            model=args.granite or args.qwen4,
+            profile=profile,
+            settings=settings,
+            supervised=True,
+            stop=lambda: click is not None,
+            network="offline" if route == "chat" else "scripted" if args.scripted else "online",
+        )
         c.start()
         if click is not None:
             sys.exit("Stopped before sending a prompt")
@@ -133,14 +148,27 @@ def main():
             )
         )
         return 0 if c.outcome == 1 else 3
+    except StartupFailure as failure:
+        print(
+            json.dumps(
+                {
+                    "contract": "nanshe.startup/1",
+                    "phase": "startup",
+                    "profile": profile,
+                    "backend_requested": "cuda" if int(args.gpu_layers or 0) else "cpu",
+                    "reason": failure.reason,
+                    "trigger": failure.trigger,
+                    "process_exit": failure.process_exit,
+                    "retired": failure.process_exit is not None,
+                    "quarantined": failure.pending,
+                    "receipt": "none",
+                }
+            )
+        )
+        return 4
     finally:
-        c.s.close()
-        if c.proc.poll() is None:
-            try:
-                c.proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                c.proc.kill()
-                c.proc.wait(timeout=5)
+        if c is not None:
+            c.close()
 
 
 if __name__ == "__main__":

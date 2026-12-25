@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -214,6 +215,75 @@ ROUTES = ("chat", "search-open-first", "page")
 PAGE = "https://en.wikipedia.org/wiki/Willow"
 
 
+STARTUP_CODES = dict(
+    enumerate(
+        [
+            "file_missing",
+            "file_type",
+            "file_read",
+            "gguf_header",
+            "gguf_metadata",
+            "profile_mismatch",
+            "context_size",
+            "backend_unavailable",
+            "cuda_unavailable",
+            "telemetry_unknown",
+            "weight_budget",
+            "ram_reservation",
+            "memory_pressure",
+            "device_budget",
+            "load_cancelled",
+            "load_deadline",
+            "allocation_failed",
+            "model_load",
+            "vocabulary",
+            "context_load",
+            "asset_changed",
+            "startup_internal",
+        ],
+        40,
+    )
+)
+
+
+class StartupFailure(RuntimeError):
+    """Pre-Hello only. No ticket, receipt or change to the conversation pin."""
+
+    def __init__(self, reason, process_exit=None, *, pending=False, trigger=None):
+        self.trigger = trigger or reason
+        self.reason = reason
+        self.process_exit = process_exit
+        self.pending = pending
+        super().__init__(reason)
+
+
+class ModelSlot:
+    """One live model per controller, with no admission queue."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.proc = None
+
+    def launch(self, argv, channel):
+        with self.lock:
+            if self.proc is not None and self.proc.poll() is None:
+                raise StartupFailure("model_busy")
+            try:
+                self.proc = subprocess.Popen(
+                    argv,
+                    stdin=channel,
+                    start_new_session=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                raise StartupFailure("launch_failed") from None
+            return self.proc
+
+
+_models = ModelSlot()
+
+
 class Client:
     def __init__(
         self,
@@ -225,6 +295,8 @@ class Client:
         model=None,
         profile="granite",
         settings=(),
+        supervised=False,
+        stop=None,
     ):
         self.test, self.route, self.key = test, route, key
         self.path = test.root / (key + ".sdp")
@@ -235,24 +307,95 @@ class Client:
         self.ticket = None
         self.deadline = None
         self.eligible = False
-        self.s, other = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        for endpoint in (self.s, other):
-            endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-        self.s.settimeout(5 if self.fixture else 120)
-        prev = expected if expected is not None else test.pins.get(key, "new")
-        self.previous = prev
+        self.supervised = supervised and not self.fixture
+        self.stop = stop
+        self.waited = False
+        self.previous = expected if expected is not None else test.pins.get(key, "new")
         backend = ["fixture"] if self.fixture else [profile, model]
-        self.proc = subprocess.Popen(
-            [test.exe, "--inherited", str(test.root), key, prev, route, network, *backend, *settings],
-            stdin=other,
-            start_new_session=True,
-            stderr=subprocess.PIPE if self.fixture else subprocess.DEVNULL,
-        )
-        other.close()
+        if self.supervised:
+            if stop and stop():
+                raise StartupFailure("stop_requested")
+            backend.append("--startup-v1")
+            ms = next((int(x[10:]) for x in settings if x.startswith("--load-ms=")), 120000)
+            check(1 <= ms <= 120000)
+            self.deadline = time.monotonic() + ms / 1000
+        argv = [
+            test.exe,
+            "--inherited",
+            str(test.root),
+            key,
+            self.previous,
+            route,
+            network,
+            *backend,
+            *settings,
+        ]
+        self.s, other = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        try:
+            for endpoint in (self.s, other):
+                endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            self.s.settimeout(5 if self.fixture else 120)
+            if self.fixture:
+                self.proc = subprocess.Popen(
+                    argv, stdin=other, start_new_session=True, stderr=subprocess.PIPE
+                )
+            else:
+                self.proc = _models.launch(argv, other)
+        except BaseException:
+            self.s.close()
+            raise
+        finally:
+            other.close()
         self.peer = (self.proc.pid, os.getuid(), os.getgid())
 
+    def reap_later(self):
+        # At most one quarantined model. Keep the same Popen for future admission checks.
+        try:
+            threading.Thread(target=self.proc.wait, daemon=True).start()
+        except RuntimeError:
+            pass  # The next admission still polls this process.
+
+    def close(self):
+        self.s.close()
+        if not self.waited:
+            self.waited = True
+            try:
+                self.proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                self.reap_later()
+                return None
+            finally:
+                if self.proc.stderr:
+                    self.proc.stderr.close()
+        return self.proc.poll()
+
+    def bootstrap(self):
+        while True:
+            if self.stop and self.stop():
+                return "stop_requested"
+            left = self.deadline - time.monotonic()
+            if left <= 0:
+                return "controller_deadline"
+            if select.select([self.s], [], [], min(0.02, left))[0]:
+                if self.record() != b"\0" or self.proc.poll() is not None:
+                    return "unconfirmed"
+                if self.stop and self.stop():
+                    return "stop_requested"
+                return "controller_deadline" if time.monotonic() >= self.deadline else None
+
     def connect(self):
-        check(self.record() == b"\0" and self.proc.poll() is None)
+        if self.supervised:
+            try:
+                why = self.bootstrap()
+            except (ValueError, OSError):
+                why = "unconfirmed"
+            if why:
+                status = self.close()
+                raise StartupFailure(
+                    STARTUP_CODES.get(status, why), status, pending=status is None, trigger=why
+                )
+        else:
+            check(self.record() == b"\0" and self.proc.poll() is None)
         self.deadline = time.monotonic() + 5
         self.s.settimeout(5)
 
@@ -420,7 +563,14 @@ class Client:
     def finish(self, code=2):
         if self.s:
             self.s.close()
-        _, err = self.proc.communicate(timeout=10)
+        self.waited = True
+        try:
+            _, err = self.proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            if self.proc.stderr:
+                self.proc.stderr.close()
+            self.reap_later()
+            raise
         if self.proc.returncode != code:
             raise RuntimeError(
                 f"endpoint exit {self.proc.returncode}, expected {code}: {str(err)[:250]}"

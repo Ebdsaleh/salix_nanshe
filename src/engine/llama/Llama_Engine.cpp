@@ -199,6 +199,10 @@ std::string Llama_Engine::last_generation_metrics() const {
 }
 
 bool Llama_Engine::load_model_asset(const std::string& asset_path) {
+    return load_supervised(asset_path, nullptr);
+}
+
+bool Llama_Engine::load_supervised(const std::string& asset_path, LoadObserver* observer) {
     unload_model_asset();
     pimpl->load_status = "invalid_model_path";
     pimpl->cpu_fallback_used = false;
@@ -213,6 +217,7 @@ bool Llama_Engine::load_model_asset(const std::string& asset_path) {
     if (asset_path.empty() || !valid_gpu_policy(pimpl->gpu_policy))
         return false;
 
+    if (observer && !observer->proceed(LoadPoint::Backend)) return false;
     const bool gpu_supported = pimpl->cuda_compiled && llama_supports_gpu_offload();
     // An available GPU backend is necessary but NOT evidence of actual
     // offloaded model layers; rely on llama.cpp's native per-layer logs.
@@ -228,27 +233,45 @@ bool Llama_Engine::load_model_asset(const std::string& asset_path) {
     }
     const int requested = pimpl->gpu_policy.layers;
     if (requested > 0 && !pimpl->gpu_runtime_available &&
-        !pimpl->gpu_policy.allow_cpu_fallback) {
+        (observer || !pimpl->gpu_policy.allow_cpu_fallback)) {
         pimpl->load_status = "gpu_backend_unavailable_strict";
         return false;
     }
 
-    const auto try_load = [this, &asset_path](int layers) -> bool {
+    if (observer && requested > 0 && gpu &&
+        !observer->proceed(LoadPoint::Device, pimpl->gpu_free_bytes, pimpl->gpu_total_bytes)) return false;
+
+    // Unwind partial models and contexts, including a veto after context allocation.
+    struct Pending {
+        Llama_Engine& engine;
+        bool published = false;
+        ~Pending() { if (!published) engine.unload_model_asset(); }
+    } pending{*this};
+    const auto try_load = [this, &asset_path, observer](int layers) -> bool {
         llama_model_params model_params = llama_model_default_params();
         model_params.n_gpu_layers = layers;
+        if (observer) {
+            if (!observer->proceed(LoadPoint::Weights)) return false;
+            model_params.progress_callback = [](float, void* opaque) noexcept {
+                return static_cast<LoadObserver*>(opaque)->proceed(LoadPoint::Tensor);
+            };
+            model_params.progress_callback_user_data = observer;
+        }
         pimpl->model = llama_model_load_from_file(asset_path.c_str(), model_params);
         if (!pimpl->model) return false;
+        if (observer && !observer->proceed(LoadPoint::Vocabulary)) return false;
         pimpl->vocab = llama_model_get_vocab(pimpl->model);
         if (!pimpl->vocab) {
             unload_model_asset();
             return false;
         }
+        if (observer && !observer->proceed(LoadPoint::Context)) return false;
         llama_context_params context_params = llama_context_default_params();
         context_params.n_ctx = ContextTokens;
         context_params.n_batch = BatchTokens;
         context_params.n_ubatch = BatchTokens;
         context_params.n_threads = static_cast<int32_t>(pimpl->threads);
-        if (pimpl->threads != 4) context_params.n_threads_batch = static_cast<int32_t>(pimpl->threads);
+        if (observer || pimpl->threads != 4) context_params.n_threads_batch = static_cast<int32_t>(pimpl->threads);
         pimpl->context = llama_init_from_model(pimpl->model, context_params);
         if (!pimpl->context) {
             unload_model_asset();
@@ -266,14 +289,17 @@ bool Llama_Engine::load_model_asset(const std::string& asset_path) {
             ggml_backend_dev_memory(gpu, &pimpl->gpu_free_after_load_bytes,
                                     &total_after);
         }
+        if (observer && !observer->proceed(LoadPoint::Ready, pimpl->gpu_free_after_load_bytes,
+                                           pimpl->gpu_total_bytes)) return false;
         pimpl->cpu_fallback_used = requested > 0 && !attempt_gpu;
         pimpl->load_status = pimpl->cpu_fallback_used
             ? "cpu_fallback_gpu_unavailable" : (attempt_gpu ? "gpu_requested_loaded" : "cpu_loaded");
         pimpl->resident.store(pimpl->model);
         pimpl->load_serial.fetch_add(1);
+        pending.published = true;
         return true;
     }
-    if (attempt_gpu && pimpl->gpu_policy.allow_cpu_fallback && try_load(0)) {
+    if (!observer && attempt_gpu && pimpl->gpu_policy.allow_cpu_fallback && try_load(0)) {
         if (gpu) {
             std::size_t total_after=0;
             ggml_backend_dev_memory(gpu, &pimpl->gpu_free_after_load_bytes,
@@ -283,6 +309,7 @@ bool Llama_Engine::load_model_asset(const std::string& asset_path) {
         pimpl->load_status = "cpu_fallback_after_gpu_load_failure";
         pimpl->resident.store(pimpl->model);
         pimpl->load_serial.fetch_add(1);
+        pending.published = true;
         return true;
     }
     pimpl->load_status = attempt_gpu ? "gpu_model_or_context_load_failed"

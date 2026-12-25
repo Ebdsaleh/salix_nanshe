@@ -9,12 +9,17 @@
 namespace interop {
 using namespace core;
 void ModelPolicy::validate(bool fixture) const {
+    require(loadMs >= 1 && loadMs <= 120000 && (!fixture || (!ramMiB && loadMs == 120000)));
     require(threads && threads <= 4 && gpuLayers <= 128 && tokens <= PlannerPolicy{}.max_total_tokens);
     require(!fixture || (!qwen && !gpuLayers && !modelMiB && threads == 4));
 }
 std::vector<std::string> ModelPolicy::arguments(bool fixture) const {
     validate(fixture);
     std::vector<std::string> result;
+    if (ramMiB)
+        result.push_back("--ram-mib=" + std::to_string(ramMiB));
+    if (loadMs != 120000)
+        result.push_back("--load-ms=" + std::to_string(loadMs));
     if (tokens)
         result.push_back("--tokens=" + std::to_string(tokens));
     if (threads != 4)
@@ -42,6 +47,10 @@ ModelPolicy options(const std::string &backend, const std::vector<std::string> &
                 std::to_string(n) == arg.substr(equal + 1));
         if (name == "--tokens" && n)
             p.tokens = n;
+        else if (!fixture && name == "--ram-mib" && n)
+            p.ramMiB = n;
+        else if (!fixture && name == "--load-ms")
+            p.loadMs = n;
         else if (!fixture && name == "--gpu-layers")
             p.gpuLayers = n;
         else if (!fixture && name == "--threads")
