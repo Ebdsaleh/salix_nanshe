@@ -1,16 +1,20 @@
 """Pinned x64 Developer Command Prompt acceptance. No GUI, weights or online research."""
 
 import argparse
+import contextlib
 import hashlib
 import os
 import re
-import subprocess
 import sys
 import tempfile
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
+from gate_diagnostics import Gate, require
+
+PASS = "PASS paired Windows fixture 11/11. GUI, real model and external HTTPS untested."
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 PEER = (
@@ -43,26 +47,6 @@ TESTS = {"sdp1.vectors", "sdp1.golden"} | {
 }
 
 
-def require(value, message):
-    if not value:
-        raise RuntimeError(message)
-
-
-def run(*args, quiet=False, timeout=300):
-    p = subprocess.run(
-        args,
-        check=False,
-        capture_output=True,
-        timeout=timeout,
-        stdin=subprocess.DEVNULL,
-    )
-    if not quiet or p.returncode:
-        print(">", subprocess.list2cmdline(list(map(str, args))))
-        print((p.stdout + p.stderr).decode("utf-8", errors="replace"), flush=True)
-    require(p.returncode == 0, f"command failed with exit {p.returncode}")
-    return p.stdout
-
-
 def validate(report):
     results = ET.parse(report).findall(".//testcase")
     require(
@@ -77,18 +61,24 @@ def validate(report):
         )
 
 
-def stage(paths, repo, pin, destination):
+def stage(gate, paths, repo, pin, destination):
     # Copy committed blobs only, never execute a VCCC build script or touch its worktree.
     git = ("git", "-C", repo)
     actual = (
-        run(*git, "rev-parse", "--verify", pin + "^{commit}", quiet=True)
+        gate.run(
+            "peer-pin", *git, "rev-parse", "--verify", pin + "^{commit}", quiet=True
+        )
         .decode()
         .strip()
     )
+    gate.begin("verify-peer-pin")
     require(actual == pin, "wrong peer revision")
-    run(*git, "log", "-1", "--format=VCCC %H %T", pin)
+    gate.run("peer-tree", *git, "log", "-1", "--format=VCCC %H %T", pin)
     for name in paths:
-        raw = run(*git, "cat-file", "blob", pin + ":" + name, quiet=True)
+        raw = gate.run(
+            "peer-blob " + name, *git, "cat-file", "blob", pin + ":" + name, quiet=True
+        )
+        gate.begin("stage " + name)
         out = destination / name
         out.parent.mkdir(parents=True, exist_ok=True)
         with out.open("xb") as f:
@@ -96,9 +86,10 @@ def stage(paths, repo, pin, destination):
         print(hashlib.sha256(raw).hexdigest(), name)
 
 
-def build(args, work):
+def build(args, work, gate):
+    gate.begin("platform")
     require(sys.platform == "win32" and sys.maxsize > 2**32, "use x64 Windows Python")
-    gate = (
+    pin = (
         sys.executable,
         "-B",
         ROOT / "scripts/windows/nanshe_source_pin.py",
@@ -106,78 +97,93 @@ def build(args, work):
         ROOT,
         args.nanshe,
     )
-    run(*gate)
-    run("git", "-C", ROOT, "log", "-1", "--format=Nanshe %H %T")
-    try:
-        repo = args.vccc_root
-        if (
-            not (repo / ".git").exists()
-            or subprocess.run(
-                ["git", "-C", repo, "cat-file", "-e", args.vccc + "^{commit}"],
-                capture_output=True,
-                timeout=30,
-                check=False,
-            ).returncode
-        ):
-            require(
-                args.fetch_vccc, "pinned peer absent, pass --vccc-root or --fetch-vccc"
-            )
-            repo = work / "mirror.git"
-            run("git", "init", "--bare", repo)
-            run(
-                "git",
-                "-C",
-                repo,
-                "fetch",
-                "--no-tags",
-                "--depth=1",
-                "https://github.com/Ebdsaleh/VirtualCompanyCommandCentre.git",
-                args.vccc,
-                timeout=600,
-            )
-        run(sys.executable, "-B", HERE / "gate_tests.py", "-v")
-        stage(PEER, repo, args.vccc, work / "peer")
-        out = work / "build"
-        run(
-            "cmake",
-            "-S",
-            HERE,
-            "-B",
-            out,
-            "-G",
-            "Ninja",
-            "-DCMAKE_BUILD_TYPE=Release",
-            "-DCMAKE_C_COMPILER=cl",
-            "-DCMAKE_CXX_COMPILER=cl",
-            "-DB02_ERIDU=ON",
-            "-DNANSHE_ENABLE_NET=ON",
-            "-DNANSHE_ENABLE_LLAMA=OFF",
-            "-DVCCC_CLIENT_ROOT=" + str(work / "peer"),
+    gate.run("source-preflight", *pin)
+    with gate.capture():
+        paired(args, work, gate)
+    gate.run("source-postflight", *pin)
+
+
+def paired(args, work, gate):
+    gate.run("source-tree", "git", "-C", ROOT, "log", "-1", "--format=Nanshe %H %T")
+    repo = args.vccc_root
+    gate.begin("peer-discovery")
+    if (
+        not (repo / ".git").exists()
+        or gate.run(
+            "peer-discovery",
+            "git",
+            "-C",
+            repo,
+            "cat-file",
+            "-e",
+            args.vccc + "^{commit}",
+            quiet=True,
+            timeout=30,
+            probe=True,
         )
-        run("cmake", "--build", out, "--parallel", "4", timeout=1200)
-        for name in (
-            "packet_vectors",
-            "nanshe-packet",
-            "packet_witness",
-            "packet_pair",
-        ):
-            exe = out / (name + ".exe")
-            print(hashlib.sha256(exe.read_bytes()).hexdigest(), exe.name)
-        report = work / "ctest.xml"
-        run(
-            "ctest",
-            "--test-dir",
-            out,
-            "--no-tests=error",
-            "--output-on-failure",
-            "-V",
-            "--output-junit",
-            report,
-            timeout=1200,
+        is None
+    ):
+        require(args.fetch_vccc, "pinned peer absent, pass --vccc-root or --fetch-vccc")
+        repo = work / "mirror.git"
+        gate.run("peer-init", "git", "init", "--bare", repo)
+        gate.run(
+            "peer-fetch",
+            "git",
+            "-C",
+            repo,
+            "fetch",
+            "--no-tags",
+            "--depth=1",
+            "https://github.com/Ebdsaleh/VirtualCompanyCommandCentre.git",
+            args.vccc,
+            timeout=600,
+            quiet=True,
         )
-        validate(report)
-    finally:
-        run(*gate)
+    gate.run("parser-self-tests", sys.executable, "-B", HERE / "gate_tests.py", "-v")
+    stage(gate, PEER, repo, args.vccc, work / "peer")
+    out = work / "build"
+    gate.run(
+        "configure",
+        "cmake",
+        "-S",
+        HERE,
+        "-B",
+        out,
+        "-G",
+        "Ninja",
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_C_COMPILER=cl",
+        "-DCMAKE_CXX_COMPILER=cl",
+        "-DB02_ERIDU=ON",
+        "-DNANSHE_ENABLE_NET=ON",
+        "-DNANSHE_ENABLE_LLAMA=OFF",
+        "-DVCCC_CLIENT_ROOT=" + str(work / "peer"),
+    )
+    gate.run("build", "cmake", "--build", out, "--parallel", "4", timeout=1200)
+    for name in (
+        "packet_vectors",
+        "nanshe-packet",
+        "packet_witness",
+        "packet_pair",
+    ):
+        gate.begin("hash " + name + ".exe")
+        exe = out / (name + ".exe")
+        print(hashlib.sha256(exe.read_bytes()).hexdigest(), exe.name)
+    report = work / "ctest.xml"
+    gate.run(
+        "paired-tests",
+        "ctest",
+        "--test-dir",
+        out,
+        "--no-tests=error",
+        "--output-on-failure",
+        "-V",
+        "--output-junit",
+        report,
+        timeout=1200,
+    )
+    gate.begin("junit-inventory")
+    validate(report)
 
 
 def main():
@@ -201,31 +207,24 @@ def main():
     dest = Path.home() / "Desktop"
     if not dest.is_dir():
         dest = Path.home()
-    import contextlib
-    import uuid
+    return acceptance(args, dest)
 
+
+def acceptance(args, dest):
     archive = dest / f"Nanshe-B02-{args.nanshe[:7]}-{uuid.uuid4().hex[:10]}.zip"
-    status = 1
+    gate = Gate(TESTS)
     with tempfile.TemporaryDirectory(prefix="B02-") as folder:
         work = Path(folder)
         log = work / "gate.txt"
         print("Running the paired Windows gate. Evidence", archive, flush=True)
-        with log.open("x", encoding="utf-8") as f, contextlib.redirect_stdout(f):
+        stream = log.open("x", encoding="utf-8", errors="backslashreplace")
+        with stream as f, contextlib.redirect_stdout(f):
             print("Nanshe", args.nanshe, "VCCC", args.vccc)
-            try:
-                build(args, work)
-                print(
-                    "PASS paired Windows fixture 11/11. GUI, real model and external HTTPS untested."
-                )
-                status = 0
-            except (
-                RuntimeError,
-                OSError,
-                subprocess.SubprocessError,
-                ET.ParseError,
-                ValueError,
-            ) as error:
-                print("RED", error)
+            with gate.capture():
+                build(args, work, gate)
+            if not gate.failures:
+                print(PASS)
+        # The VCCC reader requires exactly gate.txt and (when produced) ctest.xml.
         with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED) as z:
             for path in (log, work / "ctest.xml"):
                 if path.is_file():
@@ -241,8 +240,8 @@ def main():
                 sep="  ",
                 file=f,
             )
-        print(log.read_text(encoding="utf-8").splitlines()[-1])
-    return status
+        print("\n".join(gate.failures) if gate.failures else PASS, flush=True)
+    return int(bool(gate.failures))
 
 
 if __name__ == "__main__":
