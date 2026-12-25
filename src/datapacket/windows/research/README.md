@@ -1,0 +1,33 @@
+# Windows DataPacket research pilot (M01)
+
+Private Windows-owned, model-free text research slice. It is not a shipping command, not a live network client, and not PDF admission.
+
+## What it does
+
+1. Bind one conversation / operation / epoch.
+2. Propose a trimmed query of at most 256 UTF-8 bytes. Show provider, query and next data exposure.
+3. Require one unused operator consent. Consume that consent when search starts.
+4. Search through the existing `ResearchSession` and `IReadingPort` reading lane.
+5. Select a result only by stable index from the current search.
+6. Read the selected URL through the attested DataPacket path.
+7. Verify DPM1 decode, DPR1 bytes and SDP1 content hash. Publish a bounded quoted citation with distinct raw and excerpt SHA-256 values.
+
+Typed outcomes: `offline`, `refusal`, `no-source`, `cancelled`, `citation-ready`. Rejected or held operations produce no citation.
+
+## Build
+
+From a VS2022 x64 Developer Command Prompt with Ninja:
+
+```bat
+cmake -S src/datapacket/windows/research -B <fresh-build> -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake --build <fresh-build> --target nanshe_windows_research_tests --parallel 2
+ctest --test-dir <fresh-build> -R "^nanshe[.]win_research[.]m01_" --no-tests=error --output-on-failure
+```
+
+The standalone CMake adds the repository root as a subdirectory with runtime and llama OFF and `NANSHE_ENABLE_NET=ON`. It does not edit root or test CMake.
+
+## Test adapter
+
+`ResearchPilotTests.cpp` scripts DNS and hop transport in memory through `LiveReadingFetcher::set_factories_for_test`. That seam is test-only. The production composition never calls it. Fixtures under `tests/fixtures/` are inert HTML and JSON.
+
+No live I/O, PDF/file admission, ERIDU run, merge or release is part of M01.

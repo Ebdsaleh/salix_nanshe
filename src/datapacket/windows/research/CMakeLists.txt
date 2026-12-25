@@ -1,0 +1,66 @@
+cmake_minimum_required(VERSION 3.15)
+project(nanshe_windows_research LANGUAGES CXX)
+
+if(NOT WIN32)
+    message(FATAL_ERROR "nanshe_windows_research is a Windows-only pilot")
+endif()
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(NANSHE_BUILD_RUNTIME OFF CACHE BOOL "M01 research pilot keeps runtime OFF" FORCE)
+set(NANSHE_ENABLE_LLAMA OFF CACHE BOOL "M01 research pilot keeps llama OFF" FORCE)
+set(NANSHE_CUDA_BUILD OFF CACHE BOOL "M01 research pilot keeps CUDA OFF" FORCE)
+set(NANSHE_ENABLE_NET ON CACHE BOOL "M01 research pilot needs nanshe_net for scripted LiveReadingFetcher" FORCE)
+set(BUILD_TESTING OFF CACHE BOOL "Root tests stay out of the standalone research build" FORCE)
+
+get_filename_component(NANSHE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
+add_subdirectory("${NANSHE_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/nanshe_root")
+
+if(NOT TARGET nanshe_research OR NOT TARGET salix_datapacket OR NOT TARGET nanshe_net)
+    message(FATAL_ERROR "standalone research build requires nanshe_research, salix_datapacket and nanshe_net")
+endif()
+
+# Existing WinHTTP adapter uses a spelling the Windows SDK does not define.
+# Map it to the SDK name on that imported target only. TLS checks are unchanged.
+# This does not edit portable net source or root CMake.
+target_compile_definitions(nanshe_net PRIVATE
+    WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CN=WINHTTP_CALLBACK_STATUS_FLAG_CERT_CN_INVALID)
+
+add_library(nanshe_windows_research STATIC ResearchPilot.cpp)
+target_include_directories(nanshe_windows_research PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${NANSHE_ROOT}/src")
+target_compile_features(nanshe_windows_research PUBLIC cxx_std_17)
+target_link_libraries(nanshe_windows_research PUBLIC nanshe_research salix_datapacket nanshe_net)
+if(MSVC)
+    target_compile_options(nanshe_windows_research PRIVATE /W4 /WX /utf-8)
+endif()
+
+enable_testing()
+add_executable(nanshe_windows_research_tests
+    ResearchPilotTests.cpp
+    "${NANSHE_ROOT}/src/cli/LiveReadingPort.cpp")
+target_include_directories(nanshe_windows_research_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${NANSHE_ROOT}/src")
+target_compile_definitions(nanshe_windows_research_tests PRIVATE
+    "NANSHE_WIN_RESEARCH_FIXTURES=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures\"")
+target_link_libraries(nanshe_windows_research_tests PRIVATE nanshe_windows_research)
+if(MSVC)
+    target_compile_options(nanshe_windows_research_tests PRIVATE /W4 /WX /utf-8)
+    target_compile_definitions(nanshe_windows_research_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+endif()
+
+set(_m01_cases
+    consent_text
+    offline_no_calls
+    expired_or_wrong_scope
+    selection_bound
+    limits_cancel
+    inject_inert)
+foreach(_case IN LISTS _m01_cases)
+    add_test(NAME "nanshe.win_research.m01_${_case}"
+             COMMAND nanshe_windows_research_tests "${_case}")
+endforeach()
