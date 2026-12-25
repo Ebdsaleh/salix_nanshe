@@ -1,4 +1,4 @@
-# Windows DataPacket research pilot (M01)
+# Windows DataPacket research pilot (M01/M02)
 
 Private Windows-owned, model-free text research slice. It is not a shipping command, not a live network client, and not PDF admission.
 
@@ -31,3 +31,14 @@ The standalone CMake adds the repository root as a subdirectory with runtime and
 `ResearchPilotTests.cpp` scripts DNS and hop transport in memory through `LiveReadingFetcher::set_factories_for_test`. That seam is test-only. The production composition never calls it. Fixtures under `tests/fixtures/` are inert HTML and JSON.
 
 No live I/O, PDF/file admission, ERIDU run, merge or release is part of M01.
+
+## M02 quarantine and scanner admission
+
+`PrivateQuarantine` is the pilot-only `IQuarantineStore`. Shared `WindowsInspection` is not used. Staging is create-only under a caller-provisioned local fixed-volume root. Tokens are opaque. Readback uses the held file identity and exact hash. `InspectionBroker` scans those exact bytes with an injectable scanner. Clean, malicious, error, unavailable, timeout and cancel are typed. A clean scan never admits bytes; admission requires a later exact-hash operator decision.
+
+```bat
+cmake --build <fresh-build> --target nanshe_windows_quarantine_tests --parallel 2
+ctest --test-dir <fresh-build> -R "^nanshe[.]win_research[.]m02_" --no-tests=error --output-on-failure
+```
+
+`FixtureScanner` and the quarantine test seams are test adapters, not shipping inputs. M02 does not parse PDF, run live HTTPS, or grant production admission.

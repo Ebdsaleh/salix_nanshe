@@ -28,12 +28,16 @@ endif()
 target_compile_definitions(nanshe_net PRIVATE
     WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CN=WINHTTP_CALLBACK_STATUS_FLAG_CERT_CN_INVALID)
 
-add_library(nanshe_windows_research STATIC ResearchPilot.cpp)
+add_library(nanshe_windows_research STATIC
+    ResearchPilot.cpp
+    PrivateQuarantine.cpp
+    InspectionBroker.cpp)
 target_include_directories(nanshe_windows_research PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${NANSHE_ROOT}/src")
 target_compile_features(nanshe_windows_research PUBLIC cxx_std_17)
-target_link_libraries(nanshe_windows_research PUBLIC nanshe_research salix_datapacket nanshe_net)
+target_link_libraries(nanshe_windows_research PUBLIC nanshe_research salix_datapacket nanshe_net bcrypt advapi32)
+target_compile_definitions(nanshe_windows_research PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 if(MSVC)
     target_compile_options(nanshe_windows_research PRIVATE /W4 /WX /utf-8)
 endif()
@@ -63,4 +67,29 @@ set(_m01_cases
 foreach(_case IN LISTS _m01_cases)
     add_test(NAME "nanshe.win_research.m01_${_case}"
              COMMAND nanshe_windows_research_tests "${_case}")
+endforeach()
+
+add_executable(nanshe_windows_quarantine_tests QuarantineTests.cpp)
+target_include_directories(nanshe_windows_quarantine_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${NANSHE_ROOT}/src")
+target_compile_definitions(nanshe_windows_quarantine_tests PRIVATE
+    "NANSHE_WIN_RESEARCH_FIXTURES=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures\""
+    WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(nanshe_windows_quarantine_tests PRIVATE nanshe_windows_research)
+if(MSVC)
+    target_compile_options(nanshe_windows_quarantine_tests PRIVATE /W4 /WX /utf-8)
+endif()
+
+set(_m02_cases
+    exact_readback
+    nonregular_refusal
+    collision_no_overwrite
+    identity_mismatch
+    scanner_categories
+    unavailable_holds
+    deadline_cleanup)
+foreach(_case IN LISTS _m02_cases)
+    add_test(NAME "nanshe.win_research.m02_${_case}"
+             COMMAND nanshe_windows_quarantine_tests "${_case}")
 endforeach()
