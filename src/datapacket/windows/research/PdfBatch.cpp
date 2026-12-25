@@ -145,6 +145,7 @@ std::string pdf_batch_status_text(const PdfBatchResult& result) {
         << " acked=" << result.acked
         << " inflight=" << result.inflight
         << " retries=" << result.retries
+        << " receipts=" << result.receipts.size()
         << " origin=" << pdf_failure_origin_name(result.origin)
         << " error=" << pdf_error_name(result.error);
     return out.str();

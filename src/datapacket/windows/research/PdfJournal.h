@@ -39,6 +39,7 @@ public:
                    const std::vector<PdfDocumentReceipt>& receipts,
                    PdfError& error,
                    std::string& detail);
+    bool rebuild(bool& rebuilt, PdfError& error, std::string& detail);
 
 private:
     std::wstring catalog_path() const;

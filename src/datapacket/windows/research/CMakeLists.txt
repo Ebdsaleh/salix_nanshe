@@ -234,7 +234,16 @@ set(_pdfium_closed_cases
     catalog_duplicate
     ack_interrupt
     queue_starvation
-    cancel_ack_boundary)
+    cancel_ack_boundary
+    provenance_bind
+    document_citation
+    incomplete_citation
+    journal_torn
+    catalog_rebuild
+    catalog_cross_replay
+    ack_double
+    cancel_receipt_boundary
+    concurrent_restart)
 if(NOT NANSHE_ENABLE_PDFIUM)
     list(APPEND _pdfium_closed_cases
         opt_in_unlinked_held
@@ -297,7 +306,13 @@ if(NANSHE_ENABLE_PDFIUM)
         real_untrusted_hostile
         real_multibatch_journal
         real_ack_restart
-        real_checkpoint_crash)
+        real_checkpoint_crash
+        real_forged_tool
+        real_forged_url
+        real_forged_developer
+        real_mixed_hostile
+        real_catalog_rebuild
+        real_cancel_receipt)
     foreach(_case IN LISTS _pdfium_real_cases)
         add_test(NAME "nanshe.win_research.pdfium_${_case}"
                  COMMAND nanshe_windows_real_pdf_tests "${_case}")

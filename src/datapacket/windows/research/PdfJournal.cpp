@@ -234,13 +234,25 @@ bool PdfBatchJournal::load(std::vector<PdfDocumentReceipt>& receipts, bool& reco
         return false;
     }
     if (GetFileAttributesW(checkpoint_path().c_str()) == INVALID_FILE_ATTRIBUTES) {
+        bool torn = false;
+        if (!body.empty() && body.back() != '\n') {
+            const auto cut = body.find_last_of('\n');
+            if (cut == std::string::npos) {
+                error = PdfError::JournalCorrupt;
+                detail = "torn journal header rejected";
+                return false;
+            }
+            body.resize(cut + 1);
+            torn = true;
+        }
         if (!parse_journal_body(body, receipts, detail) || !receipts_ordered(receipts, detail)) {
             error = PdfError::JournalCorrupt;
             return false;
         }
-        recovered_uncheckpointed = !receipts.empty();
+        recovered_uncheckpointed = !receipts.empty() || torn;
         error = PdfError::None;
-        detail = recovered_uncheckpointed ? "recovered uncheckpointed receipts" : "";
+        detail = torn ? "repaired torn journal tail"
+                      : (recovered_uncheckpointed ? "recovered uncheckpointed receipts" : "");
         return true;
     }
     std::string checkpoint;
@@ -428,6 +440,59 @@ bool PdfBatchCatalog::record_batch(std::uint32_t batch_seq,
     }
     error = PdfError::None;
     detail.clear();
+    return true;
+}
+
+bool PdfBatchCatalog::rebuild(bool& rebuilt, PdfError& error, std::string& detail) {
+    rebuilt = false;
+    std::vector<std::vector<PdfDocumentReceipt>> journals;
+    for (std::uint32_t seq = 0; seq < 32; ++seq) {
+        const auto dir = directory_ + L"\\batch_" + std::to_wstring(seq);
+        if (GetFileAttributesW(dir.c_str()) == INVALID_FILE_ATTRIBUTES) break;
+        PdfBatchJournal journal(dir);
+        std::vector<PdfDocumentReceipt> receipts;
+        bool recovered = false;
+        if (!journal.load(receipts, recovered, error, detail)) return false;
+        if (receipts.empty()) {
+            error = PdfError::JournalCorrupt;
+            detail = "catalog rebuild found an empty batch journal";
+            return false;
+        }
+        journals.push_back(std::move(receipts));
+    }
+    std::vector<std::vector<PdfDocumentReceipt>> catalog;
+    bool catalog_ok = load(catalog, error, detail);
+    if (catalog_ok && journals.empty()) {
+        error = PdfError::None;
+        detail.clear();
+        return true;
+    }
+    if (catalog_ok && catalog.size() == journals.size()) {
+        bool matched = true;
+        for (std::size_t i = 0; i < journals.size(); ++i) {
+            if (!reconcile(static_cast<std::uint32_t>(i), journals[i], error, detail)) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) {
+            error = PdfError::None;
+            detail.clear();
+            return true;
+        }
+    }
+    if (journals.empty()) {
+        error = PdfError::JournalCorrupt;
+        detail = "catalog rebuild found no batch journals";
+        return false;
+    }
+    DeleteFileW(catalog_path().c_str());
+    for (std::uint32_t i = 0; i < journals.size(); ++i) {
+        if (!record_batch(i, journals[i], error, detail)) return false;
+    }
+    rebuilt = true;
+    error = PdfError::None;
+    detail = "catalog rebuilt from batch journals";
     return true;
 }
 
