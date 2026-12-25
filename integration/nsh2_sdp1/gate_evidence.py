@@ -23,7 +23,9 @@ def manifest(members):
     # The VCCC reader requires exactly gate.txt and ctest.xml on success.
     # A ZIP comment can cover every member without a self-referential digest.
     record = {
-        "format": "Nanshe-B02-evidence-v1",
+        "format": "Nanshe-B03-evidence-v1"
+        if "manifest.json" in members
+        else "Nanshe-B02-evidence-v1",
         "files": {
             name: {"bytes": len(data), "sha256": sha(data)}
             for name, data in members.items()
@@ -124,14 +126,16 @@ def retain(dest, prefix, transcript, report, gate):
     )
 
 
-def retain_bundle(dest, prefix, gate, contents, *, family="Nanshe-B02"):
+def retain_bundle(
+    dest, prefix, gate, contents, *, family="Nanshe-B02", retry_in_place=False
+):
     """Retry storage only. A delivery failure invalidates PASS, never the first RED."""
-    for attempt in range(2):
+    for attempt in range(3 if retry_in_place and dest is not None else 2):
         with gate.capture():
             gate.begin("evidence-directory", "select local evidence directory")
-            if attempt == 0 and dest is not None:
+            if dest is not None and (attempt == 0 or (retry_in_place and attempt == 1)):
                 folder = dest.absolute()
-            elif dest is not None and dest.name == "Desktop":
+            elif not retry_in_place and dest is not None and dest.name == "Desktop":
                 folder = dest.absolute().parent
             else:
                 folder = Path(tempfile.mkdtemp(prefix="Nanshe-evidence-")).absolute()
@@ -147,7 +151,10 @@ def retain_bundle(dest, prefix, gate, contents, *, family="Nanshe-B02"):
         gate.begin("recovery-directory", "retain unbundled diagnostics")
         folder = Path(tempfile.mkdtemp(prefix="Nanshe-recovery-")).absolute()
         members = contents()
-        for name, data in {**members, "manifest.json": manifest(members)}.items():
+        index_name = (
+            "archive-index.json" if "manifest.json" in members else "manifest.json"
+        )
+        for name, data in {**members, index_name: manifest(members)}.items():
             (folder / name).parent.mkdir(parents=True, exist_ok=True)
             with (folder / name).open("xb") as f:
                 f.write(data)

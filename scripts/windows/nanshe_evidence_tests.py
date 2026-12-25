@@ -88,6 +88,10 @@ def trace(root, script, args, env):
             out += line[5:].replace("^", "") + "\n"
         elif line.startswith("exit /b "):
             return int(line[8:]), out
+        elif m := re.fullmatch(r'cmake -P "([^"]+/b03_setup[.]cmake)"', line):
+            child = subprocess.run(["cmake", "-P", m[1]], cwd=root, env=env, capture_output=True, timeout=60, check=False)
+            env["ERRORLEVEL"] = str(child.returncode)
+            out += (child.stdout + child.stderr).decode("utf-8", "replace")
         elif m := re.fullmatch(r'python -I -B "([^"]+)"', line):
             child = subprocess.run(
                 ["python", "-I", "-B", m[1]],

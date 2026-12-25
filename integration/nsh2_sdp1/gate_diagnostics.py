@@ -71,7 +71,13 @@ def display(arg):
     if isinstance(arg, Path):
         return (
             arg.name
-            if arg.name in ("gate_tests.py", "nanshe_source_pin.py")
+            if arg.name
+            in (
+                "gate_tests.py",
+                "nanshe_source_pin.py",
+                "vccc_b02_pair.exe",
+                "vccc_windows_nsh2_panel_tests.exe",
+            )
             else "<path>"
         )
     if s in ("--format=Nanshe %H %T", "--format=VCCC %H %T"):
@@ -80,6 +86,9 @@ def display(arg):
         return "--format=<source-and-tree>"
     if s.startswith("https://"):
         return "<remote>"
+    for key in ("B02_ROOT", "B02_PIN", "VCCC_IMGUI_DIR", "Python3_EXECUTABLE"):
+        if s.startswith("-D" + key + "="):
+            return "-D" + key + "=<verified>"
     if s.startswith("-DVCCC_CLIENT_ROOT="):
         return "-DVCCC_CLIENT_ROOT=<peer>"
     if re.fullmatch(r"[a-f0-9]{40}:.+", s):
@@ -119,6 +128,31 @@ def display(arg):
         "-DNANSHE_ENABLE_LLAMA=OFF",
         "--build",
         "--parallel",
+        "--target",
+        "windows_b02_gate",
+        "packet_pair",
+        "packet_vectors",
+        "packet_witness",
+        "-j",
+        "1",
+        "-I",
+        "status",
+        "--porcelain=v1",
+        "-uall",
+        "--ignore-submodules=none",
+        "ls-tree",
+        "-rz",
+        "HEAD",
+        "--template=",
+        "-q",
+        "checkout-index",
+        "--all",
+        "read-tree",
+        "update-ref",
+        "--no-deref",
+        "--path-format=absolute",
+        "--git-path",
+        "objects",
         "4",
         "--test-dir",
         "--no-tests=error",
@@ -139,6 +173,8 @@ def advice(stage):
         "configure": "The x64 MSVC and Ninja build could not be configured.",
         "build": "Compilation or linking failed. The compiler transcript is retained.",
         "paired-tests": "The paired test run failed. The CTest output is retained.",
+        "panel": "Seven launches through the paired ImGui controller did not complete.",
+        "inspector": "Stored citation and session isolation checks did not complete.",
         "junit-inventory": "The 11 required tests were not all confirmed.",
         "archive-create": "The ZIP could not be written.",
         "archive-verify": "The ZIP contents did not verify.",

@@ -6,6 +6,7 @@ if not defined NANSHE_SCRIPT_DIR set "NANSHE_SCRIPT_DIR=%~dp0"
 set "NANSHE_ACTION=%~1"
 if "%NANSHE_ACTION%"=="" goto :help
 if /I "%NANSHE_ACTION%"=="help" goto :help
+if /I "%NANSHE_ACTION%"=="qualify-b03" goto :qualify_b03
 if /I "%NANSHE_ACTION%"=="evidence" goto :collect_evidence
 call "%NANSHE_SCRIPT_DIR%prepare-nanshe.bat"
 if errorlevel 1 exit /b 2
@@ -66,6 +67,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
 
 :help
  echo Salix Nanshe - ERIDU native Windows workflow
+ echo   nanshe.bat qualify-b03 DRIVER_SHA  Isolated B03 Windows fixture. No pull or model.
  echo   nanshe.bat evidence [commit-SHA]  Collect local evidence without running tests or sync
  echo   Default: last locally fetched origin/test. A unique short SHA is accepted.
  echo   Shows the ZIP attachment path. No fetch, checkout, model load or upload.
@@ -115,6 +117,26 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo Optional: NANSHE_CONFIG=Release, NANSHE_CUDA=ON, NANSHE_BUILD, NANSHE_LOG_DIR.
  exit /b 0
 :help_error
+ exit /b 2
+
+:qualify_b03
+ rem Explicit local candidate, never production acceptance or implicit model sync.
+ set "NANSHE_B03_DRIVER=%~dp0..\..\integration\nsh2_sdp1\qualify_b03.py"
+ if not exist "%NANSHE_B03_DRIVER%" goto :b03_missing
+ set "NANSHE_B03_PIN=%~2"
+ if not "%~3"=="" set "NANSHE_B03_PIN=invalid-extra-argument"
+ set "ERRORLEVEL="
+ set "PYTHON_MANAGER_AUTOMATIC_INSTALL=false"
+ set "PYLAUNCHER_ALLOW_INSTALL="
+ python -I -B "%NANSHE_B03_DRIVER%"
+ set "NANSHE_B03_RC=%ERRORLEVEL%"
+ if "%NANSHE_B03_RC%"=="9009" goto :b03_missing
+ exit /b %NANSHE_B03_RC%
+
+:b03_missing
+ echo [NANSHE] BLOCKED stage=launcher - local Python 3 or B03 driver unavailable. No tests started.
+ cmake -P "%~dp0b03_setup.cmake"
+ if not "%ERRORLEVEL%"=="0" echo [NANSHE] RED stage=bootstrap-delivery - no verified Desktop archive.
  exit /b 2
 
 :collect_evidence
