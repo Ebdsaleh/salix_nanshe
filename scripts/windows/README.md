@@ -2,6 +2,36 @@
 
 These source-controlled launchers establish the familiar Salix-style ERIDU workflow. Native ERIDU evidence at `3a061d3` confirms CMake configure and **28/28 core/framing/named-pipe CTests PASSED** at `44de664`. The owner supplied genuine 31/31 CTest GREEN at `2072eb4`, including actual DEV server/client process execution. The current candidate separately builds llama.cpp for a CPU-only GGUF probe; it has no native evidence yet. Nanshe is **not yet a Windows inference daemon**.
 
+## Collect local evidence
+
+From the Nanshe repository root, the shortcut forwards to the existing `scripts\windows\nanshe.bat`. No installation or preparer is needed. This interface requires local Python 3.9+ on PATH as `python` and Git. A missing interpreter or collector blocks startup before a ZIP can be created.
+
+```bat
+nanshe.bat evidence
+```
+
+The final block gives the result and two absolute paths. To share evidence privately, choose **+ → Add files** in the developer conversation and paste the **ZIP** path into File name. The checksum stays beside the ZIP. Nothing is uploaded automatically. No extraction, extra command or test rerun is needed.
+
+**What it checks**
+
+- The default is the last locally fetched `origin/test`. Its full commit and tree are printed alongside HEAD. Freshness on GitHub is unknown. `nanshe.bat evidence <commit-SHA>` selects a unique 4–40 digit hexadecimal commit on that local history. Either selection must match the clean checkout before and after collection.
+- The pinned VCCC commit and tree come from the selected Git blob for `scripts/windows/b02_pairing.json`. The sibling `VirtualCompanyCommandCentre` checkout or local `VCCC_ROOT` must contain those objects. This checks availability without selecting or executing the VCCC working copy.
+- The collector records tool versions and the presence of configured GGUF files, without reading weights. It searches the configured archive directory, Desktop and home for the original B02 failure and the most recent matching B02 record. It retains sanitized transcripts and available CTest XML. A saved exit code alone cannot identify the failed command.
+- Up to 32 recent named build inputs are considered under those locations and the existing `NANSHE_LOG_DIR` run and archive folders. A stable Desktop ZIP is a fallback when no named inputs exist. The latest standalone CTest log and discovery pair have unknown source identity. An input is bounded to 32 MiB and 128 members. No ZIP is extracted. Private replay and checkpoint files are excluded. Keep all diagnostics private even after redaction.
+- A new `sync-model` run records its command marker in its own checksummed logs. An older CTest build without that marker is labelled legacy history. Incomplete runs, missing companions and unverified history cannot establish acceptance. The collector never calls sync, changes Git refs, builds, downloads, starts a model, opens a pipe, or runs acceptance.
+
+**How to read the result**
+
+| Collection result | Meaning |
+|---|---|
+| PASS (0) | Collection completed and the new ZIP and companion verified. Endpoint and model tests remain NOT RUN. |
+| BLOCKED (2) | A prerequisite, source check or input is unavailable. The summary identifies the stage. Available diagnostics are still packaged after startup. |
+| RED (1, or 130 for interruption) | A collection stage, integrity check, matching saved run or delivery attempt failed. A storage retry never turns RED into PASS. |
+
+New files are named `Nanshe-Collection-<short>-<nonce>.zip` and `.zip.sha256` in the existing local `NANSHE_ARCHIVE_DIR` or Desktop, with home as fallback if Desktop is absent. The shared B02 writer checks every member, CRC, size, SHA-256, ZIP-comment manifest and companion on disk. If storage fails it retries locally and reports the exact path, or preserves unbundled diagnostics in a fresh temporary directory if possible. Collection ZIPs have no authority to admit a VCCC build. The original B02 native RED remains open. The experimental 0x30 capability remains held.
+
+`nanshe.bat help` shows the interface. Developers run `python -B scripts\windows\nanshe_evidence_tests.py -v` with Git and CMake 3.21+ in a disposable test environment. On Windows this suite runs both shipped launchers through cmd.exe. Other hosts interpret only the reached batch instructions, reject unknown commands and run the real Python collector. That fallback cannot certify Windows execution.
+
 ## Commands
 
 Run in a **Visual Studio 2022 x64 Developer Command Prompt**, preferably from the `salix_nanshe` checkout:

@@ -74,16 +74,16 @@ def write_new(path, data, rollback):
         os.fsync(f.fileno())
 
 
-def write_pair(folder, prefix, members, gate, compression):
+def write_pair(folder, prefix, members, gate, compression, *, family="Nanshe-B02"):
     gate.begin("archive-create", "write evidence ZIP")
     data = pack(members, compression)
-    if not gate.failures:
+    if family == "Nanshe-B02" and not gate.failures:
         require(
             len(data) < 16 << 20 and sum(map(len, members.values())) <= 32 << 20,
             "VCCC evidence size limit exceeded, complete RED logs retained",
         )
     for _ in range(4):
-        archive = folder / f"Nanshe-B02-{prefix}-{uuid.uuid4().hex[:10]}.zip"
+        archive = folder / f"{family}-{prefix}-{uuid.uuid4().hex[:10]}.zip"
         side = archive.with_suffix(".zip.sha256")
         if os.path.lexists(archive) or os.path.lexists(side):
             continue
@@ -119,6 +119,12 @@ def log_members(transcript, report, gate):
 
 
 def retain(dest, prefix, transcript, report, gate):
+    return retain_bundle(
+        dest, prefix, gate, lambda: log_members(transcript, report, gate)
+    )
+
+
+def retain_bundle(dest, prefix, gate, contents, *, family="Nanshe-B02"):
     """Retry storage only. A delivery failure invalidates PASS, never the first RED."""
     for attempt in range(2):
         with gate.capture():
@@ -130,16 +136,19 @@ def retain(dest, prefix, transcript, report, gate):
             else:
                 folder = Path(tempfile.mkdtemp(prefix="Nanshe-evidence-")).absolute()
             compression = zipfile.ZIP_STORED if attempt else zipfile.ZIP_DEFLATED
-            members = log_members(transcript, report, gate)
-            return write_pair(folder, prefix, members, gate, compression), None
+            members = contents()
+            return write_pair(
+                folder, prefix, members, gate, compression, family=family
+            ), None
 
     # No valid pair was possible. Retain the sanitized diagnostics independently
     # of the build directory. Do not advertise a partial archive for attachment.
     with gate.capture():
         gate.begin("recovery-directory", "retain unbundled diagnostics")
         folder = Path(tempfile.mkdtemp(prefix="Nanshe-recovery-")).absolute()
-        members = log_members(transcript, report, gate)
+        members = contents()
         for name, data in {**members, "manifest.json": manifest(members)}.items():
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
             with (folder / name).open("xb") as f:
                 f.write(data)
             require((folder / name).read_bytes() == data, "recovery readback failed")

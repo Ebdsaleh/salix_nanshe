@@ -6,6 +6,7 @@ if not defined NANSHE_SCRIPT_DIR set "NANSHE_SCRIPT_DIR=%~dp0"
 set "NANSHE_ACTION=%~1"
 if "%NANSHE_ACTION%"=="" goto :help
 if /I "%NANSHE_ACTION%"=="help" goto :help
+if /I "%NANSHE_ACTION%"=="evidence" goto :collect_evidence
 call "%NANSHE_SCRIPT_DIR%prepare-nanshe.bat"
 if errorlevel 1 exit /b 2
 if /I "%NANSHE_ACTION%"=="status" goto :status
@@ -65,6 +66,10 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
 
 :help
  echo Salix Nanshe - ERIDU native Windows workflow
+ echo   nanshe.bat evidence [commit-SHA]  Collect local evidence without running tests or sync
+ echo   Default: last locally fetched origin/test. A unique short SHA is accepted.
+ echo   Shows the ZIP attachment path. No fetch, checkout, model load or upload.
+ echo   nanshe.bat help
  echo Usage: nanshe.bat ^<status^|doctor^|pull^|configure^|build^|tests^|full^|demo^|client^|run^|coverage^>
  echo   status     Repository SHA, branch and working-tree status (read-only)
  echo   doctor     Windows compiler, Ninja, CMake and CTest preflight
@@ -110,6 +115,27 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  echo Optional: NANSHE_CONFIG=Release, NANSHE_CUDA=ON, NANSHE_BUILD, NANSHE_LOG_DIR.
  exit /b 0
 :help_error
+ exit /b 2
+
+:collect_evidence
+ rem Direct dispatch before prepare. Never call sync-model or the native acceptance driver.
+ set "NANSHE_COLLECTOR=%~dp0nanshe_evidence.py"
+ if not exist "%NANSHE_COLLECTOR%" if defined NANSHE_ROOT set "NANSHE_COLLECTOR=%NANSHE_ROOT%\scripts\windows\nanshe_evidence.py"
+ if not exist "%NANSHE_COLLECTOR%" set "NANSHE_COLLECTOR=%CD%\scripts\windows\nanshe_evidence.py"
+ if not exist "%NANSHE_COLLECTOR%" set "NANSHE_COLLECTOR=%USERPROFILE%\repos\CPP\salix_nanshe\scripts\windows\nanshe_evidence.py"
+ if not exist "%NANSHE_COLLECTOR%" goto :evidence_missing
+ set "NANSHE_EVIDENCE_REV=%~2"
+ if not "%~3"=="" set "NANSHE_EVIDENCE_REV=invalid-extra-argument"
+ set "ERRORLEVEL="
+ set "PYTHON_MANAGER_AUTOMATIC_INSTALL=false"
+ set "PYLAUNCHER_ALLOW_INSTALL="
+ python -I -B "%NANSHE_COLLECTOR%"
+ set "NANSHE_COLLECT_RC=%ERRORLEVEL%"
+ if "%NANSHE_COLLECT_RC%"=="9009" goto :evidence_missing
+ exit /b %NANSHE_COLLECT_RC%
+
+:evidence_missing
+ echo [NANSHE] BLOCKED stage=launcher - local Python 3 or evidence collector unavailable. No ZIP created.
  exit /b 2
 
 :status
@@ -192,6 +218,8 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
 :sync_model
  rem Every sync-model invocation gets its own immutable evidence run folder.
  call :begin_evidence
+ if errorlevel 1 exit /b 3
+ >"%NANSHE_EVIDENCE_DIR%\sync_model_provenance.txt" echo command=sync-model
  if errorlevel 1 exit /b 3
  echo [NANSHE] Evidence run: %NANSHE_RUN_ID%
  echo [NANSHE] Capturing build and CTests; full transcript prints at completion.
