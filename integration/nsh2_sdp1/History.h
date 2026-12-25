@@ -1,0 +1,39 @@
+#pragma once
+#include "Wire.h"
+#include <core/ConversationHistory.h>
+#include <deque>
+
+namespace interop {
+// A controller supplies a private store, conversation and expected previous digest.
+// One writer holds the directory lock throughout this single-use session.
+struct Fd {
+    int value = -1;
+    explicit Fd(int fd = -1) : value(fd) {}
+    ~Fd();
+    Fd(const Fd &) = delete;
+    Fd &operator=(const Fd &) = delete;
+};
+class History {
+    struct Pair {
+        Id id;
+        std::string user, answer;
+        Bytes final;
+        unsigned ack;
+    };
+    Fd dir;
+    std::string key, name;
+    bool scripted;
+    std::string pending;
+    void restore(const Bytes &, const std::string &);
+    std::deque<Pair> rows;
+    void validate(const Pair &) const;
+
+  public:
+    History(const std::string &directory, const std::string &conversation, const std::string &expected,
+            bool fixture);
+    bool supplied() const { return !pending.empty(); }
+    void receive(const Frame &, Id);
+    core::ConversationHistory context() const;
+    void commit(Id id, const std::string &user, const std::string &answer, const Bytes &final, unsigned ack);
+};
+} // namespace interop

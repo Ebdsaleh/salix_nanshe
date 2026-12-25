@@ -1,0 +1,308 @@
+// Single-use, controller-launched Linux interoperability endpoint. No public listener.
+#include "Turn.h"
+#include <algorithm>
+#include <cerrno>
+#include <core/GenerationTurn.h>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/random.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+namespace interop {
+using namespace std::chrono_literals;
+namespace {
+Id now() {
+    return core::SteadyMonoClock{}.now_ms();
+}
+void check(Id limit) {
+    require(p1::deadline_open(now(), limit));
+}
+Bytes random16() {
+    Bytes b(16);
+    require(getrandom(b.data(), 16, 0) == 16 && b != Bytes(16));
+    return b;
+}
+class Link {
+    pid_t parent = getppid();
+    Fd process{static_cast<int>(syscall(SYS_pidfd_open, parent, 0))};
+    Fd socketFd{STDIN_FILENO};
+    void alive() const {
+        pollfd p{process.value, POLLIN, 0};
+        require(parent > 1 && getppid() == parent && process.value >= 0 && poll(&p, 1, 0) == 0);
+    }
+
+  public:
+    Link() {
+        alive();
+        int type = 0;
+        socklen_t len = sizeof(type);
+        require(!getsockopt(socketFd.value, SOL_SOCKET, SO_TYPE, &type, &len) && type == SOCK_SEQPACKET);
+        sockaddr_un address{};
+        len = sizeof(address);
+        require(!getpeername(socketFd.value, reinterpret_cast<sockaddr *>(&address), &len) &&
+                address.sun_family == AF_UNIX && len == offsetof(sockaddr_un, sun_path));
+        int one = 1;
+        require(!setsockopt(socketFd.value, SOL_SOCKET, SO_PASSCRED, &one, sizeof(one)) &&
+                !fcntl(socketFd.value, F_SETFL, O_NONBLOCK) && !fcntl(socketFd.value, F_SETFD, FD_CLOEXEC));
+        ucred peer{};
+        socklen_t size = sizeof(peer);
+        require(!getsockopt(socketFd.value, SOL_SOCKET, SO_PEERCRED, &peer, &size) && size == sizeof(peer) &&
+                peer.pid == parent && peer.uid == getuid() && peer.gid == getgid() && getuid() == geteuid() &&
+                getgid() == getegid());
+        alive();
+        // On a socketpair SO_PEERCRED identifies the creator at both ends. Prove the
+        // child to the launcher via the kernel credentials on a bootstrap record.
+        require(send(socketFd.value, "", 1, MSG_NOSIGNAL) == 1);
+    }
+    bool ready(int timeout) const {
+        alive();
+        pollfd p{socketFd.value, POLLIN, 0};
+        int n = poll(&p, 1, timeout);
+        require(n >= 0);
+        return n != 0;
+    }
+    void write(unsigned type, Id id, unsigned sequence, const Bytes &payload, Id limit) const {
+        auto b = pack(type, id, sequence, payload);
+        limit = std::min(limit, now() + 5000);
+        for (;;) {
+            check(limit);
+            alive();
+            auto n = send(socketFd.value, b.data(), b.size(), MSG_NOSIGNAL);
+            if (n == static_cast<ssize_t>(b.size())) {
+                check(limit);
+                return;
+            }
+            require(n < 0 && errno == EAGAIN);
+            pollfd p{socketFd.value, POLLOUT, 0};
+            require(poll(&p, 1, 5) >= 0);
+        }
+    }
+    Frame read(Id limit, bool end = false, bool context = false) const {
+        while (!ready(5))
+            check(limit);
+        check(limit);
+        Bytes b(context ? 24 + 72 * 1024 + 88 : 24 + textOverhead + maxPrompt);
+        iovec io{b.data(), b.size()};
+        alignas(cmsghdr) char control[CMSG_SPACE(sizeof(ucred))]{};
+        msghdr msg{};
+        msg.msg_iov = &io;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control;
+        msg.msg_controllen = sizeof(control);
+        auto n = recvmsg(socketFd.value, &msg, MSG_CMSG_CLOEXEC);
+        check(limit);
+        alive();
+        require(n >= 0 && !(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)));
+        auto *c = CMSG_FIRSTHDR(&msg);
+        if (end) {
+            // A zero-length record still carries credentials. Only directional EOF is End.
+            require(!n && !c);
+            return {};
+        }
+        require(n > 0 && c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_CREDENTIALS &&
+                c->cmsg_len == CMSG_LEN(sizeof(ucred)) && !CMSG_NXTHDR(&msg, c));
+        ucred cred{};
+        std::memcpy(&cred, CMSG_DATA(c), sizeof(cred));
+        require(cred.pid == parent && cred.uid == getuid() && cred.gid == getgid());
+        b.resize(static_cast<std::size_t>(n));
+        return unpack(b);
+    }
+    void finish() const { require(!shutdown(socketFd.value, SHUT_WR)); }
+    void abandon() const { shutdown(socketFd.value, SHUT_RDWR); }
+};
+
+// The monitor outlives the transport on loss. A future never proves queue-slot retirement.
+class Monitor {
+    Worker &worker;
+    const Worker::Ticket ticket;
+    std::atomic<bool> stopping{false};
+    std::atomic<Id> retired{0};
+    std::thread thread;
+
+  public:
+    Monitor(Worker &w, const Worker::Ticket &t)
+        : worker(w), ticket(t), thread([this] {
+              while (!stopping && ticket.result.wait_for(5ms) != std::future_status::ready) {
+              }
+              while (!stopping) {
+                  if (worker.wait_retired(ticket, 5ms)) {
+                      retired = now();
+                      return;
+                  }
+              }
+          }) {}
+    ~Monitor() {
+        stopping = true;
+        thread.join();
+    }
+    bool retirement(Id limit) const {
+        while (!retired && now() < limit)
+            std::this_thread::sleep_for(1ms);
+        return retired && retired < limit;
+    }
+};
+void serve(const Link &link, Worker &worker, History &history, Turn &turn, const std::string &conversation) {
+    auto d = p1::TurnDeadlines::at_connect(now());
+    auto hello = link.read(d.hello);
+    const auto limits = negotiate(hello);
+    require(!link.ready(0));
+    const auto nonce = random16();
+    auto session = random16();
+    require(session != nonce && worker.instance());
+    session.insert(session.end(), nonce.begin(), nonce.end());
+    put(session, worker.instance(), 8);
+    put(session, getpid(), 4);
+    put(session, 0, 4);
+    const Id id = correlate(session, conversation, static_cast<unsigned>(turn.mode));
+    link.write(Caps, 1, 0, hello.payload, d.hello);
+    link.write(Session, 1, 1, session, d.hello);
+    const bool supplied = history.supplied();
+    if (supplied)
+        history.receive(link.read(d.prompt, false, true), id);
+    if (turn.mode == Mode::OpenPage) {
+        const Frame url = link.read(d.prompt);
+        require(url.request == 1 && url.type == Page && url.sequence == (supplied ? 2u : 1u));
+        turn.url = text(url.payload, id, maxPrompt);
+    }
+    const Frame f = link.read(d.prompt);
+    require(f.type == Prompt && f.request == 2 && !f.sequence);
+    const auto admission = admitPrompt(f.payload, id, limits.prompt);
+    const auto &user = admission.user;
+    check(d.prompt);
+    d.prompt_complete(now());
+    require(!link.ready(0));
+    if (admission.diagnostic) {
+        link.write(Final, 2, 0, refusal(admission.diagnostic), d.accepted);
+        d.final_written(now());
+        link.finish();
+        const auto receipt = link.read(d.receipt);
+        require(receipt.type == Ack && receipt.request == 2 && receipt.sequence == 1 &&
+                receipt.payload.empty());
+        link.read(d.receipt, true);
+        return;
+    }
+    Worker::SubmitOptions opts;
+    opts.adaptive = true;
+    opts.client_deadline_ms = d.turn;
+    opts.client_max_body_bytes = limits.body;
+    if (turn.mode != Mode::Chat)
+        opts.intent = core::TaskIntent::Research;
+    const auto t = worker.submit(user, opts);
+    require(t.id && t.instance == worker.instance() && t.result.valid());
+    std::optional<Monitor> monitor;
+    try {
+        monitor.emplace(worker, t);
+        Bytes accepted;
+        put(accepted, t.id, 8);
+        put(accepted, 0, 4);
+        put(accepted, 1, 4);
+        link.write(Accepted, 2, 0, accepted, d.accepted);
+        unsigned input = 1, output = 1;
+        // All effects and writes are serialized here. Write each owed ACK before
+        // observing the next event (including the settlement which seals the stream).
+        while (t.result.wait_for(0ms) != std::future_status::ready) {
+            check(d.settlement);
+            // The engine owns its Deadline outcome. A deadline is not a client Cancel.
+            if (!link.ready(3))
+                continue;
+            const auto control = link.read(d.settlement);
+            validateCancel(control, nonce, t.id, input);
+            d.settlement_trigger(now());
+            const auto observation = worker.cancel_observe(t.instance, t.id);
+            const auto ack = cancelReply(observation, input++);
+            link.write(CancelAck, 2, output++, ack, std::min(d.settlement, d.delivery));
+        }
+        check(d.settlement);
+        d.sealed(now());
+        const auto &result = t.result.get();
+        const auto decision = p1::encode_final(result, t, turn.fixture);
+        require(decision.disposition == p1::FinalDisposition::Emit);
+        const Bytes final(decision.payload.begin(), decision.payload.end());
+        const auto &answer = result.typed.body;
+        require(answer.size() <= limits.body && readLE(final, 24, 4) == answer.size() && !(final[36] & 2));
+        const auto body = answer.empty() ? Bytes{} : packet(id, answer);
+        auto drain = [&](const Frame &control) {
+            validateCancel(control, nonce, t.id, input);
+            ++input;
+        };
+        while (link.ready(0))
+            drain(link.read(d.delivery));
+        if (turn.mode != Mode::Chat && !answer.empty()) {
+            require(!turn.source.empty());
+            link.write(Source, 2, output++, packet(id, turn.source), d.delivery);
+        }
+        if (!body.empty())
+            link.write(Body, 2, output++, body, d.delivery);
+        link.write(Final, 2, output, final, d.delivery);
+        d.final_written(now());
+        link.finish();
+        for (;;) {
+            const auto receipt = link.read(d.receipt);
+            if (receipt.type == Cancel) {
+                drain(receipt);
+                continue;
+            }
+            require(receipt.type == Ack && receipt.request == 2 && receipt.sequence == input &&
+                    receipt.payload.empty());
+            break;
+        }
+        link.read(d.receipt, true);
+        require(monitor->retirement(d.settlement));
+        require(!(final[36] & 8));
+        if (final[0] == static_cast<unsigned>(core::TurnOutcome::Completed))
+            history.commit(id, user, answer, final, input);
+    } catch (...) {
+        link.abandon();
+        d.settlement_trigger(now());
+        if (t.result.wait_for(0ms) != std::future_status::ready)
+            worker.cancel(t);
+        if (!monitor || !monitor->retirement(d.settlement))
+            std::fputs("QUARANTINED: worker retirement unconfirmed, no reuse\n", stderr);
+        throw;
+    }
+}
+} // namespace
+
+int launch(int argc, char **argv) {
+    // No options supplied by packet content. One explicit launch per user gesture.
+    require(argc == 8 || argc == 9);
+    Turn turn;
+    const std::string route = argv[5], network = argv[6], backend = argv[7];
+    if (route == "search-open-first")
+        turn.mode = Mode::SearchAndOpenFirst;
+    else if (route == "page")
+        turn.mode = Mode::OpenPage;
+    else
+        require(route == "chat");
+    turn.fixture = backend == "fixture";
+    require((turn.fixture && argc == 8) || (backend == "granite" && argc == 9));
+    if (!turn.fixture)
+        turn.model = argv[8];
+    turn.online = network == "online";
+    turn.scriptedWeb = network == "scripted";
+    require(network == "offline" || (turn.mode != Mode::Chat &&
+                                     ((turn.online && !turn.fixture) || (turn.scriptedWeb && turn.fixture))));
+#ifndef PACKET_NET
+    require(network == "offline");
+#endif
+    require(std::string(argv[1]) == "--inherited");
+    History history(argv[2], argv[3], argv[4], turn.fixture);
+    Worker worker(makeEngine(turn, history), 1, maxPrompt);
+    Link link;
+    serve(link, worker, history, turn, argv[3]);
+    return 0;
+}
+} // namespace interop
+int main(int argc, char **argv) {
+    try {
+        return interop::launch(argc, argv);
+    } catch (...) {
+        std::fputs("NSH2 exchange failed closed\n", stderr);
+        return 2;
+    }
+}
