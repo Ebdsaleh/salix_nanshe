@@ -9,6 +9,8 @@
 namespace interop {
 using namespace core;
 void ModelPolicy::validate(bool fixture) const {
+    require(leaseMs >= 250 && leaseMs <= 30000 && (!poolVramMiB || gpuLayers));
+    require(!fixture || (!poolMiB && !poolVramMiB && leaseMs == 30000));
     require(context >= 256 && context <= 2048 && context % 256 == 0 && (!vramMiB || gpuLayers));
     require(!fixture || (!rssMiB && !vramMiB && context == 2048));
     require(loadMs >= 1 && loadMs <= 120000 && (!fixture || (!ramMiB && loadMs == 120000)));
@@ -18,6 +20,12 @@ void ModelPolicy::validate(bool fixture) const {
 std::vector<std::string> ModelPolicy::arguments(bool fixture) const {
     validate(fixture);
     std::vector<std::string> result;
+    if (poolMiB)
+        result.push_back("--pool-mib=" + std::to_string(poolMiB));
+    if (poolVramMiB)
+        result.push_back("--pool-vram-mib=" + std::to_string(poolVramMiB));
+    if (leaseMs != 30000)
+        result.push_back("--lease-ms=" + std::to_string(leaseMs));
     if (context != 2048)
         result.push_back("--context=" + std::to_string(context));
     if (rssMiB)
@@ -46,7 +54,7 @@ ModelPolicy options(const std::string &backend, const std::vector<std::string> &
     std::set<std::string> seen;
     for (const auto &arg : args) {
         const auto equal = arg.find('=');
-        require(equal != std::string::npos && arg.size() <= 24);
+        require(equal != std::string::npos && arg.size() <= 26);
         const auto name = arg.substr(0, equal);
         require(seen.insert(name).second);
         unsigned n = 0;
@@ -55,6 +63,12 @@ ModelPolicy options(const std::string &backend, const std::vector<std::string> &
                 std::to_string(n) == arg.substr(equal + 1));
         if (name == "--tokens" && n)
             p.tokens = n;
+        else if (!fixture && name == "--pool-mib" && n)
+            p.poolMiB = n;
+        else if (!fixture && name == "--pool-vram-mib" && n)
+            p.poolVramMiB = n;
+        else if (!fixture && name == "--lease-ms")
+            p.leaseMs = n;
         else if (!fixture && name == "--context")
             p.context = n;
         else if (!fixture && name == "--rss-mib" && n)

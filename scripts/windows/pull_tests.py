@@ -163,9 +163,9 @@ class Local(unittest.TestCase):
         self.run_pull(ALIAS, proc.returncode)
         self.assertEqual(git(self.repo, "rev-parse", "HEAD").decode().strip(), self.pin)
 
-    def blocked(self, stage, child):
+    def blocked(self, stage, child, action="qualify-b03"):
         old = {p: p.read_bytes() for p in self.desktop.iterdir()}
-        rc, out = launch(self.repo, ALIAS, ["qualify-b03", self.pin], self.env)
+        rc, out = launch(self.repo, ALIAS, [action, self.pin], self.env)
         self.assertEqual(rc, 2, out)
         self.assertIn("stage=" + stage, out)
         self.assertIn("Verified Desktop ZIP", out)
@@ -191,6 +191,7 @@ class Local(unittest.TestCase):
 
     def test_missing_driver(self):
         self.blocked("driver-missing", "not-run")
+        self.assertIn(b"nanshe_native.py", self.blocked("driver-missing", "not-run", "evidence")["console_output.txt"])
 
     def test_missing_python(self):
         (self.repo / DRIVER).parent.mkdir(parents=True)
@@ -208,12 +209,16 @@ class Local(unittest.TestCase):
         self.env["PATH"] = os.pathsep.join(paths)
         self.assertIsNone(shutil.which("python", path=self.env["PATH"]))
         self.blocked("python-unavailable", "9009")
+        (self.repo / DIRECT.with_name("nanshe_native.py")).touch()
+        self.assertIn(b"nanshe_native.py", self.blocked("python-unavailable", "9009", "evidence")["console_output.txt"])
 
     def test_python_exit_two_no_driver_receipt(self):
         (self.repo / DRIVER).parent.mkdir(parents=True)
         (self.repo / DRIVER).write_text(
             'import sys\nprint("bootstrap failed",file=sys.stderr)\nsys.exit(2)\n'
         )
+        shutil.copyfile(self.repo / DRIVER, self.repo / DIRECT.with_name("nanshe_native.py"))
+        self.assertIn(b"bootstrap failed", self.blocked("python-startup", "2", "evidence")["startup.txt"])
         for _ in range(2):
             self.assertIn(b"bootstrap failed", self.blocked("python-startup", "2")["startup.txt"])
 

@@ -108,7 +108,16 @@
     "max_context": 2048,
     "max_report_bytes": 2048
   },
+  "pool": {
+    "contract": "nanshe.pool/1",
+    "slots": 16,
+    "lease_default_ms": 30000,
+    "scope": "local user, shared registry"
+  },
   "operator": {
+    "lease-ms": [250, 30000],
+    "pool-mib": [1, 4294967295],
+    "pool-vram-mib": [1, 4294967295],
     "context": [256, 2048],
     "rss-mib": [1, 4294967295],
     "vram-mib": [1, 4294967295],

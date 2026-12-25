@@ -23,7 +23,9 @@ def manifest(members):
     # The VCCC reader requires exactly gate.txt and ctest.xml on success.
     # A ZIP comment can cover every member without a self-referential digest.
     record = {
-        "format": "Nanshe-B03-evidence-v1"
+        "format": "Nanshe-native-evidence-v1"
+        if "native.json" in members
+        else "Nanshe-B03-evidence-v1"
         if "manifest.json" in members
         else "Nanshe-B02-evidence-v1",
         "files": {

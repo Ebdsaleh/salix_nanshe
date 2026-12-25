@@ -99,9 +99,8 @@ class Report:
             print(f"{key}: {value}")
         for line in self.issues + self.gate.failures:
             print(line)
-        print(
-            "This result covers evidence collection only. No endpoint or model was started."
-        )
+        if "Native scope" not in self.rows:
+            print("This result covers evidence collection only. No endpoint or model was started.")
         if self.result() != "PASS":
             print(
                 "No retry or checkout change needed. The developer will review the evidence."
@@ -268,7 +267,7 @@ class Report:
             platform.python_version(),
         )
         print(
-            "Command: nanshe.bat evidence",
+            "Command: nanshe.bat collect-evidence",
             "[explicit revision]" if os.getenv("NANSHE_EVIDENCE_REV") else "",
         )
         tip = None
@@ -324,7 +323,7 @@ class Report:
                 self.rows["Source"] = "PASS - exact clean checkout before and after"
 
 
-def main():
+def environment():
     # Read only local Git objects. In particular, disallow promisor lazy fetch.
     for key in list(os.environ):
         if key.upper() in {
@@ -350,6 +349,10 @@ def main():
         GIT_ALLOW_PROTOCOL="",
         NoDefaultCurrentDirectoryInExePath="1",
     )
+
+
+def main():
+    environment()
     record = Report()
     dest = None
     with contextlib.redirect_stdout(record.log):

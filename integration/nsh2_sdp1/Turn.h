@@ -1,6 +1,6 @@
 #pragma once
 #include "History.h"
-#include "Resources.h"
+#include "Reservations.h"
 namespace interop {
 enum class Mode : unsigned { Chat, SearchAndOpenFirst, OpenPage };
 struct Turn {
@@ -8,6 +8,23 @@ struct Turn {
     ModelPolicy policy;
     Startup startup{};
     Ledger ledger;
+    Reservation reservation;
+    bool renew(const HostUse &u) {
+        if (ledger.limit != Limit::None)
+            return false;
+        const auto why = reservation.sample(policy, u, ledger);
+        if (why == Limit::None)
+            return true;
+        ledger.blocked(why);
+        return false;
+    }
+    void admit(const HostUse &u) {
+        if (!renew(u))
+            throw StartupError{ledger.limit == Limit::Device    ? Start::DeviceBudget
+                               : ledger.limit == Limit::Unknown ? Start::Telemetry
+                               : ledger.limit == Limit::Buffers ? Start::Reservation
+                                                                : Start::Pressure};
+    }
     bool fixture = false, online = false, scriptedWeb = false;
     std::string model, url;
     // Written by the worker, read by the connection owner only after settlement.

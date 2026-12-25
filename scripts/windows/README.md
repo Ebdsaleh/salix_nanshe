@@ -14,19 +14,29 @@ Only explicit `qualify-b03` runs the historical B03 qualification. Its driver ha
 
 Run `python -I -B scripts\windows\pull_tests.py` from the repository root. The tests create two temporary, local-only Git repositories per case and exercise both entrypoints. No pull runs against the active checkout. With both historical commits available, `--history` additionally reproduces the old byte offset from the Git blobs. The source-pinned `--witness` mode is for a separately admitted Windows launcher check. It uses the existing known-folder and verified evidence writer. It cannot confer B03, model, MSVC or named-pipe acceptance. Run `pull_witness_tests.py` from a committed candidate to exercise its outcome and delivery handling. On Linux the batch trace covers only the recognised commands and models a successful preparation step.
 
+## Native evidence
+
+The canonical entrypoint is `nanshe.bat evidence` at the checkout root or `scripts\windows\nanshe.bat evidence`. Use a VS 2022 x64 Developer Command Prompt with local 64-bit Python 3.9+, Git, Ninja, CMake, CTest, MSVC and Windows SDK. The default pins the current clean local test HEAD and tree. An optional full 40-hex SHA must match HEAD. The driver checks branch, identity and cleanliness again after the attempt. This command never fetches, changes refs, runs sync-model, downloads weights, enables CUDA, installs tools or changes privileges. Keep `sync-model` separate for explicit preparation.
+
+The standalone Debug build uses the existing x64 compiler guard, inspects the CPU bridge command for /W4 /WX and CUDA off, then verifies four AMD64 PE targets. A fresh private TEMP build is retained for diagnosis. Budget 150 seconds for configure, 1200 for build and 1200 for CTest plus bounded probes. Thirteen exact CTests include selector branches, policy, framing, Windows startup with an untrained CPU fixture, peer identity, store, restart, Stop, malformed input, loss, crash and scripted research. A missing, duplicate, skipped or failing case cannot pass. Trained model, CUDA and VCCC tests are explicitly NOT_RUN. A native run only witnesses this scope. Historical B02 and the 15df878 compiler RED retain their own records.
+
+The existing archive writer places a new `Nanshe-Native-<short>-<nonce>.zip` and `.zip.sha256` directly on the Windows Desktop returned by SHGetKnownFolderPath. Keep the archive private. The ZIP contains gate.txt, native.json, the observed bridge command and JUnit when available. The ZIP comment inventories member hashes and sizes. A verified readback checks every CRC, member, ZIP digest and companion. PASS is exit 0, BLOCKED is 2 and RED is 1 or 130 on interruption. A Desktop delivery failure cannot yield PASS. A separately verified temporary recovery pair may be reported, otherwise no attachment is offered. If Python cannot start, the existing CMake bootstrap uses PowerShell and the known folder to preserve the launch failure. Complete loss of bootstrap tools or writable storage prevents a verified archive.
+
+The independent developer suite `python -I -B scripts\windows\nanshe_native_tests.py` exercises both dispatch paths with simulated tool outputs in temporary repositories. It cannot establish Windows acceptance.
+
 ## Collect local evidence
 
 From the Nanshe repository root, the shortcut forwards to the existing `scripts\windows\nanshe.bat`. No installation or preparer is needed. This interface requires local Python 3.9+ on PATH as `python` and Git. A missing interpreter or collector blocks startup before a ZIP can be created.
 
 ```bat
-nanshe.bat evidence
+nanshe.bat collect-evidence
 ```
 
 The final block gives the result and two absolute paths. To share evidence privately, choose **+ → Add files** in the developer conversation and paste the **ZIP** path into File name. The checksum stays beside the ZIP. Nothing is uploaded automatically. No extraction, extra command or test rerun is needed.
 
 **What it checks**
 
-- The default is the last locally fetched `origin/test`. Its full commit and tree are printed alongside HEAD. Freshness on GitHub is unknown. `nanshe.bat evidence <commit-SHA>` selects a unique 4–40 digit hexadecimal commit on that local history. Either selection must match the clean checkout before and after collection.
+- The default is the last locally fetched `origin/test`. Its full commit and tree are printed alongside HEAD. Freshness on GitHub is unknown. `nanshe.bat collect-evidence <commit-SHA>` selects a unique 4–40 digit hexadecimal commit on that local history. Either selection must match the clean checkout before and after collection.
 - The pinned VCCC commit and tree come from the selected Git blob for `scripts/windows/b02_pairing.json`. The sibling `VirtualCompanyCommandCentre` checkout or local `VCCC_ROOT` must contain those objects. This checks availability without selecting or executing the VCCC working copy.
 - The collector records tool versions and the presence of configured GGUF files, without reading weights. It searches the configured archive directory, Desktop and home for the original B02 failure and the most recent matching B02 record. It retains sanitized transcripts and available CTest XML. A saved exit code alone cannot identify the failed command.
 - Up to 32 recent named build inputs are considered under those locations and the existing `NANSHE_LOG_DIR` run and archive folders. A stable Desktop ZIP is a fallback when no named inputs exist. The latest standalone CTest log and discovery pair have unknown source identity. An input is bounded to 32 MiB and 128 members. No ZIP is extracted. Private replay and checkpoint files are excluded. Keep all diagnostics private even after redaction.

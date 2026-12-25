@@ -93,3 +93,9 @@ Developer regression uses b03_tests.py through the existing launcher test runner
 Rebuild the reference adapter and endpoint together. Probe [resource supervision v1](Service-v1.md#resource-supervision-v1) separately. For a model, set `Options::supervised` and `Options::report` to true. Set `policy.context`, `policy.rssMiB` and, with an explicit GPU request, `policy.vramMiB` locally. Omit unsupported settings only when they are optional for the caller.
 
 The child creates a bounded, private `.resources` file exclusively in the fresh per-launch store. No extra handle is inherited. After confirmed process exit the controller validates the file handle, reads at most 2048 bytes and marks it for deletion. Read `resourceReport()` from Child or VcccPort on the controller worker after retirement or a confirmed startup rejection. Empty means unavailable. Treat the bytes as untrusted JSON and check the v1 shape before display. Reject ambiguous values. Keep reports separate from Ack, Final, committed snapshots and the journal. A missing report does not change the verified turn outcome.
+
+## Shared reservations and evidence
+
+The Windows controller may set `policy.poolMiB`, `policy.poolVramMiB` and `policy.leaseMs`. Defaults enable [shared accounting](Service-v1.md#aggregate-reservations) without adding a cap or changing the B09 wire format. Keep local process quarantine and the independent history pin. Expiry cannot prove that a worker has exited. The per-user registry contains numeric reservations only.
+
+The [native evidence workflow](../../scripts/windows/README.md#native-evidence) exercises the CPU bridge and local Windows witnesses independently of VCCC. It cannot approve 0x30 or supersede B02. Existing B03 qualification remains explicitly selected.

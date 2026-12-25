@@ -272,8 +272,10 @@ void serve(const Link &link, Worker &worker, History &history, Turn &turn, const
         link.read(d.receipt, true);
         require(monitor->retirement(d.settlement));
         require(!(final[36] & 8));
-        if (final[0] == static_cast<unsigned>(core::TurnOutcome::Completed))
+        if (final[0] == static_cast<unsigned>(core::TurnOutcome::Completed)) {
+            require(turn.fixture || turn.reservation.valid());
             history.commit(id, user, answer, final, input);
+        }
     } catch (...) {
         link.abandon();
         d.settlement_trigger(now());
@@ -287,6 +289,10 @@ void serve(const Link &link, Worker &worker, History &history, Turn &turn, const
 } // namespace
 
 int launch(int argc, char **argv) {
+    if (argc == 2 && std::string(argv[1]) == "--describe-pool") {
+        std::puts(Reservation::snapshot().c_str());
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--describe-resources") {
         const auto host = observe(now());
         const auto number = [](Count n) { return n ? std::to_string(*n) : std::string("null"); };
@@ -342,11 +348,11 @@ int launch(int argc, char **argv) {
     // No options supplied by packet content. One explicit launch per user
     // gesture.
 #ifdef _WIN32
-    require(argc >= 10 && argc <= 22 && std::string(argv[1]) == "--windows");
+    require(argc >= 10 && argc <= 25 && std::string(argv[1]) == "--windows");
     auto parent = win::launcher(argv[9]);
     constexpr int modelIndex = 10;
 #else
-    require(argc >= 8 && argc <= 20 && std::string(argv[1]) == "--inherited");
+    require(argc >= 8 && argc <= 23 && std::string(argv[1]) == "--inherited");
     constexpr int modelIndex = 8;
 #endif
     Turn turn;

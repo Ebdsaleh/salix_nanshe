@@ -7,7 +7,8 @@ set "NANSHE_ACTION=%~1"
 if "%NANSHE_ACTION%"=="" goto :help
 if /I "%NANSHE_ACTION%"=="help" goto :help
 if /I "%NANSHE_ACTION%"=="qualify-b03" goto :qualify_b03
-if /I "%NANSHE_ACTION%"=="evidence" goto :collect_evidence
+if /I "%NANSHE_ACTION%"=="evidence" goto :native_evidence
+if /I "%NANSHE_ACTION%"=="collect-evidence" goto :collect_evidence
 call "%NANSHE_SCRIPT_DIR%prepare-nanshe.bat"
 if errorlevel 1 exit /b 2
 if /I "%NANSHE_ACTION%"=="status" goto :status
@@ -68,9 +69,10 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
 :help
  echo Salix Nanshe - ERIDU native Windows workflow
  echo   nanshe.bat qualify-b03 DRIVER_SHA  Isolated B03 Windows fixture. No pull or model.
- echo   nanshe.bat evidence [commit-SHA]  Collect local evidence without running tests or sync
- echo   Default: last locally fetched origin/test. A unique short SHA is accepted.
- echo   Shows the ZIP attachment path. No fetch, checkout, model load or upload.
+ echo   nanshe.bat evidence [commit-SHA]  Validate clean test HEAD with x64 MSVC and deliver Desktop ZIP
+ echo   Optional full SHA must equal HEAD. CPU fixture only. No model downloads.
+ echo   nanshe.bat collect-evidence [commit-SHA]  Only collect previous local evidence
+ echo   Shows the ZIP attachment path. No fetch, checkout or upload.
  echo   nanshe.bat help
  echo Usage: nanshe.bat ^<status^|doctor^|pull^|configure^|build^|tests^|full^|demo^|client^|run^|coverage^>
  echo   status     Repository SHA, branch and working-tree status (read-only)
@@ -119,13 +121,22 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
 :help_error
  exit /b 2
 
+:native_evidence
+ set "NANSHE_EVIDENCE_REV=%~2"
+ if not "%~3"=="" set "NANSHE_EVIDENCE_REV=invalid-extra-argument"
+ set "NANSHE_B03_DRIVER=%~dp0nanshe_native.py"
+ goto :evidence_boot
+
 :qualify_b03
+ set "NANSHE_B03_DRIVER=%~dp0..\..\integration\nsh2_sdp1\qualify_b03.py"
+ goto :evidence_boot
+
+:evidence_boot
  rem Only explicit qualification enters this block. Keep failure origins distinct.
  set "ERRORLEVEL="
  set "NANSHE_B03_BOOT="
  set "NANSHE_B03_RC=2"
  set "NANSHE_B03_STAGE=driver-missing"
- set "NANSHE_B03_DRIVER=%~dp0..\..\integration\nsh2_sdp1\qualify_b03.py"
  if not exist "%NANSHE_B03_DRIVER%" goto :b03_blocked
  set "NANSHE_B03_PIN=%~2"
  if not "%~3"=="" set "NANSHE_B03_PIN=invalid-extra-argument"
@@ -151,7 +162,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  exit /b %NANSHE_B03_RC%
 
 :b03_blocked
- echo [NANSHE] BLOCKED stage=%NANSHE_B03_STAGE% - no confirmed qualification result.
+ echo [NANSHE] BLOCKED stage=%NANSHE_B03_STAGE% - no confirmed evidence result.
  cmake -P "%~dp0b03_setup.cmake"
  if not "%ERRORLEVEL%"=="0" goto :b03_delivery_failed
  if "%NANSHE_B03_RC%"=="0" exit /b 2

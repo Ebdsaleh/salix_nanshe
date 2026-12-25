@@ -68,9 +68,11 @@ class CheckLoad final : public LoadObserver {
             if (point == LoadPoint::Context)
                 fault = Start::ContextLoad;
             const auto now = SteadyMonoClock{}.now_ms();
-            if (now >= turn.ledger.next || point != LoadPoint::Tensor)
-                demand(!turn.ledger.update(turn.policy, observe(now), SteadyMonoClock{}.now_ms()),
-                       Start::Pressure);
+            if (now >= turn.ledger.next || point != LoadPoint::Tensor) {
+                const auto usage = observe(now);
+                demand(!turn.ledger.update(turn.policy, usage, SteadyMonoClock{}.now_ms()), Start::Pressure);
+                turn.admit(usage);
+            }
             return true;
         } catch (StartupError e) {
             fault = e.code;
@@ -98,7 +100,7 @@ class Engine final : public IEngine, public ITypedEngine {
             return false;
         const auto sample = observe(now);
         return r.update(turn.policy, sample, SteadyMonoClock{}.now_ms()) ||
-               r.account(turn.policy, model->usage());
+               r.account(turn.policy, model->usage()) || !turn.renew(sample);
     }
     std::function<bool()> probe = [this] { return poll(false); };
 #endif
@@ -113,6 +115,7 @@ class Engine final : public IEngine, public ITypedEngine {
         auto &ledger = turn.ledger;
         auto sample = observe(clock.now_ms());
         ledger.choose(turn.policy, sample, footprint, clock.now_ms());
+        turn.admit(sample);
         const auto profile =
             turn.policy.qwen ? ConversationModelProfile::Qwen4 : ConversationModelProfile::Granite33;
         auto pending = std::make_unique<GraniteConversationEngine>(
@@ -131,6 +134,7 @@ class Engine final : public IEngine, public ITypedEngine {
             throw StartupError{ledger.limit == Limit::Device    ? Start::DeviceBudget
                                : ledger.limit == Limit::Buffers ? Start::Reservation
                                                                 : Start::Telemetry};
+        turn.admit(sample);
         demand(std::filesystem::file_size(file) == footprint.bytes &&
                    std::filesystem::last_write_time(file) == modified,
                Start::Changed);

@@ -208,11 +208,15 @@ bool Llama_Engine::load_model_asset(const std::string& asset_path) {
 
 namespace {
 ggml_backend_dev_t selected_cuda() {
-    if (!NANSHE_WITH_CUDA || !llama_supports_gpu_offload()) return nullptr;
+#if NANSHE_WITH_CUDA
+    if (!llama_supports_gpu_offload()) return nullptr;
     auto reg = ggml_backend_reg_by_name("CUDA");
     if (!reg || !ggml_backend_reg_dev_count(reg)) return nullptr;
     auto dev = ggml_backend_reg_dev_get(reg, 0);
     return dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU ? dev : nullptr;
+#else
+    return nullptr;
+#endif
 }
 }
 ModelUsage Llama_Engine::probe_cuda() {

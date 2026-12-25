@@ -50,6 +50,9 @@ def main():
         "context",
         "rss-mib",
         "vram-mib",
+        "pool-mib",
+        "pool-vram-mib",
+        "lease-ms",
     ):
         parser.add_argument("--" + name)
     online = parser.add_mutually_exclusive_group()
@@ -73,11 +76,14 @@ def main():
         parser.error("expected new or a full acknowledged digest")
     if args.fixture and args.resources:
         parser.error("resource measurements require a model")
-    if args.vram_mib and args.gpu_layers in (None, "0"):
+    if (args.vram_mib or args.pool_vram_mib) and args.gpu_layers in (None, "0"):
         parser.error("VRAM limit requires GPU layers")
     settings = []
     for field, lo, hi in (
         ("context", 256, 2048),
+        ("pool_mib", 1, 4294967295),
+        ("pool_vram_mib", 1, 4294967295),
+        ("lease_ms", 250, 30000),
         ("rss_mib", 1, 4294967295),
         ("vram_mib", 1, 4294967295),
         ("threads", 1, 4),
