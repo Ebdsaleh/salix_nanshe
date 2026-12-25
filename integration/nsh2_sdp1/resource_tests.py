@@ -94,6 +94,16 @@ class Resources(unittest.TestCase):
             )
         )
 
+    def test_operator_wait_and_isolated_discovery(self):
+        policy = json.loads((HERE / "service-v1.json").read_text())
+        self.assertEqual(policy["operator"]["pool-wait-ms"], [1, 5000])
+        line = json.loads(subprocess.check_output([EXE, "--describe-contention"], timeout=5))
+        self.assertEqual(set(line), {"contract", "capacity", "waiting", "expired_waiters"})
+        self.assertEqual(line["contract"], "nanshe.contention/1")
+        self.assertEqual(line["capacity"], policy["pool"]["wait_slots"])
+        reply = self.cli("--pool-wait-ms=500", "--pool-mib=160")
+        self.assertEqual(reply["receipt"], "committed")
+
     def test_discovery_and_invalid_controls(self):
         d = json.loads(subprocess.check_output([EXE, "--describe-resources"], timeout=10))
         schema = json.loads((HERE / "service-v1.json").read_text())["resources"]
@@ -108,6 +118,9 @@ class Resources(unittest.TestCase):
             self.assertEqual(failure["resources"]["placement"], "unavailable")
             self.capture("no_cuda", failure)
         for arg in [
+            "--pool-wait-ms=0",
+            "--pool-wait-ms=5001",
+            "--pool-wait-ms=02",
             "--context=513",
             "--context=0",
             "--rss-mib=00",

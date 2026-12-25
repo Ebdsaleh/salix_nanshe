@@ -21,6 +21,8 @@ struct Ledger {
     Limit limit = Limit::None;
     Count initial, loaded, finalRss, peak, minimum, threadsAvailable, commitFree, cgroupHigh, cgroupCurrent;
     Count deviceEstimate, vramBefore, vramLow, vramTotal;
+    // Zero is unknown. CUDA ordinals alone are process-local and may be remapped.
+    std::uint32_t deviceKey = 0;
     Footprint cost{};
     Buffers buffers{};
     unsigned requested = 0, context = 0, threads = 0, tokens = 0, samples = 0, positions = 0;

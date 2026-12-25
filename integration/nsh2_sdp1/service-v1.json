@@ -112,10 +112,13 @@
     "contract": "nanshe.pool/1",
     "slots": 16,
     "lease_default_ms": 30000,
+    "wait_slots": 16,
+    "wait_default_ms": 0,
     "scope": "local user, shared registry"
   },
   "operator": {
     "lease-ms": [250, 30000],
+    "pool-wait-ms": [1, 5000],
     "pool-mib": [1, 4294967295],
     "pool-vram-mib": [1, 4294967295],
     "context": [256, 2048],

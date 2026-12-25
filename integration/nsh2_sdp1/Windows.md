@@ -96,6 +96,6 @@ The child creates a bounded, private `.resources` file exclusively in the fresh 
 
 ## Shared reservations and evidence
 
-The Windows controller may set `policy.poolMiB`, `policy.poolVramMiB` and `policy.leaseMs`. Defaults enable [shared accounting](Service-v1.md#aggregate-reservations) without adding a cap or changing the B09 wire format. Keep local process quarantine and the independent history pin. Expiry cannot prove that a worker has exited. The per-user registry contains numeric reservations only.
+The Windows controller may set `policy.poolMiB`, `policy.poolVramMiB` and `policy.leaseMs`. Rebuild the adapter with the matching headers. With a B11 endpoint that advertises `nanshe.contention/1`, `policy.poolWaitMs` can allow 1–5000 ms for FIFO admission inside the original load deadline. Leave it at zero for an earlier endpoint. A queue position is never a worker ticket or a reason to extend the controller deadline. Defaults enable [shared accounting](Service-v1.md#aggregate-reservations) without adding a cap or changing the B09 wire format. Keep local process quarantine and the independent history pin. Expiry cannot prove that a worker has exited. The per-user registry contains numeric reservations only.
 
 The [native evidence workflow](../../scripts/windows/README.md#native-evidence) exercises the CPU bridge and local Windows witnesses independently of VCCC. It cannot approve 0x30 or supersede B02. Existing B03 qualification remains explicitly selected.

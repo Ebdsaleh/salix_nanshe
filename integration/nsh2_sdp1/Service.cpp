@@ -9,6 +9,7 @@
 namespace interop {
 using namespace core;
 void ModelPolicy::validate(bool fixture) const {
+    require(poolWaitMs <= 5000 && (!fixture || !poolWaitMs));
     require(leaseMs >= 250 && leaseMs <= 30000 && (!poolVramMiB || gpuLayers));
     require(!fixture || (!poolMiB && !poolVramMiB && leaseMs == 30000));
     require(context >= 256 && context <= 2048 && context % 256 == 0 && (!vramMiB || gpuLayers));
@@ -20,6 +21,8 @@ void ModelPolicy::validate(bool fixture) const {
 std::vector<std::string> ModelPolicy::arguments(bool fixture) const {
     validate(fixture);
     std::vector<std::string> result;
+    if (poolWaitMs)
+        result.push_back("--pool-wait-ms=" + std::to_string(poolWaitMs));
     if (poolMiB)
         result.push_back("--pool-mib=" + std::to_string(poolMiB));
     if (poolVramMiB)
@@ -67,6 +70,8 @@ ModelPolicy options(const std::string &backend, const std::vector<std::string> &
             p.poolMiB = n;
         else if (!fixture && name == "--pool-vram-mib" && n)
             p.poolVramMiB = n;
+        else if (!fixture && name == "--pool-wait-ms" && n)
+            p.poolWaitMs = n;
         else if (!fixture && name == "--lease-ms")
             p.leaseMs = n;
         else if (!fixture && name == "--context")

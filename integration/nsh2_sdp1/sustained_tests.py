@@ -1,0 +1,358 @@
+"""Linux controller processes, genuine CPU model loads and NSH2/SDP1 receipts."""
+
+import hashlib
+import json
+import select
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from tiny_model import write
+from witness import A, Client, Codec, StartupFailure, Tests, frame, snapshot_rows
+
+EXE = Path(sys.argv[1]).resolve()
+MIB = 1 << 20
+
+
+def status(name):
+    result = subprocess.check_output([EXE, "--describe-" + name], timeout=3)
+    obj = json.loads(result)
+    if obj["contract"] != "nanshe." + name + "/1":
+        raise ValueError("wrong contract")
+    return obj
+
+
+def send(**obj):
+    print(json.dumps(obj, sort_keys=True), flush=True)
+
+
+def controller():
+    root = Path(sys.argv[3])
+    kind = sys.argv[4]
+    peer = Tests(root, str(EXE), Codec())
+    saved = root / (A + ".sdp")
+    # The harness carries a previously validated receipt digest across process restarts.
+    pin = sys.argv[5]
+    started = time.monotonic()
+    client = Client(
+        peer,
+        expected=pin,
+        model=root / ("repeat.gguf" if kind in ("cancel", "partial") else "fixture.gguf"),
+        settings=["--threads=1", "--tokens=128", *sys.argv[6:]],
+        supervised=True,
+        report=True,
+        stop=lambda: (root / "stop").exists(),
+    )
+    try:
+        try:
+            client.start()
+        except StartupFailure as failure:
+            send(state=failure.reason, code=failure.process_exit, pending=failure.pending)
+            return
+        send(state="admitted", wait_ms=int((time.monotonic() - started) * 1000))
+        line = sys.stdin.readline()
+        if not line:
+            return
+        client.prompt(line.strip())
+        if kind == "cancel":
+            client.cancel()
+        result = client.result()
+        if kind == "duplicate":
+            client.send(frame(6, 2, 1))
+            client.send(frame(6, 2, 1))
+            client.s.shutdown(socket.SHUT_WR)
+            client.finish(2)
+        else:
+            client.ack()
+        send(
+            state="retired",
+            result=result,
+            stop=client.final[1],
+            bytes=len(client.body),
+            cancel_acks=len(client.acks),
+            receipt=peer.pins.get(A),
+            measured=client.resources,
+            durable=hashlib.sha256(saved.read_bytes()).hexdigest() if saved.exists() else "new",
+        )
+    finally:
+        client.close()
+
+
+class Sustained(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="sustained pool ")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.pins = {}
+        self.idle()
+        self.addCleanup(self.idle)
+
+    def wait_for(self, check, seconds=4):
+        end = time.monotonic() + seconds
+        while not check():
+            if time.monotonic() >= end:
+                self.fail(f"pool did not converge: {status('pool')} {status('contention')}")
+            time.sleep(0.01)
+
+    def depth(self, n):
+        self.wait_for(lambda: status("contention")["waiting"] == n)
+
+    def idle(self):
+        self.wait_for(lambda: not status("pool")["active"])
+        self.depth(0)
+        self.assertEqual(status("pool")["ram_reserved_bytes"], 0)
+        self.assertEqual(status("contention")["expired_waiters"], 0)
+
+    def launch(self, key, *settings, kind="complete"):
+        root = self.root / key
+        if not root.exists():
+            root.mkdir(mode=0o700)
+            write(root / "fixture.gguf", "granite")
+            write(root / "repeat.gguf", "granite", repeat=True)
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-B",
+                __file__,
+                EXE,
+                "controller",
+                root,
+                kind,
+                self.pins.get(key, "new"),
+                *settings,
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+
+        def cleanup():
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=5)
+
+        self.addCleanup(cleanup)
+        return (key, proc)
+
+    def receive(self, job, state="admitted"):
+        name, child = job
+        self.assertTrue(select.select([child.stdout], [], [], 10)[0], name)
+        raw = child.stdout.readline()
+        self.assertTrue(raw, (name, child.poll()))
+        reply = json.loads(raw)
+        self.assertEqual(reply["state"], state, (name, reply))
+        if state != "admitted":
+            self.assertEqual(child.wait(timeout=4), 0)
+            self.assertEqual(child.stdout.read(), "")
+            if state != "retired":
+                self.assertFalse(reply["pending"])
+        return reply
+
+    def start(self, key, *settings, kind="complete"):
+        job = self.launch(key, *settings, kind=kind)
+        self.receive(job)
+        return job
+
+    def submit(self, job, message="turn"):
+        key, child = job
+        child.stdin.write(key + " " + message + "\n")
+        child.stdin.flush()
+
+    def verify(self, job, outcome=1, duplicate=False):
+        key = job[0]
+        old = self.pins.get(key, "new")
+        result = self.receive(job, "retired")
+        self.assertEqual(result["result"], outcome)
+        if outcome == 1 and not duplicate:
+            self.assertEqual(result["durable"], result["receipt"])
+            self.assertNotEqual(old, result["receipt"])
+            self.pins[key] = result["receipt"]
+        else:
+            self.assertIsNone(result["receipt"])
+            self.assertEqual(result["durable"], old)
+        if outcome == 5:
+            self.assertEqual(result["cancel_acks"], 1)
+        return result
+
+    def settle(self, job):
+        self.submit(job)
+        return self.verify(job)
+
+    def test_fifo_and_multiple_rotations(self):
+        for turn in range(3):
+            holder = self.start("holder", "--pool-mib=96")
+            line = []
+            order = ["alpha", "beta", "gamma"]
+            for key in order[turn:] + order[:turn]:
+                line.append(self.launch(key, "--pool-mib=96", "--pool-wait-ms=5000"))
+                self.depth(len(line))
+            self.receive(self.launch("late", "--pool-mib=512"), "ram_reservation")
+            self.settle(holder)
+            grants = []
+            for i, job in enumerate(line):
+                entry = self.receive(job)
+                self.depth(len(line) - i - 1)
+                sample = status("pool")
+                self.assertEqual(sample["active"], 1)
+                self.assertLessEqual(sample["ram_reserved_bytes"], 96 * MIB)
+                grants.append([job[0], entry["wait_ms"]])
+                self.settle(job)
+            print("FIFO", json.dumps(grants))
+            self.idle()
+        self.assertEqual(len(set(self.pins.values())), 4)
+
+    def test_no_bypass_when_later_request_would_fit(self):
+        holder = self.start("holder", "--pool-mib=256")
+        first = self.launch("strict", "--pool-mib=96", "--pool-wait-ms=5000")
+        self.depth(1)
+        # Two ordinary children fit in 256 MiB. An active FIFO head needing
+        # exclusive capacity must be honoured even by a nonwaiting newcomer.
+        self.receive(self.launch("late"), "ram_reservation")
+        next_job = self.launch("second", "--pool-wait-ms=5000")
+        self.depth(2)
+        (self.root / "strict" / "stop").touch()
+        self.receive(first, "load_cancelled")
+        self.receive(next_job)
+        self.assertEqual(status("pool")["active"], 2)
+        self.settle(next_job)
+        self.settle(holder)
+        self.settle(self.start("late"))
+
+    def test_impossible_cap_never_takes_a_ticket(self):
+        holder = self.start("holder", "--pool-mib=96")
+        prior = self.launch("first", "--pool-mib=96", "--pool-wait-ms=5000")
+        self.depth(1)
+        bad = self.launch("impossible", "--pool-mib=64", "--pool-wait-ms=5000")
+        self.assertTrue(select.select([bad[1].stdout], [], [], 2)[0])
+        self.assertEqual(self.receive(bad, "ram_reservation")["code"], 51)
+        self.depth(1)
+        self.settle(holder)
+        self.receive(prior)
+        self.settle(prior)
+
+    def test_load_deadline_is_not_extended_by_pool_wait(self):
+        holder = self.start("holder", "--pool-mib=96")
+        contender = self.launch("short", "--pool-wait-ms=5000", "--load-ms=400")
+        self.depth(1)
+        # The controller and endpoint clocks start separately. Either may
+        # observe the deadline first. No startup outcome authorizes a turn.
+        proc = contender[1]
+        self.assertTrue(select.select([proc.stdout], [], [], 3)[0])
+        reply = json.loads(proc.stdout.readline())
+        self.assertIn(reply["state"], ("controller_deadline", "load_deadline", "load_cancelled"))
+        self.assertEqual(proc.wait(timeout=3), 0)
+        self.depth(0)
+        self.assertFalse((self.root / "short" / (A + ".sdp")).exists())
+        self.settle(holder)
+        self.settle(self.start("short"))
+
+    def test_expiry_cancellation_and_queue_death(self):
+        holder = self.start("holder", "--pool-mib=96")
+        line = [self.launch(k, "--pool-wait-ms=600") for k in ("one", "two")]
+        self.depth(2)
+        for job in line:
+            self.assertEqual(self.receive(job, "ram_reservation")["code"], 51)
+        self.depth(0)
+        abandoned = self.launch("abandoned", "--pool-wait-ms=5000")
+        self.depth(1)
+        cancelled = self.launch("cancelled", "--pool-wait-ms=5000")
+        self.depth(2)
+        following = self.launch("one", "--pool-wait-ms=5000")
+        self.depth(3)
+        abandoned[1].kill()
+        abandoned[1].wait(timeout=3)
+        self.depth(2)
+        (self.root / "cancelled" / "stop").touch()
+        self.assertEqual(self.receive(cancelled, "load_cancelled")["code"], 54)
+        self.depth(1)
+        holder[1].kill()
+        holder[1].wait(timeout=3)
+        self.receive(following)
+        self.settle(following)
+        for key in ("holder", "abandoned", "cancelled"):
+            self.assertFalse((self.root / key / (A + ".sdp")).exists())
+        self.settle(self.start("two", "--pool-mib=96"))
+
+    def test_expired_live_lease_blocks_waiters_until_retirement(self):
+        holder = self.start("expired", "--pool-mib=96", "--lease-ms=500")
+        other = self.launch("next", "--pool-mib=96", "--pool-wait-ms=5000")
+        self.depth(1)
+        self.wait_for(lambda: status("pool")["expired"] == 1)
+        self.assertEqual(status("pool")["active"], 1)
+        self.assertEqual(status("contention")["waiting"], 1)
+        self.submit(holder)
+        self.assertEqual(self.verify(holder, 4)["stop"], 9)
+        self.receive(other)
+        self.settle(other)
+        self.settle(self.start("expired"))
+
+    def test_pressure_restart_and_isolated_receipts(self):
+        for key in ("west", "east"):
+            self.settle(self.start(key))
+        for cycle in range(4):
+            first = self.start("west", "--pool-mib=180", kind="partial")
+            second = self.start("east", "--pool-mib=180", kind="partial")
+            pair = status("pool")
+            self.assertEqual(pair["active"], 2)
+            self.assertLessEqual(pair["ram_reserved_bytes"], 180 * MIB)
+            self.submit(first)
+            self.submit(second)
+            reports = [self.verify(job, 2) for job in (first, second)]
+            data = [r["measured"] for r in reports]
+            for r in reports:
+                self.assertEqual((r["stop"], r["bytes"]), (4, 64))
+                self.assertTrue(r["measured"]["warning"])
+                self.assertEqual(r["measured"]["placement"], "cpu_buffers")
+            self.assertEqual([m["context_selected"] for m in data], [2048, 1024])
+            self.assertEqual([m["token_ceiling"] for m in data], [64, 64])
+            print(
+                "PRESSURE",
+                json.dumps(
+                    {
+                        "cycle": cycle,
+                        "pool": pair,
+                        "context": [m["context_selected"] for m in data],
+                        "ceiling": [m["token_ceiling"] for m in data],
+                        "peak": [m["rss_peak_bytes"] for m in data],
+                    },
+                    sort_keys=True,
+                ),
+            )
+            self.idle()
+            for key in ("west", "east"):
+                self.settle(self.start(key))
+        solo = self.start("west", "--pool-mib=180", kind="partial")
+        self.submit(solo)
+        reply = self.verify(solo, 2)
+        self.assertEqual((reply["bytes"], reply["measured"]["context_selected"]), (128, 2048))
+        self.assertNotEqual(self.pins["west"], self.pins["east"])
+        for key in ("west", "east"):
+            raw = (self.root / key / (A + ".sdp")).read_bytes()
+            rows = snapshot_rows(raw, A, False)
+            self.assertEqual(len(rows), 4)
+            self.assertNotIn(b"east" if key == "west" else b"west", raw)
+
+    def test_duplicate_receipt_cancel_and_recover(self):
+        self.settle(self.start("saved"))
+        holder = self.start("other", "--pool-mib=192")
+        for _ in range(3):
+            job = self.start("saved", kind="duplicate")
+            self.submit(job)
+            self.verify(job, duplicate=True)
+            job = self.start("saved", kind="cancel")
+            self.submit(job, "a" * 850)
+            self.verify(job, 5)
+            self.assertEqual(status("pool")["active"], 1)
+        self.settle(holder)
+        self.settle(self.start("saved"))
+
+
+if __name__ == "__main__":
+    if sys.argv[2:3] == ["controller"]:
+        controller()
+    else:
+        unittest.main(argv=[sys.argv[0]], verbosity=2)

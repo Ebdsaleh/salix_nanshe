@@ -3,6 +3,12 @@
 #include <memory>
 
 namespace interop {
+// Only verified PCI coordinates may separate GPU charges. Unknown shares every bucket.
+std::uint32_t pciKey(const char *id) noexcept;
+struct DeviceSample {
+    Id available = 0, total = 0;
+    std::uint32_t key = 0;
+};
 // One model child owns one non-inheritable kernel lock. Access passes from
 // loader to inference worker to connection owner through existing joins.
 class Reservation {
@@ -14,8 +20,13 @@ class Reservation {
     ~Reservation();
     Reservation(const Reservation &) = delete;
     Reservation &operator=(const Reservation &) = delete;
-    Limit sample(const ModelPolicy &, const HostUse &, const Ledger &);
+    // No allocation of model weights until the combined RAM/device grant.
+    void acquire(const ModelPolicy &, const Startup &, Ledger &, const std::function<DeviceSample()> &);
+    Limit sample(const ModelPolicy &, const HostUse &, Ledger &);
+    // Local governor veto: record observed debt without renewing a grant.
+    void withdraw(const HostUse &, const Buffers &) noexcept;
     bool valid() noexcept;
     static std::string snapshot();
+    static std::string contention();
 };
 } // namespace interop

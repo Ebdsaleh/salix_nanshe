@@ -1,15 +1,32 @@
 #include "Reservations.h"
+#include <array>
+#include <future>
 #include <iostream>
+#include <thread>
 using namespace interop;
+// Preserve the exact failing predicate in developer and native CTest output.
+#define CHECK_POOL(expr)                                                                                     \
+    do {                                                                                                     \
+        if (!(expr))                                                                                         \
+            throw std::runtime_error("pool assertion: " #expr);                                              \
+    } while (false)
 int main() {
     constexpr Id mb = Id{1} << 20;
-    ModelPolicy p =
-        options("granite", {"--pool-mib=192", "--pool-vram-mib=100", "--gpu-layers=2", "--lease-ms=10000"});
+    ModelPolicy p = options("granite", {"--pool-mib=192", "--pool-vram-mib=100", "--gpu-layers=2",
+                                        "--lease-ms=10000", "--pool-wait-ms=1750"});
     auto roundtrip = options("granite", p.arguments(false));
-    require(roundtrip.poolMiB == 192 && roundtrip.poolVramMiB == 100 && roundtrip.leaseMs == 10000);
-    for (const auto &bad :
-         {"--pool-mib=0", "--pool-vram-mib=1", "--lease-ms=249", "--lease-ms=30001", "--pool-mib=01"})
-        require(attempt([&] { options("granite", {bad}); }) != Start::Ready);
+    CHECK_POOL(roundtrip.poolMiB == 192 && roundtrip.poolVramMiB == 100 && roundtrip.leaseMs == 10000 &&
+               roundtrip.poolWaitMs == 1750);
+    for (const auto &bad : {"--pool-mib=0", "--pool-vram-mib=1", "--lease-ms=249", "--lease-ms=30001",
+                            "--pool-mib=01", "--pool-wait-ms=0", "--pool-wait-ms=5001", "--pool-wait-ms=01"})
+        CHECK_POOL(attempt([&] { options("granite", {bad}); }) != Start::Ready);
+    CHECK_POOL(attempt([] { options("fixture", {"--pool-wait-ms=5"}); }) != Start::Ready);
+    CHECK_POOL(attempt([] { options("granite", {"--pool-wait-ms=1", "--pool-wait-ms=1"}); }) != Start::Ready);
+    CHECK_POOL(pciKey("0000:AF:1f.7") && pciKey("0000:AF:1f.7") == pciKey("00000000:af:1F.7"));
+    for (const auto *bad : {"0000:01:20.0", "0000:01:00.8", "00:01:00.0", "0000-01:00.0", "0000:0g:01.0",
+                            "CUDA:0", "", "0000:11:11.1extra"})
+        CHECK_POOL(!pciKey(bad));
+    CHECK_POOL(!pciKey(nullptr));
     HostUse u;
     u.host.ram_available = 1800 * mb;
     u.host.ram_total = 2048 * mb;
@@ -20,31 +37,107 @@ int main() {
     l.vramTotal = 4096 * mb;
     l.deviceEstimate = 66 * mb;
     auto snapshot = Reservation::snapshot();
-    require(snapshot.find("\"active\":0,") != std::string::npos);
+    CHECK_POOL(snapshot.find("\"active\":0,") != std::string::npos);
     {
         Reservation a, b;
-        require(a.sample(p, u, l) == Limit::None && a.valid());
-        require(b.sample(p, u, l) == Limit::Device && !b.valid());
+        CHECK_POOL(a.sample(p, u, l) == Limit::None && a.valid());
+        CHECK_POOL(b.sample(p, u, l) == Limit::Device && !b.valid());
         l.buffers.device = true;
         l.buffers.device_total = 101 * mb;
         l.buffers.free_vram = 1500 * mb;
-        require(a.sample(p, u, l) == Limit::Device && !a.valid());
+        CHECK_POOL(a.sample(p, u, l) == Limit::Device && !a.valid());
     }
-    require(Reservation::snapshot() == snapshot);
+    CHECK_POOL(Reservation::snapshot() == snapshot);
+    {
+        auto gpuPolicy = p;
+        gpuPolicy.poolMiB = 512;
+        Reservation a, b, same, unknown;
+        auto one = l;
+        one.buffers = {};
+        one.deviceKey = pciKey("0000:01:00.0");
+        auto two = one;
+        two.deviceKey = pciKey("0000:02:00.0");
+        CHECK_POOL(a.sample(gpuPolicy, u, one) == Limit::None);
+        CHECK_POOL(b.sample(gpuPolicy, u, two) == Limit::None);
+        CHECK_POOL(same.sample(gpuPolicy, u, one) == Limit::Device);
+        auto ambiguous = one;
+        ambiguous.deviceKey = 0;
+        CHECK_POOL(unknown.sample(gpuPolicy, u, ambiguous) == Limit::Device);
+        CHECK_POOL(a.sample(gpuPolicy, u, two) == Limit::Device && !a.valid());
+        CHECK_POOL(!same.valid() && b.valid());
+        std::cout << "PASS distinct PCI budgets, same-device refusal, unknown sharing and device switch veto "
+                     "(simulated)\n";
+    }
+    CHECK_POOL(Reservation::snapshot() == snapshot);
     {
         Reservation a, b;
         ModelPolicy cpu;
         cpu.poolMiB = 192;
         Ledger host;
         host.cost = l.cost;
-        require(a.sample(cpu, u, host) == Limit::None && b.sample(cpu, u, host) == Limit::None);
+        CHECK_POOL(a.sample(cpu, u, host) == Limit::None && b.sample(cpu, u, host) == Limit::None);
         u.rss = 127 * mb;
-        require(b.sample(cpu, u, host) == Limit::Buffers);
-        u.rss = 10 * mb;
-        u.host.ram_available = 480 * mb;
-        require(a.sample(cpu, u, host) == Limit::Host);
+        CHECK_POOL(b.sample(cpu, u, host) == Limit::Buffers);
+        // A rejected worker is still resident. The snapshot must charge
+        // 66 + 127 MiB and exclude new grants until its handle closes.
+        CHECK_POOL(Reservation::snapshot().find("\"ram_reserved_bytes\":" + std::to_string(193 * mb) + ",") !=
+                   std::string::npos);
+        CHECK_POOL(!b.valid() && b.sample(cpu, u, host) == Limit::Buffers);
+        CHECK_POOL(a.sample(cpu, u, host) == Limit::Buffers);
     }
-    require(Reservation::snapshot() == snapshot);
+    CHECK_POOL(Reservation::snapshot() == snapshot);
+    {
+        ModelPolicy cpu;
+        Ledger host;
+        host.cost = l.cost;
+        Reservation a, b;
+        u.rss = 10 * mb;
+        CHECK_POOL(a.sample(cpu, u, host) == Limit::None);
+        CHECK_POOL(b.sample(cpu, u, host) == Limit::None);
+        u.host.ram_available = 480 * mb;
+        CHECK_POOL(a.sample(cpu, u, host) == Limit::Host);
+    }
+    CHECK_POOL(Reservation::snapshot() == snapshot);
+    {
+        ModelPolicy cpu;
+        Ledger host;
+        host.cost = l.cost;
+        u.host.ram_available = 1800 * mb;
+        u.rss = 10 * mb;
+        std::array<std::unique_ptr<Reservation>, 16> holders;
+        for (auto &holder : holders) {
+            holder = std::make_unique<Reservation>();
+            CHECK_POOL(holder->sample(cpu, u, host) == Limit::None);
+        }
+        Reservation overflow;
+        CHECK_POOL(overflow.sample(cpu, u, host) == Limit::Buffers);
+        u.rss = 104 * mb;
+        holders[0]->withdraw(u, {});
+        CHECK_POOL(!holders[0]->valid() && holders[0]->sample(cpu, u, host) == Limit::Buffers);
+        CHECK_POOL(Reservation::snapshot().find(
+                       "\"ram_reserved_bytes\":" + std::to_string((15 * 66 + 104) * mb) + ",") !=
+                   std::string::npos);
+        // Distinct handles in this process also contend, including on Windows.
+        auto waiting = std::async(std::launch::async, [&] {
+            ModelPolicy policy;
+            policy.poolWaitMs = 3000;
+            Ledger trial;
+            trial.cost = l.cost;
+            Reservation queued;
+            queued.acquire(policy, Startup{UINT64_MAX, {}}, trial, {});
+            return queued.valid();
+        });
+        bool observed = false;
+        for (int i = 0; i < 150 && !observed; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            observed = Reservation::contention().find("\"waiting\":1,") != std::string::npos;
+        }
+        holders[0].reset();
+        CHECK_POOL(observed && waiting.get());
+        CHECK_POOL(Reservation::contention().find("\"waiting\":0,") != std::string::npos);
+        std::cout << "PASS slot saturation, withdrawn debt held to retirement and queued reacquisition\n";
+    }
+    CHECK_POOL(Reservation::snapshot() == snapshot);
     std::cout << "PASS kernel-backed lease slots, policy roundtrip, synthetic RAM and device competition and "
                  "recovery\n";
 }

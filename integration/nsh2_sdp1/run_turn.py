@@ -51,6 +51,7 @@ def main():
         "rss-mib",
         "vram-mib",
         "pool-mib",
+        "pool-wait-ms",
         "pool-vram-mib",
         "lease-ms",
     ):
@@ -83,6 +84,7 @@ def main():
         ("context", 256, 2048),
         ("pool_mib", 1, 4294967295),
         ("pool_vram_mib", 1, 4294967295),
+        ("pool_wait_ms", 1, 5000),
         ("lease_ms", 250, 30000),
         ("rss_mib", 1, 4294967295),
         ("vram_mib", 1, 4294967295),

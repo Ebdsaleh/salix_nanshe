@@ -5,6 +5,7 @@
 #include <cstdio>
 #ifdef PACKET_LLAMA
 #include <engine/llama/GraniteConversationEngine.h>
+#include <ggml-backend.h>
 #endif
 namespace interop {
 namespace {
@@ -42,6 +43,19 @@ class Tokens final : public ITokenBackend {
 };
 #ifdef PACKET_LLAMA
 using namespace nanshe::engine::llama;
+// Mirror Llama_Engine's strict selection of the first CUDA registry device.
+// Never use the process-local ordinal as a physical pool identity.
+DeviceSample selectedDevice() {
+    const auto probe = Llama_Engine::probe_cuda();
+    demand(probe.device, Start::Cuda);
+    auto reg = ggml_backend_reg_by_name("CUDA");
+    demand(reg && ggml_backend_reg_dev_count(reg), Start::Cuda);
+    auto dev = ggml_backend_reg_dev_get(reg, 0);
+    demand(dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU, Start::Cuda);
+    ggml_backend_dev_props props{};
+    ggml_backend_dev_get_props(dev, &props);
+    return {probe.free_vram, probe.total_vram, pciKey(props.device_id)};
+}
 class CheckLoad final : public LoadObserver {
     Turn &turn;
     bool vetoed = false;
@@ -58,6 +72,8 @@ class CheckLoad final : public LoadObserver {
             if (point == LoadPoint::Backend)
                 fault = turn.policy.gpuLayers ? Start::Cuda : Start::Backend;
             if (point == LoadPoint::Device || (point == LoadPoint::Ready && turn.policy.gpuLayers)) {
+                if (point == LoadPoint::Device)
+                    demand(turn.ledger.deviceKey == selectedDevice().key, Start::DeviceBudget);
                 demand(turn.ledger.deviceRoom(turn.policy, available, total, point == LoadPoint::Device),
                        Start::DeviceBudget);
             }
@@ -70,7 +86,10 @@ class CheckLoad final : public LoadObserver {
             const auto now = SteadyMonoClock{}.now_ms();
             if (now >= turn.ledger.next || point != LoadPoint::Tensor) {
                 const auto usage = observe(now);
-                demand(!turn.ledger.update(turn.policy, usage, SteadyMonoClock{}.now_ms()), Start::Pressure);
+                if (turn.ledger.update(turn.policy, usage, SteadyMonoClock{}.now_ms())) {
+                    turn.reservation.withdraw(usage, turn.ledger.buffers);
+                    throw StartupError{Start::Pressure};
+                }
                 turn.admit(usage);
             }
             return true;
@@ -99,8 +118,12 @@ class Engine final : public IEngine, public ITypedEngine {
         if (!force && now < r.next)
             return false;
         const auto sample = observe(now);
-        return r.update(turn.policy, sample, SteadyMonoClock{}.now_ms()) ||
-               r.account(turn.policy, model->usage()) || !turn.renew(sample);
+        const auto buffers = model->usage();
+        if (r.update(turn.policy, sample, SteadyMonoClock{}.now_ms()) || r.account(turn.policy, buffers)) {
+            turn.reservation.withdraw(sample, buffers);
+            return true;
+        }
+        return !turn.renew(sample);
     }
     std::function<bool()> probe = [this] { return poll(false); };
 #endif
@@ -115,7 +138,7 @@ class Engine final : public IEngine, public ITypedEngine {
         auto &ledger = turn.ledger;
         auto sample = observe(clock.now_ms());
         ledger.choose(turn.policy, sample, footprint, clock.now_ms());
-        turn.admit(sample);
+        turn.reservation.acquire(turn.policy, turn.startup, ledger, selectedDevice);
         const auto profile =
             turn.policy.qwen ? ConversationModelProfile::Qwen4 : ConversationModelProfile::Granite33;
         auto pending = std::make_unique<GraniteConversationEngine>(
@@ -129,11 +152,16 @@ class Engine final : public IEngine, public ITypedEngine {
         const auto usage = pending->usage();
         sample = observe(clock.now_ms());
         ledger.loaded = sample.rss;
-        demand(!ledger.update(turn.policy, sample, clock.now_ms()), Start::Pressure);
-        if (ledger.account(turn.policy, usage))
+        if (ledger.update(turn.policy, sample, clock.now_ms())) {
+            turn.reservation.withdraw(sample, usage);
+            throw StartupError{Start::Pressure};
+        }
+        if (ledger.account(turn.policy, usage)) {
+            turn.reservation.withdraw(sample, usage);
             throw StartupError{ledger.limit == Limit::Device    ? Start::DeviceBudget
                                : ledger.limit == Limit::Buffers ? Start::Reservation
                                                                 : Start::Telemetry};
+        }
         turn.admit(sample);
         demand(std::filesystem::file_size(file) == footprint.bytes &&
                    std::filesystem::last_write_time(file) == modified,

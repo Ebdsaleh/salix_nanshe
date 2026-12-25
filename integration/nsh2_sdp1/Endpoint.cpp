@@ -289,6 +289,10 @@ void serve(const Link &link, Worker &worker, History &history, Turn &turn, const
 } // namespace
 
 int launch(int argc, char **argv) {
+    if (argc == 2 && std::string(argv[1]) == "--describe-contention") {
+        std::puts(Reservation::contention().c_str());
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--describe-pool") {
         std::puts(Reservation::snapshot().c_str());
         return 0;
@@ -348,11 +352,11 @@ int launch(int argc, char **argv) {
     // No options supplied by packet content. One explicit launch per user
     // gesture.
 #ifdef _WIN32
-    require(argc >= 10 && argc <= 25 && std::string(argv[1]) == "--windows");
+    require(argc >= 10 && argc <= 26 && std::string(argv[1]) == "--windows");
     auto parent = win::launcher(argv[9]);
     constexpr int modelIndex = 10;
 #else
-    require(argc >= 8 && argc <= 23 && std::string(argv[1]) == "--inherited");
+    require(argc >= 8 && argc <= 24 && std::string(argv[1]) == "--inherited");
     constexpr int modelIndex = 8;
 #endif
     Turn turn;

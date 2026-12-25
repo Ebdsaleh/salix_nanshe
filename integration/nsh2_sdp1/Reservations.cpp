@@ -2,6 +2,8 @@
 #include <core/GenerationTurn.h>
 #include <algorithm>
 #include <chrono>
+#include <array>
+#include <cstring>
 #include <locale>
 #include <sstream>
 #include <thread>
@@ -16,11 +18,47 @@
 #endif
 
 namespace interop {
+std::uint32_t pciKey(const char *id) noexcept {
+    // Accept only canonical dddd:bb:dd.f or its zero-extended CUDA domain.
+    if (!id)
+        return 0;
+    const auto n = std::strlen(id);
+    if (n == 16 && std::strncmp(id, "0000", 4) == 0)
+        id += 4;
+    else if (n != 12)
+        return 0;
+    if (id[4] != ':' || id[7] != ':' || id[10] != '.')
+        return 0;
+    std::uint32_t fields[4]{};
+    unsigned index = 0;
+    for (unsigned i = 0; i < 12; ++i) {
+        if (i == 4 || i == 7 || i == 10) {
+            ++index;
+            continue;
+        }
+        const char c = id[i];
+        unsigned digit;
+        if (c >= '0' && c <= '9')
+            digit = c - '0';
+        else if (c >= 'a' && c <= 'f')
+            digit = 10 + c - 'a';
+        else if (c >= 'A' && c <= 'F')
+            digit = 10 + c - 'A';
+        else
+            return 0;
+        fields[index] = fields[index] * 16 + digit;
+    }
+    if (fields[2] > 31 || fields[3] > 7)
+        return 0;
+    return 1u + ((fields[0] << 16) | (fields[1] << 8) | (fields[2] << 3) | fields[3]);
+}
 namespace {
 constexpr unsigned slots = 16;
 constexpr Id format = 0x314c4f4f5048534eULL;
 constexpr Id mib = Id{1} << 20;
-Id clockMs() { return core::SteadyMonoClock{}.now_ms(); }
+Id clockMs() {
+    return core::SteadyMonoClock{}.now_ms();
+}
 struct Entry {
     Id magic = format, owner = 0, birth = 0, expiry = 0, rss = 0, ram = 0, gpu = 0, device = 0, ramCap = 0,
        gpuCap = 0;
@@ -36,7 +74,7 @@ void cap(Id &current, Id bound) {
 }
 struct Totals {
     Id count = 0, expired = 0, ram = 0, rss = 0, gpu = 0, device = 0, ramCap = 0, gpuCap = 0;
-    void include(const Entry &r, Id now) {
+    void include(const Entry &r, Id now, std::uint32_t key = 0) {
         require(r.magic == format && r.owner && r.birth && r.expiry >= r.birth && r.ram >= r.rss && r.ram &&
                 r.gpu >= r.device);
         ++count;
@@ -44,10 +82,15 @@ struct Totals {
             ++expired;
         add(ram, r.ram);
         add(rss, r.rss);
-        add(gpu, r.gpu);
-        add(device, r.device);
         cap(ramCap, r.ramCap);
-        cap(gpuCap, r.gpuCap);
+        // B10 wrote a 32-bit PID. Its high half is zero (unknown). Old readers
+        // still charge all GPUs together, and all versions charge all host RAM.
+        const auto peer = static_cast<std::uint32_t>(r.owner >> 32);
+        if (!key || !peer || peer == key) {
+            add(gpu, r.gpu);
+            add(device, r.device);
+            cap(gpuCap, r.gpuCap);
+        }
     }
 };
 // Stable user-local file. Only locked records have meaning. Locks live beyond
@@ -59,7 +102,7 @@ class Registry {
     int file = -1;
 #endif
   public:
-    Registry() {
+    explicit Registry(bool queue = false) {
 #ifdef _WIN32
         wchar_t base[MAX_PATH]{};
         require(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, base) == S_OK);
@@ -67,9 +110,10 @@ class Registry {
         require(path.size() > 3 && path.substr(1, 2) == L":\\" &&
                 GetDriveTypeW(path.substr(0, 3).c_str()) == DRIVE_FIXED);
         win::Security sec(false);
-        file = win::Handle(CreateFileW((path + L"\\SalixNanshe-reservations-v1.bin").c_str(),
-                                       GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                       sec.attributes(), OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        file = win::Handle(CreateFileW(
+            (path + (queue ? L"\\SalixNanshe-waiters-v1.bin" : L"\\SalixNanshe-reservations-v1.bin")).c_str(),
+            GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, sec.attributes(), OPEN_ALWAYS,
+            FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
         BY_HANDLE_FILE_INFORMATION info{};
         require(bool(file) && GetFileType(file.get()) == FILE_TYPE_DISK &&
                 GetFileInformationByHandle(file.get(), &info) &&
@@ -78,7 +122,8 @@ class Registry {
                 info.nFileSizeLow <= slots * sizeof(Entry));
         sec.verify(file.get());
 #else
-        const auto name = "/tmp/.salix-nanshe-reservations-v1-" + std::to_string(geteuid());
+        const auto name = (queue ? "/tmp/.salix-nanshe-waiters-v1-" : "/tmp/.salix-nanshe-reservations-v1-") +
+                          std::to_string(geteuid());
         file = ::open(name.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
         struct stat st{};
         if (file < 0 || fstat(file, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
@@ -120,8 +165,8 @@ class Registry {
 #endif
         return false;
     }
-    void data(unsigned slot, Entry &row, bool writing) {
-        const auto off = (slot - 1) * sizeof(Entry);
+    template <class Row> void data(unsigned slot, Row &row, bool writing) {
+        const auto off = (slot - 1) * sizeof(Row);
 #ifdef _WIN32
         LARGE_INTEGER pos{};
         pos.QuadPart = static_cast<LONGLONG>(off);
@@ -136,7 +181,7 @@ class Registry {
         require(n == static_cast<ssize_t>(sizeof row));
 #endif
     }
-    Totals peers(unsigned mine, unsigned &freeSlot, Id now) {
+    Totals peers(unsigned mine, unsigned &freeSlot, Id now, std::uint32_t key = 0) {
         Totals result;
         for (unsigned i = 1; i <= slots; ++i) {
             if (i == mine)
@@ -148,7 +193,7 @@ class Registry {
             } else {
                 Entry row;
                 data(i, row, false);
-                result.include(row, now);
+                result.include(row, now, key);
             }
         }
         return result;
@@ -171,6 +216,92 @@ struct Transaction {
         }
     }
 };
+// Queue records never grant memory. The active registry's transaction lock
+// serializes both files. A queued child retains only its own waiter lock
+// between polls, so a blocked load never prevents renewals or retirement.
+struct Ticket {
+    Id tag = 0x315449415748534eULL, number = 0, since = 0, until = 0;
+};
+struct Line {
+    unsigned depth = 0, expired = 0, free = 0, first = 0;
+    Id last = 0, oldest = UINT64_MAX;
+};
+struct Queue {
+    Registry file{true};
+    unsigned slot = 0;
+    Ticket mine;
+    Line inspect(Id now) {
+        Line line;
+        std::array<Id, slots> seen{};
+        for (unsigned i = 1; i <= slots; ++i) {
+            if (i != slot && file.lock(i)) {
+                file.lock(i, false);
+                if (!line.free)
+                    line.free = i;
+                continue;
+            }
+            Ticket t;
+            file.data(i, t, false);
+            require(t.tag == mine.tag && t.number && t.number < UINT64_MAX && t.since <= now &&
+                    t.until > t.since && t.until - t.since <= 5000);
+            if (i == slot)
+                require(t.number == mine.number && t.since == mine.since && t.until == mine.until);
+            if (now >= t.until) {
+                ++line.expired;
+                continue;
+            }
+            for (unsigned k = 0; k < line.depth; ++k)
+                require(t.number != seen[k]);
+            seen[line.depth++] = t.number;
+            if (t.number < line.oldest) {
+                line.first = i;
+                line.oldest = t.number;
+            }
+            line.last = std::max(line.last, t.number);
+        }
+        return line;
+    }
+    bool enqueue(const Line &line, Id now, Id until) {
+        if (!line.free || line.last >= UINT64_MAX - 1 || now >= until)
+            return false;
+        require(file.lock(line.free));
+        slot = line.free;
+        mine.number = line.last + 1;
+        mine.since = now;
+        mine.until = until;
+        file.data(slot, mine, true);
+        return true;
+    }
+    void leave() {
+        if (slot)
+            file.lock(slot, false);
+        slot = 0;
+    }
+};
+
+// Tighten only before any weights are loaded. The original planner verified
+// the larger cost. Shrinking whole KV blocks never expands its grant.
+void adapt(Ledger &l, const ModelPolicy &p, const Totals &others) {
+    Id ceiling = others.ramCap;
+    cap(ceiling, p.poolMiB * mib);
+    if (!ceiling || !l.initial || !l.context)
+        return;
+    Id left = ceiling > others.ram ? ceiling - others.ram : 0;
+    left = left > *l.initial ? left - *l.initial : 0;
+    const Id perToken = l.cost.kv / l.context;
+    require(perToken && perToken * l.context == l.cost.kv);
+    if (left < l.cost.reservation() || (others.count && left - l.cost.reservation() < 48 * mib)) {
+        l.warning = true;
+        l.context = std::min(l.context, 1024u);
+        l.cost.kv = perToken * l.context;
+        while (l.context > 256 && l.cost.reservation() > left) {
+            l.context -= 256;
+            l.cost.kv = perToken * l.context;
+        }
+        l.reduced = l.context < l.requested;
+        l.tokens = l.tokenLimit(p.tokens);
+    }
+}
 } // namespace
 
 struct Reservation::State {
@@ -178,8 +309,8 @@ struct Reservation::State {
     unsigned slot = 0;
     bool revoked = false;
     Entry mine;
-    bool matches(Id now) {
-        if (!slot || now >= mine.expiry)
+    bool matches(Id now, bool checkTime = true) {
+        if (!slot || (checkTime && now >= mine.expiry))
             return false;
         Entry old;
         reg.data(slot, old, false);
@@ -188,23 +319,38 @@ struct Reservation::State {
                old.gpu == mine.gpu && old.device == mine.device && old.ramCap == mine.ramCap &&
                old.gpuCap == mine.gpuCap;
     }
-    Limit renew(const ModelPolicy &p, const HostUse &u, const Ledger &l) {
-        Transaction guard(reg);
-        const Id now = clockMs();
+    void charge(Id resident, Id device, Id ramCharge, Id gpuCharge) {
+        mine.ram = std::max(mine.ram, ramCharge);
+        mine.gpu = std::max(mine.gpu, gpuCharge);
+        mine.rss = resident;
+        mine.device = device;
+        reg.data(slot, mine, true);
+    }
+    // Caller holds the transaction. A failed renewal cannot publish a
+    // successful lease or hide a measured overrun while the model unwinds.
+    Limit reconcile(const ModelPolicy &p, const HostUse &u, Ledger &l, Id now,
+                    const DeviceSample *device = nullptr) {
         if (slot && !matches(now))
             return Limit::Buffers;
         unsigned freeSlot = 0;
-        auto totals = reg.peers(slot, freeSlot, now);
+        if (slot && (mine.owner >> 32) != l.deviceKey)
+            return Limit::Device;
+        auto totals = reg.peers(slot, freeSlot, now, l.deviceKey);
         if (!slot && !freeSlot)
             return Limit::Buffers;
         if (!u.rss || !u.host.ram_available)
             return Limit::Unknown;
+        if (!slot && l.context)
+            adapt(l, p, totals);
+        if (device && !l.deviceRoom(p, device->available, device->total, true))
+            return Limit::Device;
         Entry row;
 #ifdef _WIN32
         row.owner = GetCurrentProcessId();
 #else
         row.owner = static_cast<Id>(getpid());
 #endif
+        row.owner |= Id(l.deviceKey) << 32;
         row.birth = slot ? mine.birth : now;
         row.expiry = now + p.leaseMs;
         row.rss = *u.rss;
@@ -219,10 +365,18 @@ struct Reservation::State {
         row.gpu = std::max(l.deviceEstimate.value_or(0), row.device);
         row.ramCap = p.poolMiB * mib;
         row.gpuCap = p.poolVramMiB * mib;
+        if (slot && (row.ram > mine.ram || row.gpu > mine.gpu)) {
+            // Keep at least the measured high charge even if the new request
+            // must be withdrawn. Do not extend the old deadline on refusal.
+            charge(row.rss, row.device, row.ram, row.gpu);
+        }
         totals.include(row, now);
+        if (totals.count > 1 && totals.ramCap &&
+            (totals.ram >= totals.ramCap || totals.ramCap - totals.ram < 48 * mib))
+            l.warning = true;
         if (totals.ramCap && totals.ram > totals.ramCap)
             return Limit::Buffers;
-        if (totals.gpuCap && totals.gpu > totals.gpuCap)
+        if (row.gpu && totals.gpuCap && totals.gpu > totals.gpuCap)
             return Limit::Device;
         const auto policy = resources(p);
         const auto reserve = core::ram_reserve(u.host, policy);
@@ -241,7 +395,8 @@ struct Reservation::State {
             core::CapSample gpu;
             gpu.vram_total = l.vramTotal;
             const auto keep = core::gpu_reserve(gpu, policy);
-            const Id free = l.buffers.device ? l.buffers.free_vram : l.vramBefore.value_or(0);
+            const Id free =
+                l.buffers.device ? l.buffers.free_vram : l.vramLow.value_or(l.vramBefore.value_or(0));
             if (!gpu.vram_total || free <= keep || totals.gpu - totals.device > free - keep)
                 return Limit::Device;
         }
@@ -256,14 +411,99 @@ struct Reservation::State {
 };
 Reservation::Reservation() = default;
 Reservation::~Reservation() = default;
-Limit Reservation::sample(const ModelPolicy &p, const HostUse &u, const Ledger &l) {
+void Reservation::acquire(const ModelPolicy &p, const Startup &startup, Ledger &l,
+                          const std::function<DeviceSample()> &probe) {
+    require(!state);
+    p.validate(false);
+    const Id until = std::min(startup.deadline, clockMs() + p.poolWaitMs);
+    Limit why = Limit::Buffers;
+    startup.check();
+    // No peer retirement can fix an intrinsically impossible host limit.
+    // Reject it before it can occupy the head of the admission queue.
+    if (p.poolMiB && l.initial && l.context) {
+        auto minimum = l.cost;
+        minimum.kv = minimum.kv / l.context * 256;
+        const Id capBytes = p.poolMiB * mib;
+        if (*l.initial >= capBytes || minimum.reservation() > capBytes - *l.initial) {
+            l.blocked(Limit::Buffers);
+            throw StartupError{Start::Reservation};
+        }
+    }
+    try {
+        state = std::make_unique<State>();
+        state->revoked = true;
+        Queue queue;
+        for (;;) {
+            startup.check();
+            if (queue.slot && clockMs() >= until)
+                break;
+            DeviceSample device;
+            if (p.gpuLayers) {
+                device = probe();
+                if (p.poolVramMiB && p.poolVramMiB * mib <= Footprint::scratch) {
+                    why = Limit::Device;
+                    break;
+                }
+            }
+            const auto usage = observe(clockMs());
+            {
+                Transaction guard(state->reg);
+                startup.check();
+                const Id now = clockMs();
+                if (queue.slot && now >= until)
+                    break;
+                const auto line = queue.inspect(now);
+                if (!line.first || line.first == queue.slot) {
+                    if (l.update(p, usage, now)) {
+                        why = l.limit;
+                        break;
+                    }
+                    auto trial = l;
+                    trial.deviceKey = device.key;
+                    why = state->reconcile(p, usage, trial, now, p.gpuLayers ? &device : nullptr);
+                    if (why == Limit::None) {
+                        queue.leave();
+                        l = trial;
+                        state->revoked = false;
+                        return;
+                    }
+                    if (why == Limit::Unknown || trial.limit == Limit::Device) {
+                        l = trial;
+                        break;
+                    }
+                }
+                if (!queue.slot && (!p.poolWaitMs || !queue.enqueue(line, now, until)))
+                    break;
+            }
+            const auto now = clockMs();
+            if (now < until)
+                std::this_thread::sleep_for(std::chrono::milliseconds(std::min<Id>(10, until - now)));
+        }
+    } catch (const StartupError &) {
+        throw;
+    } catch (const std::bad_alloc &) {
+        throw;
+    } catch (...) {
+        why = Limit::Unknown;
+    }
+    startup.check();
+    l.blocked(why);
+    throw StartupError{why == Limit::Device    ? Start::DeviceBudget
+                       : why == Limit::Unknown ? Start::Telemetry
+                       : why == Limit::Buffers ? Start::Reservation
+                                               : Start::Pressure};
+}
+Limit Reservation::sample(const ModelPolicy &p, const HostUse &u, Ledger &l) {
     try {
         if (!state)
             state = std::make_unique<State>();
         if (state->revoked)
             return Limit::Buffers;
         state->revoked = true;
-        auto result = state->renew(p, u, l);
+        Transaction guard(state->reg);
+        if (!state->slot && Queue{}.inspect(clockMs()).first)
+            return Limit::Buffers;
+        auto result = state->reconcile(p, u, l, clockMs());
         state->revoked = result != Limit::None;
         return result;
     } catch (const StartupError &e) {
@@ -272,6 +512,22 @@ Limit Reservation::sample(const ModelPolicy &p, const HostUse &u, const Ledger &
         throw;
     } catch (...) {
         return Limit::Unknown;
+    }
+}
+void Reservation::withdraw(const HostUse &usage, const Buffers &buffers) noexcept {
+    if (!state || !state->slot)
+        return;
+    state->revoked = true;
+    try {
+        Transaction guard(state->reg);
+        // Never revive a lease or release a slot just because the time elapsed.
+        if (!state->matches(clockMs(), false))
+            return;
+        const auto resident = usage.rss.value_or(state->mine.rss);
+        const auto gpu = buffers.device ? buffers.device_total : state->mine.device;
+        state->charge(resident, gpu, resident, gpu);
+    } catch (...) {
+        // Keep the original lock through teardown, with no receipt authority.
     }
 }
 bool Reservation::valid() noexcept {
@@ -283,6 +539,15 @@ bool Reservation::valid() noexcept {
     } catch (...) {
         return false;
     }
+}
+std::string Reservation::contention() {
+    Registry reg;
+    Queue queue;
+    Transaction guard(reg);
+    const auto line = queue.inspect(clockMs());
+    return "{\"contract\":\"nanshe.contention/1\",\"capacity\":" + std::to_string(slots) +
+           ",\"waiting\":" + std::to_string(line.depth) +
+           ",\"expired_waiters\":" + std::to_string(line.expired) + "}";
 }
 std::string Reservation::snapshot() {
     Registry reg;

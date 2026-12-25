@@ -46,6 +46,7 @@ if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_include_directories(nanshe_llama_engine PRIVATE "${root}/vendor/llama-cpp/src")
         target_compile_definitions(nanshe_llama_engine PRIVATE NANSHE_PACKET_MEMORY=1)
         target_sources(nanshe-packet PRIVATE "${root}/src/engine/llama/GraniteConversationEngine.cpp")
+        target_include_directories(nanshe-packet SYSTEM PRIVATE "${root}/vendor/llama-cpp/ggml/include")
         target_link_libraries(nanshe-packet PRIVATE nanshe_llama_engine nanshe_gpu_policy)
         target_compile_definitions(nanshe-packet PRIVATE PACKET_LLAMA=1)
     endif()
@@ -122,6 +123,9 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_test(NAME sdp1.controllers COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/pool_tests.py"
             "$<TARGET_FILE:nanshe-packet>")
         set_tests_properties(sdp1.controllers PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+        add_test(NAME sdp1.sustained COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/sustained_tests.py"
+            "$<TARGET_FILE:nanshe-packet>")
+        set_tests_properties(sdp1.sustained PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
     endif()
     add_test(NAME sdp1.service COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/service_tests.py"
         "$<TARGET_FILE:nanshe-packet>" ${service_options})
