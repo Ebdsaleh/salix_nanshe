@@ -1,4 +1,5 @@
-// Single-use, controller-launched interoperability endpoint. No public listener.
+// Single-use, controller-launched interoperability endpoint. No public
+// listener.
 #include "Turn.h"
 #include <algorithm>
 #include <cerrno>
@@ -62,8 +63,9 @@ class Link {
                 peer.pid == parent && peer.uid == getuid() && peer.gid == getgid() && getuid() == geteuid() &&
                 getgid() == getegid());
         alive();
-        // On a socketpair SO_PEERCRED identifies the creator at both ends. Prove the
-        // child to the launcher via the kernel credentials on a bootstrap record.
+        // On a socketpair SO_PEERCRED identifies the creator at both ends. Prove
+        // the child to the launcher via the kernel credentials on a bootstrap
+        // record.
         require(send(socketFd.value, "", 1, MSG_NOSIGNAL) == 1);
     }
     bool ready(int timeout) const {
@@ -107,7 +109,8 @@ class Link {
         require(n >= 0 && !(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)));
         auto *c = CMSG_FIRSTHDR(&msg);
         if (end) {
-            // A zero-length record still carries credentials. Only directional EOF is End.
+            // A zero-length record still carries credentials. Only directional EOF is
+            // End.
             require(!n && !c);
             return {};
         }
@@ -124,7 +127,8 @@ class Link {
 };
 
 #endif
-// The monitor outlives the transport on loss. A future never proves queue-slot retirement.
+// The monitor outlives the transport on loss. A future never proves queue-slot
+// retirement.
 class Monitor {
     Worker &worker;
     const Worker::Ticket ticket;
@@ -196,6 +200,7 @@ void serve(const Link &link, Worker &worker, History &history, Turn &turn, const
     }
     Worker::SubmitOptions opts;
     opts.adaptive = true;
+    opts.token_ceiling = turn.policy.tokens;
     opts.client_deadline_ms = d.turn;
     opts.client_max_body_bytes = limits.body;
     if (turn.mode != Mode::Chat)
@@ -212,10 +217,12 @@ void serve(const Link &link, Worker &worker, History &history, Turn &turn, const
         link.write(Accepted, 2, 0, accepted, d.accepted);
         unsigned input = 1, output = 1;
         // All effects and writes are serialized here. Write each owed ACK before
-        // observing the next event (including the settlement which seals the stream).
+        // observing the next event (including the settlement which seals the
+        // stream).
         while (t.result.wait_for(0ms) != std::future_status::ready) {
             check(d.settlement);
-            // The engine owns its Deadline outcome. A deadline is not a client Cancel.
+            // The engine owns its Deadline outcome. A deadline is not a client
+            // Cancel.
             if (!link.ready(3))
                 continue;
             const auto control = link.read(d.settlement);
@@ -277,13 +284,35 @@ void serve(const Link &link, Worker &worker, History &history, Turn &turn, const
 } // namespace
 
 int launch(int argc, char **argv) {
-    // No options supplied by packet content. One explicit launch per user gesture.
+    if (argc == 2 && std::string(argv[1]) == "--describe-service") {
+        // Offline local discovery. The peer must still negotiate the exact Hello.
+        std::printf(
+            R"({"contract":"nanshe.nsh2-sdp1/1","experimental":true,"mask":%u,"max_prompt":%u,"max_body":%u,"context_bytes":73728,"max_pairs":4,"profiles":["fixture")",
+            features, maxPrompt, maxBody);
+#ifdef PACKET_LLAMA
+        std::fputs(",\"granite\",\"qwen4\"", stdout);
+#endif
+        std::fputs("],\"research\":", stdout);
+#ifdef PACKET_NET
+        std::fputs("true", stdout);
+#else
+        std::fputs("false", stdout);
+#endif
+#if defined(PACKET_LLAMA) && NANSHE_WITH_CUDA
+        std::puts(",\"cuda_build\":true,\"online_default\":false}");
+#else
+        std::puts(",\"cuda_build\":false,\"online_default\":false}");
+#endif
+        return 0;
+    }
+    // No options supplied by packet content. One explicit launch per user
+    // gesture.
 #ifdef _WIN32
-    require((argc == 10 || argc == 11) && std::string(argv[1]) == "--windows");
+    require(argc >= 10 && argc <= 15 && std::string(argv[1]) == "--windows");
     auto parent = win::launcher(argv[9]);
     constexpr int modelIndex = 10;
 #else
-    require((argc == 8 || argc == 9) && std::string(argv[1]) == "--inherited");
+    require(argc >= 8 && argc <= 13 && std::string(argv[1]) == "--inherited");
     constexpr int modelIndex = 8;
 #endif
     Turn turn;
@@ -295,9 +324,12 @@ int launch(int argc, char **argv) {
     else
         require(route == "chat");
     turn.fixture = backend == "fixture";
-    require((turn.fixture && argc == modelIndex) || (backend == "granite" && argc == modelIndex + 1));
-    if (!turn.fixture)
-        turn.model = argv[modelIndex];
+    int first = modelIndex;
+    if (!turn.fixture) {
+        require(argc > first);
+        turn.model = argv[first++];
+    }
+    turn.policy = options(backend, std::vector<std::string>(argv + first, argv + argc));
     turn.online = network == "online";
     turn.scriptedWeb = network == "scripted";
     require(network == "offline" || (turn.mode != Mode::Chat &&

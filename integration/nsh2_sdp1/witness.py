@@ -3,6 +3,7 @@
 import ctypes
 import hashlib
 import os
+import re
 import select
 import socket
 import stat
@@ -127,13 +128,104 @@ def validate_final(data, ticket, body, recorded, fixture):
     return outcome
 
 
+def read_saved(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        meta = os.fstat(fd)
+        if not (
+            stat.S_ISREG(meta.st_mode)
+            and meta.st_uid == os.getuid()
+            and meta.st_nlink == 1
+            and not meta.st_mode & 0o077
+            and 0 < meta.st_size <= 72 * 1024
+        ):
+            raise ValueError("unsafe snapshot")
+        data = f.read(72 * 1024 + 1)
+        if len(data) != meta.st_size:
+            raise ValueError("snapshot changed during read")
+        return data
+
+
+def snapshot_rows(data, key, fixture):
+
+    check(126 <= len(data) <= 72 * 1024)
+    outer = struct.unpack_from("<Q", data, 12)[0]
+    check(data == packet(outer, data[88:], b"application/octet-stream", 2))
+    check(re.fullmatch("[a-f0-9]{32}", key) and key != "0" * 32)
+    check(data[88:124] == b"CTX\x01" + key.encode())
+    check(data[124] == int(fixture) and 1 <= data[125] <= 4)
+    at = 126
+    rows = []
+    codec = Codec()
+
+    def take(n):
+        nonlocal at
+        check(n <= len(data) - at)
+        at += n
+        return data[at - n : at]
+
+    def field(cid, cap):
+        (size,) = struct.unpack("<I", take(4))
+        check(74 < size <= 74 + cap)
+        value = codec.decode(cid, take(size), cap)
+        check(
+            not any(
+                s in value
+                for s in (
+                    b"<|",
+                    b"<fim_",
+                    b"<gh_",
+                    b"<issue_",
+                    b"<commit_",
+                    b"<jupyter_",
+                    b"<filename",
+                    b"<empty_output",
+                    b"<reponame",
+                )
+            )
+        )
+        return value
+
+    for _ in range(data[125]):
+        cid, ack = struct.unpack("<QB", take(9))
+        check(cid and all(r[0] != cid for r in rows) and 1 <= ack <= 9)
+        final = take(80)
+        user, answer = field(cid, 1024), field(cid, 16384)
+        check(
+            user.strip() and not user.lstrip().startswith(b"/") and not user.startswith(b"\xef\xbb\xbf")
+        )
+        ticket = struct.unpack_from("<Q", final, 40)[0]
+        check(validate_final(final, ticket, answer, False, fixture) == 1)
+        check((not fixture or final[3] == 4) and (ack > 1 or not final[36] & 1))
+        rows.append((cid, ack, final, user, answer))
+    check(at == len(data) and rows[-1][0] == outer)
+    return rows
+
+
+def verify_snapshot(saved, key, fixture, previous, current):
+
+    if snapshot_rows(saved, key, fixture) != (previous + [current])[-4:]:
+        raise ValueError("saved receipt differs from acknowledged transcript")
+    return digest(saved).hex()
+
+
 A, B = "1" * 32, "2" * 32
 ROUTES = ("chat", "search-open-first", "page")
 PAGE = "https://en.wikipedia.org/wiki/Willow"
 
 
 class Client:
-    def __init__(self, test, key=A, route="chat", network="offline", expected=None, model=None):
+    def __init__(
+        self,
+        test,
+        key=A,
+        route="chat",
+        network="offline",
+        expected=None,
+        model=None,
+        profile="granite",
+        settings=(),
+    ):
         self.test, self.route, self.key = test, route, key
         self.path = test.root / (key + ".sdp")
         self.fixture = model is None
@@ -148,9 +240,10 @@ class Client:
             endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         self.s.settimeout(5 if self.fixture else 120)
         prev = expected if expected is not None else test.pins.get(key, "new")
-        backend = ["fixture"] if self.fixture else ["granite", model]
+        self.previous = prev
+        backend = ["fixture"] if self.fixture else [profile, model]
         self.proc = subprocess.Popen(
-            [test.exe, "--inherited", str(test.root), key, prev, route, network, *backend],
+            [test.exe, "--inherited", str(test.root), key, prev, route, network, *backend, *settings],
             stdin=other,
             start_new_session=True,
             stderr=subprocess.PIPE if self.fixture else subprocess.DEVNULL,
@@ -186,10 +279,10 @@ class Client:
         data = self.record()
         return None if data is None else unpack(data)
 
-    def start(self, cap=16384):
+    def start(self, cap=16384, prompt_cap=1024):
         self.connect()
         self.cap = cap
-        offer = struct.pack("<III", cap, 1024, 0x30)
+        offer = struct.pack("<III", cap, prompt_cap, 0x30)
         self.send(frame(1, 1, 0, offer))
         check(self.receive() == (2, 1, 0, offer))
         k, r, n, session = self.receive()
@@ -214,8 +307,15 @@ class Client:
         check(data == packet(self.cid, snapshot, b"application/octet-stream", 2))
         self.send(frame(14, 1, 1, data))
         self.supplied = True
+        self.snapshot = snapshot
 
     def prompt(self, message, url=PAGE):
+        self.prior_rows = []
+        self.user = message.encode()
+        if self.previous != "new":
+            data = self.snapshot if self.supplied else read_saved(self.path)
+            check(self.previous == ("supply:" if self.supplied else "") + digest(data).hex())
+            self.prior_rows = snapshot_rows(data, self.key, self.fixture)
         if self.route == "page":
             self.send(
                 frame(12, 1, 2 if self.supplied else 1, self.test.codec.encode(self.cid, url.encode()))
@@ -306,29 +406,16 @@ class Client:
         self.eligible = True
 
     def ack(self):
-        check(self.eligible)
+        check(self.eligible and not self.final[36] & 8)
         self.eligible = False
         self.send(frame(6, 2, self.cancels + 1))
         self.s.shutdown(socket.SHUT_WR)
         self.finish(0)
         if self.outcome == 1:
-            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as f:
-                meta = os.fstat(fd)
-                check(
-                    stat.S_ISREG(meta.st_mode)
-                    and meta.st_uid == os.getuid()
-                    and meta.st_nlink == 1
-                    and not meta.st_mode & 0o077
-                    and 0 < meta.st_size <= 72 * 1024
-                )
-                saved = f.read(72 * 1024 + 1)
-                check(
-                    len(saved) == meta.st_size
-                    and saved == packet(self.cid, saved[88:], b"application/octet-stream", 2)
-                )
-                check(saved[88:124] == b"CTX\x01" + self.key.encode())
-                self.test.pins[self.key] = digest(saved).hex()
+            current = (self.cid, self.cancels + 1, self.final, self.user, self.body)
+            self.test.pins[self.key] = verify_snapshot(
+                read_saved(self.path), self.key, self.fixture, self.prior_rows, current
+            )
 
     def finish(self, code=2):
         if self.s:

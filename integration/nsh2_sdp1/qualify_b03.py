@@ -522,6 +522,12 @@ def main():
     else:
         print("No verified ZIP. Recovery storage:", recovery or "unavailable")
     print("Nothing was uploaded.")
+    # Only signal a handled outcome after the evidence / recovery report.
+    # Exit 2 alone cannot distinguish an interpreter error from BLOCKED.
+    boot = os.environ.get("NANSHE_B03_BOOT")
+    if boot:
+        with (Path(boot) / "handled").open("xb") as marker:
+            marker.write(g.status().encode("ascii"))
     if any("exit=interrupted" in error for error in g.failures):
         return 130
     return {"RED": 1, "BLOCKED": 2, "PASS": 0}[g.status()]

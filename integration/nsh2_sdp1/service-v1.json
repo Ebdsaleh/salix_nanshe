@@ -1,0 +1,135 @@
+{
+  "contract": "nanshe.nsh2-sdp1/1",
+  "experimental": true,
+  "mask": 48,
+  "online_default": false,
+  "max_prompt": 1024,
+  "max_body": 16384,
+  "context_bytes": 73728,
+  "max_pairs": 4,
+  "max_source": 4096,
+  "max_cancels": 8,
+  "framing": {
+    "encoding": "little-endian",
+    "format": "<4sHHIQI",
+    "fields": [
+      "NSH2",
+      "version=2",
+      "type",
+      "payload_bytes",
+      "request",
+      "sequence"
+    ],
+    "types": {
+      "hello": 1,
+      "caps": 2,
+      "prompt": 3,
+      "body": 4,
+      "final": 5,
+      "ack": 6,
+      "cancel": 7,
+      "session": 8,
+      "accepted": 9,
+      "cancel_ack": 10,
+      "page": 12,
+      "source": 13,
+      "context": 14
+    }
+  },
+  "packet": {
+    "format": "<4sHHIQII32sI",
+    "fields": [
+      "SDP1",
+      "version=1",
+      "kind",
+      "flags=0",
+      "correlation",
+      "data_bytes",
+      "mime_bytes",
+      "sha256(data)",
+      "reserved=0"
+    ],
+    "tail": [
+      "mime",
+      "data"
+    ],
+    "mime": {
+      "1": "text/plain",
+      "2": "application/octet-stream"
+    }
+  },
+  "payloads": {
+    "hello": "<III",
+    "caps": "<III",
+    "session": "<16s16sQII",
+    "accepted": "<QII",
+    "cancel": "<16sQ",
+    "cancel_ack": "<HBBI",
+    "final": "<4B9IQ32s",
+    "ack": "",
+    "prompt": "SDP1/1",
+    "page": "SDP1/1",
+    "source": "SDP1/1",
+    "body": "SDP1/1",
+    "context": "SDP1/2"
+  },
+  "final_fields": [
+    "outcome",
+    "stop",
+    "structure",
+    "backend",
+    "prompt_tokens",
+    "sampled",
+    "accepted",
+    "emitted",
+    "context_tokens",
+    "body_bytes",
+    "slices",
+    "diagnostic",
+    "flags",
+    "ticket",
+    "sha256(body)"
+  ],
+  "routes": {
+    "chat": 0,
+    "search-open-first": 1,
+    "page": 2
+  },
+  "outcomes": {
+    "completed": 1,
+    "partial": 2,
+    "refused": 3,
+    "failed": 4,
+    "cancelled": 5
+  },
+  "operator": {
+    "tokens": [
+      1,
+      2048
+    ],
+    "threads": [
+      1,
+      4
+    ],
+    "gpu-layers": [
+      0,
+      128
+    ],
+    "model-mib": [
+      1,
+      4294967295
+    ]
+  },
+  "deadlines_ms": {
+    "hello_from_connect": 5000,
+    "prompt_from_connect": 10000,
+    "accepted_from_prompt": 5000,
+    "turn_from_prompt": 240000,
+    "delivery_from_prompt": 250000,
+    "delivery_from_seal": 10000,
+    "settlement_after_turn": 10000,
+    "settlement_from_trigger": 10000,
+    "receipt_from_connect": 265000,
+    "receipt_from_final": 5000
+  }
+}

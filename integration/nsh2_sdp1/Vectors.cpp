@@ -15,8 +15,10 @@ template <class F> void refuses(F operation) {
     throw std::logic_error("accepted invalid input");
 }
 void pipeTests();
+void serviceTests();
 int main() {
     pipeTests();
+    serviceTests();
     Bytes session(48);
     for (unsigned j = 0; j < 32; ++j)
         session[j] = static_cast<std::uint8_t>(j);

@@ -1,6 +1,6 @@
 """Exercise both shipped .bat entrypoints. Windows uses cmd.exe. Else a limited trace.
 
-The trace interprets only instructions on the actual help and evidence paths.
+The trace interprets only instructions on the actual dispatch paths.
 Unknown commands are fatal. It cannot certify cmd.exe parsing or Windows APIs.
 All child Python, CMake, Git and archive operations use real local processes/files.
 """
@@ -49,6 +49,8 @@ def trace(root, script, args, env):
     labels = {s.strip(): i + 1 for i, s in enumerate(lines) if s.startswith(":")}
     argv = [str(script), *args, "", "", ""]
     env["CD"] = str(root)
+    env.setdefault("TEMP", tempfile.gettempdir())
+    env["RANDOM"] = str(int.from_bytes(os.urandom(2), "little"))
     env["ERRORLEVEL"] = "0"
     out = ""
     pc = 0
@@ -63,6 +65,10 @@ def trace(root, script, args, env):
         alias = re.fullmatch(r'"([^"]+)" %\*', line)
         if alias:
             return trace(root, Path(alias[1]), args, env)
+        if line == "if errorlevel 1 exit /b 2":
+            if int(env["ERRORLEVEL"]) >= 1:
+                return 2, out
+            continue
         while line.startswith("if "):
             m = re.fullmatch(
                 r'if (/I )?(not )?(?:"([^"]*)"=="([^"]*)"|exist "([^"]+)"|defined (\w+)) (.*)',
@@ -86,12 +92,54 @@ def trace(root, script, args, env):
             env[k] = v
         elif line.startswith("echo "):
             out += line[5:].replace("^", "") + "\n"
+        elif line == 'call "' + str(script.parent) + '/prepare-nanshe.bat"':
+            # The portable trace models the successful prepare boundary only.
+            assert (root / "src/core/IEngine.h").exists()
+            assert (root / "CMakeLists.txt").exists()
+            assert Path(git(root, "rev-parse", "--show-toplevel")).resolve() == root.resolve()
+            env["NANSHE_ROOT"] = str(root)
+            env["ERRORLEVEL"] = "0"
+        elif line.startswith("for /f ") and "status --porcelain" in line:
+            assert line == f"""for /f "delims=" %%S in ('git -C "{root}" status --porcelain ^|^| echo STATUS_FAILED') do ("""
+            proc = subprocess.run(["git","-C",root,"status","--porcelain"],capture_output=True,env=env,check=False,timeout=15)
+            if proc.returncode == 0 and not proc.stdout:
+                while lines[pc].strip() != ")":
+                    pc += 1
+                pc += 1
+        elif line == f'git -C "{root}" pull --ff-only & exit /b':
+            # The return is already parsed before Git replaces the file.
+            proc = subprocess.run(["git","-C",root,"pull","--ff-only"],capture_output=True,env=env,check=False,timeout=45)
+            return proc.returncode, out + (proc.stdout+proc.stderr).decode("utf-8","replace")
+        elif line.startswith('mkdir "'):
+            try:
+                Path(line[7:-1]).mkdir()
+                env["ERRORLEVEL"] = "0"
+            except OSError:
+                env["ERRORLEVEL"] = "1"
+        elif line.startswith(('del /q "', 'rd "')):
+            scratch = Path(env["NANSHE_B03_BOOT"])
+            assert scratch.parent == Path(env["TEMP"]) and scratch.name.startswith("Nanshe-launch-")
+            if line.startswith("del "):
+                for name in ("handled", "startup.txt"):
+                    (scratch / name).unlink()
+            else:
+                scratch.rmdir()
         elif line.startswith("exit /b "):
             return int(line[8:]), out
         elif m := re.fullmatch(r'cmake -P "([^"]+/b03_setup[.]cmake)"', line):
             child = subprocess.run(["cmake", "-P", m[1]], cwd=root, env=env, capture_output=True, timeout=60, check=False)
             env["ERRORLEVEL"] = str(child.returncode)
             out += (child.stdout + child.stderr).decode("utf-8", "replace")
+        elif m := re.fullmatch(r'python -I -B "([^"]+)" 2>"([^"]+)"', line):
+            with open(m[2],"wb") as err:
+                try:
+                    child = subprocess.run(["python", "-I", "-B", m[1]], cwd=root,env=env,
+                                           stdout=subprocess.PIPE,stderr=err,timeout=90,check=False)
+                    env["ERRORLEVEL"] = str(child.returncode)
+                    out += child.stdout.decode("utf-8","replace")
+                except FileNotFoundError:
+                    env["ERRORLEVEL"]="9009"
+                    err.write(b"python unavailable")
         elif m := re.fullmatch(r'python -I -B "([^"]+)"', line):
             child = subprocess.run(
                 ["python", "-I", "-B", m[1]],

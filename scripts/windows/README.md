@@ -2,6 +2,18 @@
 
 These source-controlled launchers establish the familiar Salix-style ERIDU workflow. Native ERIDU evidence at `3a061d3` confirms CMake configure and **28/28 core/framing/named-pipe CTests PASSED** at `44de664`. The owner supplied genuine 31/31 CTest GREEN at `2072eb4`, including actual DEV server/client process execution. The current candidate separately builds llama.cpp for a CPU-only GGUF probe; it has no native evidence yet. Nanshe is **not yet a Windows inference daemon**.
 
+## Pull and qualification are separate commands
+
+Both launchers dispatch `pull` to a clean-tree check and Git fast-forward only. Dirty or unverifiable status blocks the operation. An attempted pull returns Git's live exit code. It cannot run an endpoint qualification, download a model or attest a native result. A batch file being replaced by Git must execute its return on the same physical CMD line. Never split this line or expand `%ERRORLEVEL%` before the pull completes.
+
+To migrate from a pre-B07 launcher, the first approved update must use Git directly outside the running batch file. An old batch interpreter may otherwise resume in the middle of the replacement file. Do not discard work, delete pack files or repeat a completed update to collect diagnostics.
+
+Only explicit `qualify-b03` runs the historical B03 qualification. Its driver handles pin, prerequisite and test failures. A completed report gets a separate local completion marker. If the script cannot start or never produces that marker, the launcher records the actual bootstrap stage, the observed child status or `not-run`, and up to 16 KiB of startup stderr when available. The CMake fallback requires Git, CMake, PowerShell and a writable known-folder Desktop and temporary directory. A delivery error reports RED and cannot advertise a verified ZIP. Earlier evidence is preserved. Treat all output as private.
+
+### Developer regression
+
+Run `python -I -B scripts\windows\pull_tests.py` from the repository root. The tests create two temporary, local-only Git repositories per case and exercise both entrypoints. No pull runs against the active checkout. With both historical commits available, `--history` additionally reproduces the old byte offset from the Git blobs. The source-pinned `--witness` mode is for a separately admitted Windows launcher check. It uses the existing known-folder and verified evidence writer. It cannot confer B03, model, MSVC or named-pipe acceptance. Run `pull_witness_tests.py` from a committed candidate to exercise its outcome and delivery handling. On Linux the batch trace covers only the recognised commands and models a successful preparation step.
+
 ## Collect local evidence
 
 From the Nanshe repository root, the shortcut forwards to the existing `scripts\windows\nanshe.bat`. No installation or preparer is needed. This interface requires local Python 3.9+ on PATH as `python` and Git. A missing interpreter or collector blocks startup before a ZIP can be created.

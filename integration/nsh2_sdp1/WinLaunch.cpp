@@ -61,16 +61,22 @@ Child::Child(const Options &o) : path(fresh()), name(token()), key(o.key) {
     NSH_LOCAL_CHECK((o.route == "chat" || research) &&
                     (o.network == "offline" ||
                      (research && (o.model.empty() ? o.network == "scripted" : o.network == "online"))));
+    const auto settings = o.policy.arguments(o.model.empty());
     auto parent = duplicate(GetCurrentProcess(), rights, true);
     HANDLE inherited = parent.get();
     auto cmd = argument(o.executable) + L" --windows " + argument(wide(path)) + L" " + wide(key) + L" " +
                wide(o.pin == "new" ? o.pin : "supply:" + o.pin) + L" " + argument(wide(o.route)) + L" " +
-               argument(wide(o.network)) + (o.model.empty() ? L" fixture " : L" granite ") + wide(name) +
-               L" " + std::to_wstring(reinterpret_cast<uintptr_t>(inherited));
+               argument(wide(o.network)) +
+               (o.model.empty() ? L" fixture "
+                : o.policy.qwen ? L" qwen4 "
+                                : L" granite ") +
+               wide(name) + L" " + std::to_wstring(reinterpret_cast<uintptr_t>(inherited));
     if (!o.model.empty()) {
         NSH_LOCAL_CHECK(std::filesystem::path(o.model).is_absolute());
         cmd += L" " + argument(o.model);
     }
+    for (const auto &option : settings)
+        cmd += L" " + wide(option);
     Store(path, true);
     child = launchOne(o.executable, std::move(cmd), inherited);
 }

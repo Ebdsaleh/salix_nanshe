@@ -120,24 +120,47 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  exit /b 2
 
 :qualify_b03
- rem Explicit local candidate, never production acceptance or implicit model sync.
+ rem Only explicit qualification enters this block. Keep failure origins distinct.
+ set "ERRORLEVEL="
+ set "NANSHE_B03_BOOT="
+ set "NANSHE_B03_RC=2"
+ set "NANSHE_B03_STAGE=driver-missing"
  set "NANSHE_B03_DRIVER=%~dp0..\..\integration\nsh2_sdp1\qualify_b03.py"
- if not exist "%NANSHE_B03_DRIVER%" goto :b03_missing
+ if not exist "%NANSHE_B03_DRIVER%" goto :b03_blocked
  set "NANSHE_B03_PIN=%~2"
  if not "%~3"=="" set "NANSHE_B03_PIN=invalid-extra-argument"
- set "ERRORLEVEL="
  set "PYTHON_MANAGER_AUTOMATIC_INSTALL=false"
  set "PYLAUNCHER_ALLOW_INSTALL="
- python -I -B "%NANSHE_B03_DRIVER%"
+ set "NANSHE_B03_STAGE=launch-storage"
+ if not defined TEMP goto :b03_blocked
+ set "NANSHE_B03_DIR=%TEMP%\Nanshe-launch-%RANDOM%-%RANDOM%-%RANDOM%"
+ mkdir "%NANSHE_B03_DIR%"
+ if not "%ERRORLEVEL%"=="0" goto :b03_blocked
+ set "NANSHE_B03_BOOT=%NANSHE_B03_DIR%"
+ python -I -B "%NANSHE_B03_DRIVER%" 2>"%NANSHE_B03_BOOT%\startup.txt"
  set "NANSHE_B03_RC=%ERRORLEVEL%"
- if "%NANSHE_B03_RC%"=="9009" goto :b03_missing
+ if exist "%NANSHE_B03_BOOT%\handled" goto :b03_handled
+ set "NANSHE_B03_STAGE=python-startup"
+ if "%NANSHE_B03_RC%"=="9009" set "NANSHE_B03_STAGE=python-unavailable"
+ goto :b03_blocked
+
+:b03_handled
+ rem The driver already reported the result and the archive or recovery location.
+ del /q "%NANSHE_B03_BOOT%\handled" "%NANSHE_B03_BOOT%\startup.txt"
+ rd "%NANSHE_B03_BOOT%"
  exit /b %NANSHE_B03_RC%
 
-:b03_missing
- echo [NANSHE] BLOCKED stage=launcher - local Python 3 or B03 driver unavailable. No tests started.
+:b03_blocked
+ echo [NANSHE] BLOCKED stage=%NANSHE_B03_STAGE% - no confirmed qualification result.
  cmake -P "%~dp0b03_setup.cmake"
- if not "%ERRORLEVEL%"=="0" echo [NANSHE] RED stage=bootstrap-delivery - no verified Desktop archive.
- exit /b 2
+ if not "%ERRORLEVEL%"=="0" goto :b03_delivery_failed
+ if "%NANSHE_B03_RC%"=="0" exit /b 2
+ if "%NANSHE_B03_RC%"=="9009" exit /b 2
+ exit /b %NANSHE_B03_RC%
+
+:b03_delivery_failed
+ echo [NANSHE] RED stage=bootstrap-delivery - no verified Desktop archive. Launcher status %NANSHE_B03_RC%.
+ exit /b 1
 
 :collect_evidence
  rem Direct dispatch before prepare. Never call sync-model or the native acceptance driver.
@@ -199,12 +222,15 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
 
 :pull
  rem No reset, stash, clean, rebase, branch switching or force-push.
- for /f "delims=" %%S in ('git -C "%NANSHE_ROOT%" status --porcelain 2^>nul') do (
-     echo [NANSHE] ERROR: Working tree is not clean. Pull cancelled.
+ rem Failed status is not a clean tree. Keep stderr and fail closed.
+ for /f "delims=" %%S in ('git -C "%NANSHE_ROOT%" status --porcelain ^|^| echo STATUS_FAILED') do (
+     echo [NANSHE] BLOCKED stage=pull-preflight - dirty tree or Git status failed. Pull cancelled.
      exit /b 3
  )
- git -C "%NANSHE_ROOT%" pull --ff-only
- exit /b %ERRORLEVEL%
+ echo [NANSHE] stage=pull - Git only. No qualification, build or tests.
+ rem Git can replace this running script. Parse the return BEFORE that happens.
+ rem Bare exit /b preserves the live Git status. Never expand ERRORLEVEL here.
+ git -C "%NANSHE_ROOT%" pull --ff-only & exit /b
 
 
 

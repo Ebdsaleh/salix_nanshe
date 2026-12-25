@@ -2,6 +2,8 @@
 
 This optional target runs Nanshe as a separate, single-turn Windows or Linux process under an authenticated local controller. The root build and the legacy endpoints are unchanged. It uses the existing InferenceWorker, Profile 1 terminal codec, SalixDataPacket codec, generation loop and research lane. It does not install a listener. See the [Windows launch and pairing contract](Windows.md). A persistent model service and the GUI are outside this target.
 
+See [service v1](Service-v1.md) for offline discovery, model controls, restart checks and the client conformance suite.
+
 ## Reproduce
 
 Run from the Nanshe repository root with CMake 3.22+, C++17, Ninja, Python 3.9+ and OpenSSL 3 development files. The Linux adapter requires pidfd_open and AF_UNIX SOCK_SEQPACKET. All registered tests use synthetic data. No external service or model weights are needed.
@@ -29,7 +31,7 @@ printf 'recall' | python3 -B "$client" "$bin" "$store" "$key" "$pin" --fixture
 
 The fixture emits backend 4 and uses deterministic tokens. In fixture mode the prompt `slow` allows a Stop test with Ctrl+C. A click latches one Cancel after Accepted. The controller reports an unconfirmed Stop after five seconds and waits for Final. It never signals the model process to cancel. JSON output includes the terminal outcome, backend, stop reason, diagnostic and the next pin. Exit 0 means Completed and acknowledged, 3 means another verified terminal, and an error means confirmation failed. Keep the previous pin until a successful commit. On uncertainty reconcile explicitly and never auto-retry.
 
-For real local inference configure with -DNANSHE_ENABLE_LLAMA=ON, choose a separate private store and replace --fixture with --granite /absolute/path/to/model.gguf. Model load precedes Hello and is repeated each turn. The default is offline. Only with a model, --search-open-first explicitly sends the current question to Wikipedia and approves reading its first result. With --page the first stdin line is the operator-approved HTTPS URL and the remaining input is the local question. Both use the existing LiveReadingFetcher, ResearchSession, DPM1 requests, DPR1 event journals and untrusted-source prompt builder. Tests substitute only the resolver and hop transport. A citation identifies the source used to construct the prompt. It cannot prove every generated claim. No execution, credentials, chat history or automatic follow-up requests are delegated to retrieved content.
+For real local inference configure with -DNANSHE_ENABLE_LLAMA=ON, choose a separate private store and replace --fixture with --granite /absolute/path/to/model.gguf or --qwen4 /absolute/path/to/model.gguf. Model load precedes Hello and is repeated each turn. The default is offline. With a model, --search-open-first explicitly sends the current question to Wikipedia and approves reading its first result. With --page the first stdin line is the operator-approved HTTPS URL and the remaining input is the local question. Both use the existing LiveReadingFetcher, ResearchSession, DPM1 requests, DPR1 event journals and untrusted-source prompt builder. Tests substitute only the resolver and hop transport. A citation identifies the source used to construct the prompt. It cannot prove every generated claim. No execution, credentials, chat history or automatic follow-up requests are delegated to retrieved content.
 
 ## Experimental compatibility decision
 

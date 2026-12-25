@@ -1,4 +1,5 @@
 #pragma once
+#include "Service.h"
 #include "WinLocal.h"
 
 namespace interop::win {
@@ -6,12 +7,13 @@ namespace interop::win {
 // crash-controller witness. The caller owns the inheritable handle.
 Handle launchOne(const std::wstring &exe, std::wstring command, HANDLE inherited);
 
-// Supervised launcher for the independent client. No packet supplies any option.
-// A new, private, empty readback directory belongs to each launch.
+// Supervised launcher for the independent client. No packet supplies any
+// option. A new, private, empty readback directory belongs to each launch.
 struct Options {
     std::wstring executable;
     std::string key, pin = "new", route = "chat", network = "offline";
     std::wstring model;
+    ModelPolicy policy{};
 };
 class Child {
     std::string path, name, key;
