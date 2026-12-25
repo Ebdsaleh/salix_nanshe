@@ -3,9 +3,12 @@
 import re
 import subprocess
 import sys
+import tempfile
 from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
+
+from gate_privacy import sanitize
 
 
 class Refusal(RuntimeError):
@@ -70,6 +73,8 @@ def display(arg):
             if arg.name in ("gate_tests.py", "nanshe_source_pin.py")
             else "<path>"
         )
+    if s in ("--format=Nanshe %H %T", "--format=VCCC %H %T"):
+        return s
     if s.startswith("--format="):
         return "--format=<source-and-tree>"
     if s.startswith("https://"):
@@ -82,6 +87,8 @@ def display(arg):
         return s
     if s in {
         "git",
+        "--version",
+        "ninja",
         "cmake",
         "ctest",
         "-C",
@@ -122,10 +129,31 @@ def display(arg):
     return "<arg>"
 
 
+def advice(stage):
+    return {
+        "source-preflight": "Source verification failed before the build.",
+        "source-postflight": "Source verification failed after the run. Results cannot be accepted.",
+        "peer-discovery": "The pinned VCCC source was unavailable.",
+        "peer-fetch": "The pinned VCCC fetch failed. Check the Git error category.",
+        "configure": "The x64 MSVC and Ninja build could not be configured.",
+        "build": "Compilation or linking failed. The compiler transcript is retained.",
+        "paired-tests": "The paired test run failed. The CTest output is retained.",
+        "junit-inventory": "The 11 required tests were not all confirmed.",
+        "archive-create": "The ZIP could not be written.",
+        "archive-verify": "The ZIP contents did not verify.",
+        "sidecar-create": "The checksum file could not be written.",
+        "sidecar-verify": "The checksum did not match the saved archive.",
+    }.get(
+        stage, "This stage did not complete. No further diagnostic command is needed."
+    )
+
+
 class Gate:
     def __init__(self, tests):
         self.tests = tests
         self.failures = []
+        self.failed_cases = []
+        self.locations = {}
         self.begin("driver")
 
     def begin(self, stage, command="internal"):
@@ -138,14 +166,17 @@ class Gate:
     def capture(self):
         try:
             yield
-        except Exception as error:  # noqa: BLE001 - preserve evidence even on unexpected driver errors
+        except (Exception, KeyboardInterrupt) as error:  # noqa: BLE001 - final evidence boundary
             # A failing postflight must never replace an earlier RED.
-            if isinstance(error, Refusal):
+            if isinstance(error, KeyboardInterrupt):
+                self.exit = "interrupted"
+                reason = "interrupted by operator"
+            elif isinstance(error, Refusal):
                 reason = str(error)
             elif isinstance(error, subprocess.TimeoutExpired):
                 reason = f"timeout after {error.timeout}s"
             elif isinstance(error, OSError):
-                reason = f"OS error {getattr(error, 'winerror', None) or error.errno}"
+                reason = f"{type(error).__name__}, OS error {getattr(error, 'winerror', None) or error.errno}"
             else:
                 reason = type(error).__name__
             summary = [
@@ -154,41 +185,63 @@ class Gate:
             ]
             summary.extend("  | " + line for line in self.tail)
             if not self.tail:
-                summary.append("  | No recognized diagnostic. See private gate.txt.")
+                summary.append("  | " + advice(self.stage))
             self.failures.append("\n".join(summary))
             print(self.failures[-1], flush=True)
 
     def run(self, stage, *args, timeout=300, quiet=False, probe=False):
-        self.begin(stage, " ".join(map(display, args)))
+        self.begin(stage, subprocess.list2cmdline(list(map(display, args))))
         print(f"> [{stage}] {self.command}", flush=True)
-        try:
-            result = subprocess.run(
-                args,
-                check=False,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE if quiet else subprocess.STDOUT,
-                timeout=timeout,
-                stdin=subprocess.DEVNULL,
-            )
-        except subprocess.TimeoutExpired as error:
-            self.exit = "timeout"
-            self.output(error.stderr if quiet else error.stdout, quiet)
-            raise
-        except OSError:
-            self.exit = "not-started"
-            raise
-        self.exit = result.returncode
-        self.output(result.stderr if quiet else result.stdout, quiet)
-        print(f"< [{stage}] exit={self.exit}", flush=True)
+        # Keep distinct locations and switches in the private transcript while
+        # withholding arbitrary path components, source blobs and credentials.
+        detail = [self.locations.get(arg, display(arg)) for arg in args]
+        print("argv:", subprocess.list2cmdline(detail))
+        # Regular files avoid pipe deadlock, retain both streams on Ctrl+C, and
+        # do not wait for grandchildren to close inherited pipes after timeout.
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            try:
+                result = subprocess.run(
+                    args,
+                    check=False,
+                    stdout=out,
+                    stderr=err,
+                    timeout=timeout,
+                    stdin=subprocess.DEVNULL,
+                )
+                self.exit = result.returncode
+            except subprocess.TimeoutExpired:
+                self.exit = "timeout"
+                raise
+            except KeyboardInterrupt:
+                self.exit = "interrupted"
+                raise
+            except OSError:
+                self.exit = "not-started"
+                raise
+            finally:
+                out.seek(0)
+                err.seek(0)
+                data = out.read()
+                # Git cat-file stdout can be arbitrary source, never a log stream.
+                if not quiet:
+                    self.output("stdout", data)
+                elif data:
+                    print(f"[private Git payload excluded, {len(data)} bytes]")
+                self.output("stderr", err.read())
+                print(f"< [{stage}] exit={self.exit}", flush=True)
         if probe and self.exit:
             return None
         require(self.exit == 0, "child failed")
-        return result.stdout
+        return data
 
-    def output(self, raw, quiet):
+    def output(self, stream, raw):
         if not raw:
             return
-        self.tail = safe_tail(raw, self.tests)
-        # A quiet Git command can return source bytes, credentials or URLs.
-        if not quiet:
-            print(raw.decode("utf-8", "replace"), flush=True)
+        value = sanitize(raw.decode("utf-8", "backslashreplace"))
+        self.tail = (self.tail + safe_tail(value.encode(), self.tests))[-10:]
+        print(
+            f"[{stream} {len(raw)} bytes before sanitization]",
+            value,
+            sep="\n",
+            flush=True,
+        )

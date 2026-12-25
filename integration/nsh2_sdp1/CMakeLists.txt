@@ -124,6 +124,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME sdp1.gate COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/gate_tests.py")
     add_test(NAME sdp1.diagnostics COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/diagnostic_tests.py" -v)
     set_tests_properties(sdp1.diagnostics PROPERTIES TIMEOUT 60)
+    add_test(NAME sdp1.delivery COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/delivery_tests.py" -v)
+    set_tests_properties(sdp1.delivery PROPERTIES TIMEOUT 150)
     add_test(NAME sdp1.orphan COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/orphan.py"
         "$<TARGET_FILE:nanshe-packet>")
     set_tests_properties(sdp1.orphan PROPERTIES TIMEOUT 40)
