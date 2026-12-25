@@ -540,7 +540,19 @@ class Launcher(unittest.TestCase):
         self.collect()
         self.assertEqual(set(self.members), {"gate.txt"})
 
+    def test_explicit_missing_install_does_not_switch_checkout(self):
+        shutil.copyfile(self.repo / WIN / "nanshe.bat", self.home / "installed.bat")
+        self.env["NANSHE_ROOT"] = str(self.home / "missing")
+        rc, out = launch(self.repo, Path("../installed.bat"), ["evidence"], self.env)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("BLOCKED stage=launcher", out)
+        self.assertFalse(list(self.desktop.iterdir()))
+
     def test_missing_python_collector(self):
+        other = self.home / "other checkout"
+        (other / WIN).mkdir(parents=True)
+        (other / WIN / "nanshe_evidence.py").write_text("raise SystemExit(42)")
+        self.env["NANSHE_ROOT"] = str(other)
         (self.repo / WIN / "nanshe_evidence.py").unlink()
         rc, out = launch(self.repo, Path("nanshe.bat"), ["evidence"], self.env)
         self.assertEqual(rc, 2, out)

@@ -19,7 +19,6 @@ sys.path[:0] = [str(HERE), str(ROOT / "integration/nsh2_sdp1")]
 
 from gate_diagnostics import Gate, require
 from gate_evidence import retain_bundle
-
 from nanshe_evidence_inputs import flat_tests, local, models, saved_b02, saved_sync
 
 HEX = r"[0-9a-f]{40}"

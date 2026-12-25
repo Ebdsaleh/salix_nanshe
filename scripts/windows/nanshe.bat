@@ -120,7 +120,10 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
 :collect_evidence
  rem Direct dispatch before prepare. Never call sync-model or the native acceptance driver.
  set "NANSHE_COLLECTOR=%~dp0nanshe_evidence.py"
+ rem A damaged checkout or explicit installed target must not fall through to a different copy.
+ if not exist "%NANSHE_COLLECTOR%" if exist "%~dp0..\..\.git" goto :evidence_missing
  if not exist "%NANSHE_COLLECTOR%" if defined NANSHE_ROOT set "NANSHE_COLLECTOR=%NANSHE_ROOT%\scripts\windows\nanshe_evidence.py"
+ if not exist "%NANSHE_COLLECTOR%" if defined NANSHE_ROOT goto :evidence_missing
  if not exist "%NANSHE_COLLECTOR%" set "NANSHE_COLLECTOR=%CD%\scripts\windows\nanshe_evidence.py"
  if not exist "%NANSHE_COLLECTOR%" set "NANSHE_COLLECTOR=%USERPROFILE%\repos\CPP\salix_nanshe\scripts\windows\nanshe_evidence.py"
  if not exist "%NANSHE_COLLECTOR%" goto :evidence_missing
