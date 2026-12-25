@@ -48,19 +48,25 @@ class Security {
         PACL acl = nullptr;
         PSID who = nullptr;
         PSECURITY_DESCRIPTOR sd = nullptr;
-        NSH_LOCAL_CHECK(GetSecurityInfo(h, SE_FILE_OBJECT,
-                                        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &who, nullptr,
-                                        &acl, nullptr, &sd) == ERROR_SUCCESS);
+        const auto status =
+            GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &who,
+                            nullptr, &acl, nullptr, &sd);
+        if (status != ERROR_SUCCESS)
+            fail(__FILE__, __LINE__, status);
         Local release(sd);
         SECURITY_DESCRIPTOR_CONTROL flags{};
         DWORD rev = 0;
         void *ace = nullptr;
-        NSH_LOCAL_CHECK(who && EqualSid(who, owner.sid()) && GetSecurityDescriptorControl(sd, &flags, &rev) &&
-                        (flags & SE_DACL_PROTECTED) && acl && IsValidAcl(acl) && acl->AceCount == 1 &&
-                        GetAce(acl, 0, &ace));
+        if (!(who && IsValidSid(who) && EqualSid(who, owner.sid()) &&
+              GetSecurityDescriptorControl(sd, &flags, &rev) && (flags & SE_DACL_PROTECTED) && acl &&
+              IsValidAcl(acl) && acl->AceCount == 1 && GetAce(acl, 0, &ace)))
+            fail(__FILE__, __LINE__, ERROR_INVALID_SECURITY_DESCR);
         auto *allowed = static_cast<ACCESS_ALLOWED_ACE *>(ace);
-        NSH_LOCAL_CHECK(allowed->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && !allowed->Header.AceFlags &&
-                        allowed->Mask == expected && EqualSid(&allowed->SidStart, owner.sid()));
+        if (!(allowed->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && !allowed->Header.AceFlags &&
+              allowed->Header.AceSize == offsetof(ACCESS_ALLOWED_ACE, SidStart) + GetLengthSid(owner.sid()) &&
+              allowed->Mask == expected && IsValidSid(&allowed->SidStart) &&
+              EqualSid(&allowed->SidStart, owner.sid())))
+            fail(__FILE__, __LINE__, ERROR_INVALID_ACL);
     }
 };
 } // namespace interop::win

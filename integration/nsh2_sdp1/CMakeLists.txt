@@ -22,7 +22,7 @@ find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
 add_library(packet_contract STATIC Wire.cpp "${root}/src/transport/Nsh2Profile1.cpp")
 target_link_libraries(packet_contract PUBLIC nanshe_core nanshe_granite_text_chat salix_datapacket)
 target_compile_features(packet_contract PUBLIC cxx_std_17)
-add_executable(packet_vectors Vectors.cpp)
+add_executable(packet_vectors Vectors.cpp PipeTests.cpp)
 target_link_libraries(packet_vectors PRIVATE packet_contract)
 add_test(NAME sdp1.vectors COMMAND packet_vectors)
 add_test(NAME sdp1.golden COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/golden.py" --check)
@@ -132,4 +132,38 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME sdp1.deadline COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/witness.py"
         "$<TARGET_FILE:nanshe-packet>" deadline)
     set_tests_properties(sdp1.deadline PROPERTIES TIMEOUT 20)
+endif()
+
+# Exercise the Windows controller logic on the existing Linux process transport.
+# These targets never enter the Windows build or change the 11 native gates.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME sdp1.recovery COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/recovery.py"
+             "$<TARGET_FILE:nanshe-packet>")
+    set_tests_properties(sdp1.recovery PROPERTIES TIMEOUT 45)
+    function(process_test target source)
+        add_executable(${target} ${source})
+        target_compile_definitions(${target} PRIVATE B03_PROCESS_TEST=1)
+        if(NANSHE_ENABLE_NET)
+            target_compile_definitions(${target} PRIVATE PACKET_NET=1)
+        endif()
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        target_link_libraries(${target} PRIVATE packet_contract)
+    endfunction()
+    process_test(controller_process WinWitness.cpp)
+    foreach(group restart stop negative loss research)
+        add_test(NAME sdp1.controller.${group} COMMAND controller_process "$<TARGET_FILE:nanshe-packet>" "${group}")
+        set_tests_properties(sdp1.controller.${group} PROPERTIES TIMEOUT 60)
+    endforeach()
+    set(VCCC_CLIENT_ROOT "" CACHE PATH "Read-only paired VCCC client source")
+    if(VCCC_CLIENT_ROOT)
+        process_test(client_process WinPair.cpp)
+        target_include_directories(client_process PRIVATE "${VCCC_CLIENT_ROOT}/include" "${VCCC_CLIENT_ROOT}/src")
+        target_sources(client_process PRIVATE
+            "${VCCC_CLIENT_ROOT}/src/windows_nsh2.cpp"
+            "${VCCC_CLIENT_ROOT}/src/windows_nsh2_transport.cpp"
+            "${VCCC_CLIENT_ROOT}/src/research_consignment/datapacket.cpp"
+            "${VCCC_CLIENT_ROOT}/src/research_consignment/sha256.cpp")
+        add_test(NAME sdp1.controller.vccc COMMAND client_process "$<TARGET_FILE:nanshe-packet>")
+        set_tests_properties(sdp1.controller.vccc PROPERTIES TIMEOUT 90)
+    endif()
 endif()

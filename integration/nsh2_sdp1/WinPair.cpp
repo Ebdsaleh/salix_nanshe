@@ -1,4 +1,5 @@
 #include "WinVcccPort.h"
+#include <filesystem>
 #include <iostream>
 #include <map>
 
@@ -39,6 +40,74 @@ struct Memory final : vccc::IPrivateFolder {
     }
     bool exists(const std::string &name) override { return entries.count(name) != 0; }
 };
+// Test only. Faults cross the actual Port/Client boundary, one per real
+// process. The production port has no injection switches.
+enum class Fault { Body, MissingEnd, ReceiptSequence, Snapshot };
+struct Interrupted final : client::Port {
+    VcccPort port;
+    const Fault fault;
+    bool injected = false;
+    Interrupted(const Options &o, Fault f) : port(o), fault(f) {}
+    unsigned authenticated_pid() override { return port.authenticated_pid(); }
+    bool send(const Bytes &b, interop::Id deadline) override {
+        auto f = interop::unpack(b);
+        if (fault == Fault::ReceiptSequence && f.type == interop::Ack) {
+            injected = true;
+            return port.send(interop::pack(f.type, f.request, f.sequence + 1, f.payload), deadline);
+        }
+        return port.send(b, deadline);
+    }
+    client::Read receive(Bytes &b, interop::Id deadline) override {
+        auto result = port.receive(b, deadline);
+        if (fault == Fault::Body && result == client::Read::Data &&
+            interop::unpack(b).type == interop::Body) {
+            b.back() ^= 1;
+            injected = true;
+        }
+        if (fault == Fault::MissingEnd && result == client::Read::ServerEnd) {
+            injected = true;
+            return client::Read::Error;
+        }
+        return result;
+    }
+    bool finish_writes(interop::Id deadline) override { return port.finish_writes(deadline); }
+    bool retire(Bytes &b, interop::Id deadline) override {
+        if (!port.retire(b, deadline))
+            return false;
+        if (fault == Fault::Snapshot && !b.empty()) {
+            b.back() ^= 1;
+            injected = true;
+        }
+        return true;
+    }
+};
+void interrupted(const std::wstring &exe) {
+    for (Fault fault : {Fault::Body, Fault::MissingEnd, Fault::ReceiptSequence, Fault::Snapshot}) {
+        Options o;
+        o.executable = exe;
+        o.key = client::conversation_key("uncertain");
+        Memory memory;
+        client::Journal journal(memory, o.key, true);
+        client::Status status;
+        Interrupted port(o, fault);
+        auto r = client::exchange(port, journal, {"unconfirmed", client::Research::Offline, "", true}, o.pin,
+                                  status);
+        const char *expected = fault == Fault::Body              ? "receive"
+                               : fault == Fault::MissingEnd      ? "server end"
+                               : fault == Fault::ReceiptSequence ? "receipt"
+                                                                 : "retire and verify private snapshot";
+        client::View after;
+        client::Journal reopened(memory, o.key, true);
+        NSH_LOCAL_CHECK(port.injected && !status.can_stop && !r.settled && !r.committed &&
+                        r.stage == expected && r.acknowledged == (fault == Fault::Snapshot) &&
+                        reopened.load(after) && after.uncertain && after.chat.messages.empty() &&
+                        after.snapshot.empty() && after.context.empty());
+        if (fault != Fault::Body)
+            NSH_LOCAL_CHECK(r.outcome == client::Outcome::Completed && r.final.size() == 80);
+        std::cout << "PASS VCCC uncertain at " << expected << ", no history promoted" << std::endl;
+    }
+}
+
 void pair(const std::wstring &exe) {
     Memory memory;
     using client::Outcome;
@@ -64,6 +133,8 @@ void pair(const std::wstring &exe) {
         auto r = client::exchange(port, journal, {q, mode, url, true}, o.pin, status);
         std::cout << "VCCC " << o.route << " " << r.stage << " outcome=" << static_cast<int>(r.outcome)
                   << " committed=" << r.committed << std::endl;
+        if (!r.settled && !port.failure().empty())
+            std::cerr << port.failure() << std::endl;
         NSH_LOCAL_CHECK(r.settled && r.acknowledged && !r.violation && r.outcome == expected &&
                         journal.load(after) && !after.uncertain && after.last == expected);
         if (expected == Outcome::Completed) {
@@ -78,6 +149,7 @@ void pair(const std::wstring &exe) {
             NSH_LOCAL_CHECK(!r.committed && before.snapshot == after.snapshot);
         return after;
     };
+    interrupted(exe);
     run("remember 732", Outcome::Completed);
     NSH_LOCAL_CHECK(run("recall", Outcome::Completed)
                         .chat.messages.back()
@@ -98,10 +170,14 @@ void pair(const std::wstring &exe) {
 #endif
 }
 } // namespace
+#ifdef B03_PROCESS_TEST
+int main(int argc, char **argv) {
+#else
 int wmain(int argc, wchar_t **argv) {
+#endif
     try {
         NSH_LOCAL_CHECK(argc == 2);
-        pair(argv[1]);
+        pair(std::filesystem::path(argv[1]).wstring());
         return 0;
     } catch (const std::exception &e) {
         std::cerr << "VCCC Windows exchange failed " << e.what() << "\n";

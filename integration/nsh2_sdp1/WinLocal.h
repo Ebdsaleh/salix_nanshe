@@ -1,18 +1,22 @@
 #pragma once
-#include "Wire.h"
+#include "PipeTransfer.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <windows.h>
 #include <memory>
 #include <utility>
+#include <windows.h>
 
 namespace interop::win {
-// Report a source location without including any argument, content or storage path.
+// Report a source location without including any argument, content or storage
+// path.
+struct LocalFailure final : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 [[noreturn]] inline void fail(const char *file, int line, DWORD status) {
     std::string source(file);
-    throw std::runtime_error(source.substr(source.find_last_of("/\\") + 1) + "(" + std::to_string(line) +
-                             ") rejected, last Win32 status " + std::to_string(status));
+    throw LocalFailure(source.substr(source.find_last_of("/\\") + 1) + "(" + std::to_string(line) +
+                       ") rejected, last Win32 status " + std::to_string(status));
 }
 #define NSH_LOCAL_CHECK(condition)                                                                           \
     do {                                                                                                     \
@@ -51,22 +55,28 @@ constexpr DWORD maxMessage = 24 + 72 * 1024 + 88;
 
 // One single-use pipe per receiving direction. No duplicable write handles are
 // inherited by the other process. The two streams carry one NSH2 transcript.
+struct PipeOperation;
 class Link {
     Handle peer;
     mutable Handle rx;
     mutable Handle tx;
     DWORD pid;
+    using Transfer = pipe::Transfer<PipeOperation>;
+    mutable std::unique_ptr<Transfer> input;
+    void arm(DWORD capacity) const;
     void alive() const;
 
   public:
     Link(Handle process, const std::string &name, bool endpoint, Id limit);
+    ~Link();
     DWORD identity() const {
         alive();
         return pid;
     }
     bool ready(int timeout) const;
     void raw(const Bytes &, Id limit) const;
-    Bytes message(Id limit, DWORD capacity) const; // empty only for positive directional close
+    Bytes message(Id limit,
+                  DWORD capacity) const; // empty only for positive directional close
     void write(unsigned type, Id id, unsigned sequence, const Bytes &payload, Id limit) const;
     Frame read(Id limit, bool end = false, bool context = false) const;
     void finish() const;

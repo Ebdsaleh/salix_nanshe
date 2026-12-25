@@ -35,19 +35,34 @@ std::string fresh() {
 }
 constexpr DWORD rights = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
 } // namespace
-Child::Child(const Options &o) : path(fresh()), name(token()), key(o.key) {
-    NSH_LOCAL_CHECK(std::filesystem::path(o.executable).is_absolute() && key.size() == 32 &&
-                    key.find_first_not_of("0123456789abcdef") == key.npos && key != std::string(32, '0') &&
-                    (o.pin == "new" ||
-                     (o.pin.size() == 64 && o.pin.find_first_not_of("0123456789abcdef") == o.pin.npos)));
-    auto parent = duplicate(GetCurrentProcess(), rights, true);
-    HANDLE inherited = parent.get();
+Handle launchOne(const std::wstring &exe, std::wstring command, HANDLE inherited) {
+    DWORD flags = 0;
+    NSH_LOCAL_CHECK(std::filesystem::path(exe).is_absolute() && !command.empty() && command.size() < 32767 &&
+                    GetHandleInformation(inherited, &flags) && (flags & HANDLE_FLAG_INHERIT));
     Attributes attrs;
     NSH_LOCAL_CHECK(UpdateProcThreadAttribute(attrs.list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &inherited,
                                               sizeof inherited, nullptr, nullptr) != 0);
     STARTUPINFOEXW si{};
     si.StartupInfo.cb = sizeof si;
     si.lpAttributeList = attrs.list;
+    PROCESS_INFORMATION pi{};
+    NSH_LOCAL_CHECK(CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE,
+                                   EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, nullptr, nullptr,
+                                   &si.StartupInfo, &pi) != 0);
+    Handle thread(pi.hThread);
+    return Handle(pi.hProcess);
+}
+Child::Child(const Options &o) : path(fresh()), name(token()), key(o.key) {
+    NSH_LOCAL_CHECK(std::filesystem::path(o.executable).is_absolute() && key.size() == 32 &&
+                    key.find_first_not_of("0123456789abcdef") == key.npos && key != std::string(32, '0') &&
+                    (o.pin == "new" ||
+                     (o.pin.size() == 64 && o.pin.find_first_not_of("0123456789abcdef") == o.pin.npos)));
+    const bool research = o.route == "page" || o.route == "search-open-first";
+    NSH_LOCAL_CHECK((o.route == "chat" || research) &&
+                    (o.network == "offline" ||
+                     (research && (o.model.empty() ? o.network == "scripted" : o.network == "online"))));
+    auto parent = duplicate(GetCurrentProcess(), rights, true);
+    HANDLE inherited = parent.get();
     auto cmd = argument(o.executable) + L" --windows " + argument(wide(path)) + L" " + wide(key) + L" " +
                wide(o.pin == "new" ? o.pin : "supply:" + o.pin) + L" " + argument(wide(o.route)) + L" " +
                argument(wide(o.network)) + (o.model.empty() ? L" fixture " : L" granite ") + wide(name) +
@@ -57,15 +72,25 @@ Child::Child(const Options &o) : path(fresh()), name(token()), key(o.key) {
         cmd += L" " + argument(o.model);
     }
     Store(path, true);
-    PROCESS_INFORMATION pi{};
-    NSH_LOCAL_CHECK(CreateProcessW(o.executable.c_str(), cmd.data(), nullptr, nullptr, TRUE,
-                                   EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, nullptr, nullptr,
-                                   &si.StartupInfo, &pi) != 0);
-    Handle thread(pi.hThread);
-    child = Handle(pi.hProcess);
+    child = launchOne(o.executable, std::move(cmd), inherited);
 }
 Child::~Child() {
     disconnect();
+    // The VCCC client can abandon a turn before retire(), e.g. a journal
+    // refusal. Close both ends first, then give the cooperative child a bounded
+    // chance to exit. A timeout or unexpected exit never confirms a receipt.
+    if (!retired && child && WaitForSingleObject(child.get(), 1000) == WAIT_OBJECT_0) {
+        DWORD code = 0;
+        if (GetExitCodeProcess(child.get(), &code) && code == 2) {
+            try {
+                if (Store(path).load(key + ".sdp").empty())
+                    RemoveDirectoryW(wide(path).c_str());
+                return;
+            } catch (...) {
+                return;
+            }
+        }
+    }
     // Preserve quarantined state on an inconclusive exit. Never kill a model.
     if (retired) {
         try {
@@ -94,9 +119,15 @@ Bytes Child::retire(Id limit, DWORD expectedExit) {
     NSH_LOCAL_CHECK(!retired);
     auto t = now();
     DWORD code = 0;
-    NSH_LOCAL_CHECK(t < limit && limit - t <= 300000 &&
-                    WaitForSingleObject(child.get(), static_cast<DWORD>(limit - t)) == WAIT_OBJECT_0 &&
-                    GetExitCodeProcess(child.get(), &code) && code == expectedExit && now() < limit);
+    NSH_LOCAL_CHECK(t < limit && limit - t <= 300000);
+    auto wait = WaitForSingleObject(child.get(), static_cast<DWORD>(limit - t));
+    if (wait != WAIT_OBJECT_0)
+        fail(__FILE__, __LINE__, wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError());
+    NSH_LOCAL_CHECK(GetExitCodeProcess(child.get(), &code));
+    if (code != expectedExit)
+        throw LocalFailure("Nanshe child exit=" + std::to_string(code) +
+                           " expected=" + std::to_string(expectedExit));
+    NSH_LOCAL_CHECK(now() < limit);
     disconnect();
     Store store(path);
     Bytes saved = store.load(key + ".sdp");

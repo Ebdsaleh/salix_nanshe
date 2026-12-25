@@ -1,5 +1,9 @@
+#ifdef B03_PROCESS_TEST
+#include "DevProcess.h"
+#else
 #include "WinLaunch.h"
 #include "WinSecurity.h"
+#endif
 #include <algorithm>
 #include <iostream>
 #include <filesystem>
@@ -129,6 +133,16 @@ void restart() {
     Exchange crossed(options(second, saved));
     crossed.context(saved);
     crossed.rejected();
+    dp::Packet history;
+    NSH_LOCAL_CHECK(dp::decode_packet(saved, history) && history.payload.size() > 83 &&
+                    history.payload[46] == 1 && !history.payload[83]);
+    history.payload[83] = 1; // CancelRecorded cannot coexist with Ack sequence 1.
+    history.content_sha256 = dp::sha256(history.payload);
+    Bytes inconsistent;
+    NSH_LOCAL_CHECK(dp::encode_packet(history, inconsistent));
+    Exchange invalidReceipt(options(first, inconsistent));
+    invalidReceipt.context(inconsistent);
+    invalidReceipt.rejected();
     Exchange corrupt(options(first, saved));
     saved.back() ^= 1;
     corrupt.context(saved);
@@ -158,6 +172,17 @@ void stop() {
     NSH_LOCAL_CHECK(failed.commit().empty());
 }
 void negative() {
+    // Reject legacy, unknown and malformed Hello records before admission.
+    for (unsigned i = 0; i != 4; ++i) {
+        Child child(options());
+        auto &link = child.connect(now() + 5000);
+        Bytes hello;
+        put(hello, maxBody, 4);
+        put(hello, i == 2 ? 0 : maxPrompt, 4);
+        put(hello, i == 0 ? 0x10 : i == 1 ? 0x70 : features, 4);
+        link.write(Hello, 1, i == 3 ? 1 : 0, hello, now() + 5000);
+        NSH_LOCAL_CHECK(child.retire(now() + 10000, 2).empty());
+    }
     for (unsigned i = 0; i < 9; ++i) {
         Exchange x(options());
         auto b = packet(x.cid, "hello");
@@ -257,8 +282,17 @@ template <class F> void refused(F fn) {
     }
     NSH_LOCAL_CHECK(failed);
 }
+#ifndef B03_PROCESS_TEST
 void peer() {
     // The kernel object and SID must match as well as the numeric PID.
+    auto invalid = options();
+    invalid.network = "online";
+    refused([&] { Child forbidden(invalid); });
+    invalid.network = "scripted";
+    refused([&] { Child forbidden(invalid); });
+    Handle privateEvent(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    NSH_LOCAL_CHECK(bool(privateEvent));
+    refused([&] { launchOne(executable, L"unused", privateEvent.get()); });
     Child p(options());
     refused([&] { authenticate(p.process(), GetCurrentProcessId()); });
     refused([&] { authenticate(GetCurrentProcess(), GetCurrentProcessId()); });
@@ -275,6 +309,9 @@ void peer() {
                               4096, 5000, sec.attributes()));
     NSH_LOCAL_CHECK(bool(h));
     sec.verify(h.get());
+    // An owner-only ACL can still be wrong for a pipe. The file grant
+    // includes rights explicitly forbidden on this channel.
+    refused([&] { Security(false).verify(h.get()); });
     for (DWORD access : {DWORD(GENERIC_WRITE), DWORD(FILE_CREATE_PIPE_INSTANCE)}) {
         Handle denied(
             CreateFileW(name.c_str(), access, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
@@ -340,12 +377,7 @@ void crash(const std::wstring &self) {
     NSH_LOCAL_CHECK(SetHandleInformation(gate.get(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) != 0);
     std::wstring cmd = L"\"" + self + L"\" \"" + executable + L"\" crash-child \"" + root + L"\" " +
                        std::to_wstring(reinterpret_cast<uintptr_t>(gate.get()));
-    STARTUPINFOW si{};
-    si.cb = sizeof si;
-    PROCESS_INFORMATION pi{};
-    NSH_LOCAL_CHECK(CreateProcessW(self.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-                                   nullptr, nullptr, &si, &pi) != 0);
-    Handle thread(pi.hThread), controller(pi.hProcess);
+    Handle controller = launchOne(self, std::move(cmd), gate.get());
     DWORD status = 0;
     NSH_LOCAL_CHECK(AssignProcessToJobObject(job.get(), controller.get()) && SetEvent(gate.get()) &&
                     WaitForSingleObject(controller.get(), 20000) == WAIT_OBJECT_0 &&
@@ -371,7 +403,17 @@ void crash(const std::wstring &self) {
     }
     NSH_LOCAL_CHECK(count == 1 && RemoveDirectoryW(root.c_str()));
 }
+#endif
 } // namespace
+#ifdef B03_PROCESS_TEST
+int main(int argc, char **argv) {
+    try {
+        NSH_LOCAL_CHECK(argc == 3);
+        executable = std::filesystem::path(argv[1]).wstring();
+        std::string group = argv[2];
+        if (group == "restart")
+            restart();
+#else
 int wmain(int argc, wchar_t **argv) {
     try {
         NSH_LOCAL_CHECK(argc == 3 || argc == 5);
@@ -388,6 +430,7 @@ int wmain(int argc, wchar_t **argv) {
             crash(argv[0]);
         else if (group == "restart")
             restart();
+#endif
         else if (group == "stop")
             stop();
         else if (group == "negative")
@@ -396,17 +439,18 @@ int wmain(int argc, wchar_t **argv) {
             loss();
         else if (group == "research")
             research();
+#ifndef B03_PROCESS_TEST
         else if (group == "peer")
             peer();
         else if (group == "store")
             storage();
+#endif
         else
             NSH_LOCAL_CHECK(false);
-        std::cout << "PASS Windows " << group << "\n";
+        std::cout << "PASS controller " << group << "\n";
         return 0;
     } catch (const std::exception &e) {
-        std::cerr << "Windows witness failed: " << e.what() << " (last Win32 status " << GetLastError()
-                  << ")\n";
+        std::cerr << "Controller witness failed: " << e.what() << "\n";
         return 2;
     }
 }

@@ -25,6 +25,7 @@ def require(value, message):
 MARKERS = re.compile(
     r"\bWin(?:Pair|Security|Witness|Local|Store|Launch|VcccPort)\.(?:cpp|h)"
     r"\([0-9]{1,6}\) rejected, last Win32 status [0-9]{1,10}\b"
+    r"|\b(?:Nanshe child exit=[0-9]{1,10} expected=[02]|NSH2 port rejected)\b"
     r"|\bVCCC (?:chat|page|search-open-first) (?:authenticate|negotiate|reserve|submit|receive|"
     r"server end|receipt|retire and verify private snapshot|settled) outcome=[0-9]{1,2} committed=[01]\b"
     r"|\b(?:fatal )?error (?:C|D|LNK|MSB|RC)[0-9]{4}\b"

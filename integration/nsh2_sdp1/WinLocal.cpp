@@ -74,45 +74,73 @@ DWORD remaining(Id limit) {
     NSH_LOCAL_CHECK(t < limit);
     return static_cast<DWORD>(std::min<Id>(limit - t, 300000));
 }
-// Retain event, OVERLAPPED and transfer memory until the kernel signals completion,
-// including a race where CancelIoEx returns ERROR_NOT_FOUND.
-struct Operation {
+} // namespace
+
+struct PipeOperation {
+    HANDLE file, peer;
     OVERLAPPED io{};
     Handle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     Bytes bytes;
+    DWORD count = 0, status = ERROR_SUCCESS;
     PTP_WAIT cleanup = nullptr;
     static void CALLBACK completed(PTP_CALLBACK_INSTANCE, void *context, PTP_WAIT, TP_WAIT_RESULT) {
-        delete static_cast<Operation *>(context);
+        delete static_cast<PipeOperation *>(context);
     }
-    Operation() {
+    PipeOperation(HANDLE h, HANDLE process, Bytes buffer) : file(h), peer(process), bytes(std::move(buffer)) {
         NSH_LOCAL_CHECK(bool(event));
         io.hEvent = event.get();
         cleanup = CreateThreadpoolWait(completed, this, nullptr);
         NSH_LOCAL_CHECK(cleanup != nullptr);
     }
-    ~Operation() {
-        if (cleanup)
-            CloseThreadpoolWait(cleanup);
+    ~PipeOperation() { CloseThreadpoolWait(cleanup); }
+    static void defer(PipeOperation *pending) noexcept {
+        // ERROR_NOT_FOUND may mean completion raced us. Do not free or reuse
+        // the event or kernel buffer until this operation signals in either case.
+        CancelIoEx(pending->file, &pending->io);
+        SetThreadpoolWait(pending->cleanup, pending->event.get(), nullptr);
+    }
+    [[noreturn]] void fail() const { win::fail(__FILE__, __LINE__, status); }
+    [[noreturn]] void timeout() const { win::fail(__FILE__, __LINE__, ERROR_TIMEOUT); }
+    bool signalled(unsigned ms) const {
+        HANDLE handles[] = {event.get(), peer};
+        auto wait = WaitForMultipleObjects(2, handles, FALSE, ms);
+        if (wait == WAIT_TIMEOUT)
+            return false;
+        if (wait != WAIT_OBJECT_0)
+            win::fail(__FILE__, __LINE__, wait == WAIT_FAILED ? GetLastError() : ERROR_PROCESS_ABORTED);
+        return true;
+    }
+    pipe::State result() {
+        if (GetOverlappedResult(file, &io, &count, FALSE))
+            return pipe::State::Done;
+        status = GetLastError();
+        if (status == ERROR_IO_INCOMPLETE)
+            return pipe::State::Pending;
+        return status == ERROR_BROKEN_PIPE ? pipe::State::Broken : pipe::State::Failed;
+    }
+    pipe::State start(pipe::Action action) {
+        BOOL ok;
+        auto length = static_cast<DWORD>(bytes.size());
+        if (action == pipe::Action::Connect)
+            ok = ConnectNamedPipe(file, &io);
+        else if (action == pipe::Action::Read)
+            ok = ReadFile(file, bytes.data(), length, nullptr, &io);
+        else
+            ok = WriteFile(file, bytes.data(), length, nullptr, &io);
+        // Even immediate overlapped data completions use the kernel's final count.
+        if (ok)
+            return action == pipe::Action::Connect ? pipe::State::Done : pipe::State::Immediate;
+        status = GetLastError();
+        if (status == ERROR_IO_PENDING)
+            return pipe::State::Pending;
+        if (action == pipe::Action::Connect && status == ERROR_PIPE_CONNECTED)
+            return pipe::State::Connected;
+        if (action == pipe::Action::Read && status == ERROR_BROKEN_PIPE)
+            return pipe::State::Broken;
+        return pipe::State::Failed;
     }
 };
-DWORD complete(BOOL immediate, HANDLE pipe, HANDLE peer, std::unique_ptr<Operation> &op, DWORD &count,
-               Id limit) {
-    DWORD error = immediate ? ERROR_SUCCESS : GetLastError();
-    if (error != ERROR_IO_PENDING)
-        return error;
-    HANDLE handles[] = {op->event.get(), peer};
-    auto t = now();
-    if (t >= limit ||
-        WaitForMultipleObjects(2, handles, FALSE, static_cast<DWORD>(std::min<Id>(limit - t, 300000))) !=
-            WAIT_OBJECT_0) {
-        CancelIoEx(pipe, &op->io);
-        auto pending = op.release();
-        SetThreadpoolWait(pending->cleanup, pending->event.get(), nullptr);
-        NSH_LOCAL_CHECK(false);
-    }
-    return GetOverlappedResult(pipe, &op->io, &count, FALSE) ? ERROR_SUCCESS : GetLastError();
-}
-} // namespace
+Link::~Link() = default;
 Link::Link(Handle process, const std::string &name, bool endpoint, Id limit)
     : peer(std::move(process)), pid(GetProcessId(peer.get())) {
     authenticate(peer.get(), pid);
@@ -141,61 +169,47 @@ Link::Link(Handle process, const std::string &name, bool endpoint, Id limit)
     }
     ULONG server = 0, client = 0;
     NSH_LOCAL_CHECK(GetNamedPipeServerProcessId(tx.get(), &server) && server == pid);
-    auto op = std::make_unique<Operation>();
-    DWORD bytes = 0;
-    auto rc = complete(ConnectNamedPipe(rx.get(), &op->io), rx.get(), peer.get(), op, bytes, limit);
-    NSH_LOCAL_CHECK((rc == ERROR_SUCCESS || rc == ERROR_PIPE_CONNECTED) &&
-                    GetNamedPipeClientProcessId(rx.get(), &client) && client == pid);
+    Transfer connect(pipe::Action::Connect, rx.get(), peer.get(), Bytes{});
+    connect.finish(remaining(limit));
+    NSH_LOCAL_CHECK(GetNamedPipeClientProcessId(rx.get(), &client) && client == pid);
     authenticate(peer.get(), pid);
     remaining(limit);
 }
 void Link::alive() const { NSH_LOCAL_CHECK(WaitForSingleObject(peer.get(), 0) == WAIT_TIMEOUT); }
+void Link::arm(DWORD capacity) const {
+    NSH_LOCAL_CHECK(rx && capacity && capacity <= maxMessage);
+    if (!input)
+        input = std::make_unique<Transfer>(pipe::Action::Read, rx.get(), peer.get(), Bytes(capacity));
+}
 bool Link::ready(int timeout) const {
-    const auto until = now() + timeout;
-    for (;;) {
-        alive();
-        DWORD available = 0;
-        if (!PeekNamedPipe(rx.get(), nullptr, 0, nullptr, &available, nullptr)) {
-            NSH_LOCAL_CHECK(GetLastError() == ERROR_BROKEN_PIPE);
-            return true; // read still has to confirm the direction actually closed
-        }
-        if (available)
-            return true;
-        if (now() >= until)
-            return false;
-        Sleep(1);
-    }
+    alive();
+    NSH_LOCAL_CHECK(timeout >= 0 && timeout <= 5000);
+    // Use a real outstanding read. Peek cannot distinguish a queued empty
+    // record from no record, and bytes available are not a transcript End.
+    arm(maxMessage);
+    auto result = input->poll(static_cast<unsigned>(timeout));
+    alive();
+    return result;
 }
 void Link::raw(const Bytes &b, Id limit) const {
     alive();
     NSH_LOCAL_CHECK(tx && !b.empty() && b.size() <= maxMessage);
     limit = std::min(limit, now() + 5000);
     remaining(limit);
-    auto op = std::make_unique<Operation>();
-    op->bytes = b;
-    DWORD n = 0;
-    auto rc = complete(WriteFile(tx.get(), op->bytes.data(), static_cast<DWORD>(b.size()), &n, &op->io),
-                       tx.get(), peer.get(), op, n, limit);
-    NSH_LOCAL_CHECK(rc == ERROR_SUCCESS && n == b.size());
+    Transfer write(pipe::Action::Write, tx.get(), peer.get(), b);
+    write.finish(remaining(limit));
     remaining(limit);
     alive();
 }
 Bytes Link::message(Id limit, DWORD capacity) const {
     alive();
     remaining(limit);
-    NSH_LOCAL_CHECK(capacity && capacity <= maxMessage);
-    auto op = std::make_unique<Operation>();
-    op->bytes.resize(capacity);
-    DWORD n = 0;
-    auto rc = complete(ReadFile(rx.get(), op->bytes.data(), capacity, &n, &op->io), rx.get(), peer.get(), op,
-                       n, limit);
+    arm(capacity);
+    auto read = std::move(input);
+    auto data = read->read(remaining(limit), capacity);
     remaining(limit);
     alive();
-    if (rc == ERROR_BROKEN_PIPE && !n)
-        return {};
-    NSH_LOCAL_CHECK(rc == ERROR_SUCCESS && n && n <= capacity); // includes rejection of ERROR_MORE_DATA
-    op->bytes.resize(n);
-    return std::move(op->bytes);
+    return data;
 }
 void Link::write(unsigned type, Id id, unsigned sequence, const Bytes &payload, Id limit) const {
     raw(pack(type, id, sequence, payload), limit);
@@ -214,6 +228,7 @@ void Link::finish() const {
     tx = Handle{};
 }
 void Link::abandon() const {
+    input.reset();
     tx = Handle{};
     rx = Handle{};
 }

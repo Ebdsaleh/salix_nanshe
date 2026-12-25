@@ -278,6 +278,21 @@ class Recovery(unittest.TestCase):
         self.assertNotIn("private-local-change", self.log)
         self.assertEqual(source.read_bytes(), b"private-local-change")
 
+    def test_port_failure_codes_without_payload(self):
+        self.assertEqual(
+            safe_tail(
+                b"private Nanshe child exit=3221225477 expected=0 secret\n"
+                b"NSH2 port rejected secret\nWinLocal.cpp(172) rejected, last Win32 status 109\n"
+                b"Nanshe child exit=9 expected=7\n",
+                eridu.TESTS,
+            ),
+            [
+                "Nanshe child exit=3221225477 expected=0",
+                "NSH2 port rejected",
+                "WinLocal.cpp(172) rejected, last Win32 status 109",
+            ],
+        )
+
     def test_tail_is_bounded_and_allowlisted(self):
         raw = (
             b"\xff\x1b[2Junsafe\nsdp1.windows.secret (Failed)\n"

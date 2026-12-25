@@ -43,7 +43,7 @@ void History::validate(const Pair &r) const {
             (scripted ? f[3] == 4 : (f[3] >= 1 && f[3] <= 3)) && readLE(f, 16, 4) > 0 &&
             readLE(f, 16, 4) <= readLE(f, 12, 4) && readLE(f, 12, 4) <= readLE(f, 8, 4) &&
             readLE(f, 24, 4) == r.answer.size() && readLE(f, 32, 4) == 0 && readLE(f, 36, 4) <= 1 &&
-            readLE(f, 40, 8) != 0);
+            (r.ack > 1 || !(f[36] & 1)) && readLE(f, 40, 8) != 0);
     require(!admitPrompt(packet(r.id, r.user), r.id, maxPrompt).diagnostic);
     const auto digest = dp::sha256(Bytes(r.answer.begin(), r.answer.end()));
     require(std::equal(digest.begin(), digest.end(), f.begin() + 48));

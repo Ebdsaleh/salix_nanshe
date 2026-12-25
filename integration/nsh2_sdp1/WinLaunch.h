@@ -2,6 +2,10 @@
 #include "WinLocal.h"
 
 namespace interop::win {
+// Launch with an explicit single-handle inheritance list, including the
+// crash-controller witness. The caller owns the inheritable handle.
+Handle launchOne(const std::wstring &exe, std::wstring command, HANDLE inherited);
+
 // Supervised launcher for the independent client. No packet supplies any option.
 // A new, private, empty readback directory belongs to each launch.
 struct Options {
