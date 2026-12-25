@@ -58,7 +58,7 @@ cmake --build <fresh-build> --target nanshe_windows_real_pdf_tests --parallel 2
 ctest --test-dir <fresh-build> -R "^nanshe[.]win_research[.]pdfium_" --no-tests=error --output-on-failure
 ```
 
-Fail-closed `pdfium_*` cases run without PDFium. Real extraction cases are registered only when the approved toolchain is enabled. Fake-worker M03 tests are not real-extraction evidence.
+Fail-closed `pdfium_*` cases run without PDFium. They cover default-off, runtime opt-in without a linked library, unlinked extract, truncated/malformed helper input, fixture identity, exact-hash approval, in-process unlinked hold, cancel-before-launch, hash mismatch, scan hold and unavailable sandbox. Real extraction cases are registered only when the approved toolchain is enabled. Fake-worker M03 tests are not real-extraction evidence.
 
 ```bat
 cmake --build <fresh-build> --target nanshe_windows_pdf_tests --parallel 2

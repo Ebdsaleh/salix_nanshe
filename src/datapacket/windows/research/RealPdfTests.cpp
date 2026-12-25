@@ -3,6 +3,7 @@
 #include "PdfiumExtract.h"
 #include <datapacket/Sha256.h>
 #include <windows.h>
+#include <array>
 #include <atomic>
 #include <fstream>
 #include <functional>
@@ -67,6 +68,16 @@ std::wstring helper_path() {
     const auto slash = path.find_last_of(L"\\/");
     if (slash == std::wstring::npos) return {};
     return path.substr(0, slash + 1) + L"nanshe_windows_pdf_worker.exe";
+}
+
+std::string digest_hex(const salix::datapacket::Digest& digest) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(digest.size() * 2, '0');
+    for (std::size_t i = 0; i < digest.size(); ++i) {
+        out[i * 2] = kHex[(digest[i] >> 4) & 0x0f];
+        out[i * 2 + 1] = kHex[digest[i] & 0x0f];
+    }
+    return out;
 }
 
 bool run_helper(const std::vector<std::uint8_t>& pdf, PdfFrame& frame, std::string& detail) {
@@ -136,6 +147,130 @@ std::vector<Case> cases() {
             if (pdf.empty() || !run_helper(pdf, frame, detail)) return false;
             if (pdfium_compiled() && pdfium_runtime_opt_in()) return false;
             return frame.status == kPdfStatusHeld && frame.pages.empty();
+        }},
+        {"opt_in_unlinked_held", [] {
+            if (pdfium_compiled()) return false;
+            if (!SetEnvironmentVariableA("NANSHE_WIN_RESEARCH_PDF_EXTRACT", "1")) return false;
+            const bool opted = pdfium_runtime_opt_in();
+            const auto pdf = fixture("willow_text.pdf");
+            PdfFrame frame;
+            std::string detail;
+            const bool ran = !pdf.empty() && run_helper(pdf, frame, detail);
+            SetEnvironmentVariableA("NANSHE_WIN_RESEARCH_PDF_EXTRACT", nullptr);
+            return opted && ran && frame.status == kPdfStatusHeld && frame.pages.empty() &&
+                   !pdfium_runtime_opt_in();
+        }},
+        {"extract_unlinked_held", [] {
+            if (pdfium_compiled()) return false;
+            const auto extracted = extract_pdfium_text(fixture("willow_text.pdf"));
+            return !extracted.ok && extracted.pages.empty() && extracted.status == kPdfStatusHeld &&
+                   extracted.detail.find("not linked") != std::string::npos;
+        }},
+        {"helper_truncated_held", [] {
+            const auto pdf = fixture("truncated.pdf");
+            PdfFrame frame;
+            std::string detail;
+            if (pdf.empty() || !run_helper(pdf, frame, detail)) return false;
+            if (pdfium_compiled() && pdfium_runtime_opt_in()) return false;
+            return frame.status == kPdfStatusHeld && frame.pages.empty();
+        }},
+        {"helper_malformed_held", [] {
+            const auto pdf = fixture("malformed.pdf");
+            PdfFrame frame;
+            std::string detail;
+            if (pdf.empty() || !run_helper(pdf, frame, detail)) return false;
+            if (pdfium_compiled() && pdfium_runtime_opt_in()) return false;
+            return frame.status == kPdfStatusHeld && frame.pages.empty();
+        }},
+        {"fixture_identity", [] {
+            struct Item { const char* name; std::size_t bytes; const char* sha; };
+            const Item items[] = {
+                {"willow_text.pdf", 599, "e3b6688656412151088c23dce3c4de61627f43481f9db836ff1886a9bef09c13"},
+                {"authority_text.pdf", 602, "6cedfa961312f6c633709cc592c2b09fcb0f3b101c4bf0630d82b8360beaa763"},
+                {"over_pages.pdf", 4809, "01909a6d1c4060ca8b0fc192bd9fff2ac219f456767f5b3fd113758a380000ad"},
+                {"truncated.pdf", 34, "f125c3f4685ec03aa79d05f0d51ad3c024a51b2b115cb02b97604248fd5dc4ff"},
+                {"malformed.pdf", 52, "35cd6e4389a90ebc13bb2b1bb99cac1a126f6aa7fc4180529638019fbf5617fd"},
+                {"image_only.pdf", 441, "cfe0826e4ffa52d4fcabdbe48cf64414efd6b8c32907e832bfe2d55200da50c8"},
+            };
+            for (const auto& item : items) {
+                const auto bytes = fixture(item.name);
+                if (bytes.size() != item.bytes) return false;
+                if (digest_hex(sha256(bytes)) != item.sha) return false;
+            }
+            return true;
+        }},
+        {"approval_before_inprocess", [] {
+            const auto root = make_root();
+            if (root.empty()) return false;
+            bool ok = false;
+            {
+                PrivateQuarantine store(root);
+                const auto input = fixture("willow_text.pdf");
+                std::string token;
+                FileIdentity id;
+                FixtureScanner clean(ScanResult::Clean);
+                salix::datapacket::SteadyClock clock;
+                InspectionBroker inspection(store, clean, clock, 2000);
+                InProcessPdfiumWorker worker;
+                ProvenSandboxForTest sandbox;
+                PdfBroker broker(store, inspection, worker, sandbox, clock, 2000);
+                std::atomic<bool> cancel{false};
+                ok = store.valid() && store.stage(input, token) && store.identity(token, id);
+                const auto held = broker.extract(token, attest(input), nullptr, cancel);
+                ok = ok && held.disposition == PdfDisposition::Held && held.text.empty() &&
+                     worker.launches() == 0;
+            }
+            remove_root(root);
+            return ok;
+        }},
+        {"inprocess_unlinked_held", [] {
+            if (pdfium_compiled()) return false;
+            const auto root = make_root();
+            if (root.empty()) return false;
+            bool ok = false;
+            {
+                PrivateQuarantine store(root);
+                const auto input = fixture("willow_text.pdf");
+                std::string token;
+                FileIdentity id;
+                FixtureScanner clean(ScanResult::Clean);
+                salix::datapacket::SteadyClock clock;
+                InspectionBroker inspection(store, clean, clock, 2000);
+                InProcessPdfiumWorker worker;
+                ProvenSandboxForTest sandbox;
+                PdfBroker broker(store, inspection, worker, sandbox, clock, 2000);
+                std::atomic<bool> cancel{false};
+                ok = store.valid() && store.stage(input, token) && store.identity(token, id);
+                const auto held = broker.extract(token, attest(input), &id.digest, cancel);
+                ok = ok && held.disposition == PdfDisposition::Held && held.text.empty() &&
+                     held.sdp1.empty() && worker.launches() == 1 && held.worker_retired;
+            }
+            remove_root(root);
+            return ok;
+        }},
+        {"inprocess_cancel_retire", [] {
+            const auto root = make_root();
+            if (root.empty()) return false;
+            bool ok = false;
+            {
+                PrivateQuarantine store(root);
+                const auto input = fixture("willow_text.pdf");
+                std::string token;
+                FileIdentity id;
+                FixtureScanner clean(ScanResult::Clean);
+                salix::datapacket::SteadyClock clock;
+                InspectionBroker inspection(store, clean, clock, 2000);
+                InProcessPdfiumWorker worker;
+                ProvenSandboxForTest sandbox;
+                PdfBroker broker(store, inspection, worker, sandbox, clock, 2000);
+                std::atomic<bool> cancel{true};
+                ok = store.valid() && store.stage(input, token) && store.identity(token, id);
+                const auto held = broker.extract(token, attest(input), &id.digest, cancel);
+                ok = ok && held.disposition == PdfDisposition::Held && held.text.empty() &&
+                     worker.launches() == 0;
+            }
+            remove_root(root);
+            return ok;
         }},
         {"hash_mismatch", [] {
             const auto root = make_root();

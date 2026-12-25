@@ -16,7 +16,9 @@
 | Source archive SHA-256 | NOT VERIFIED. Fetch is not authorised in this relay. |
 | Binary SHA-256 | NOT VERIFIED. No prebuilt binary is trusted or installed. |
 
-The current public `main` pin was read with `git ls-remote` only. No clone, `gclient sync`, binary download or install was performed.
+The current public `main` pin was read with `git ls-remote` and gitiles JSON only. Public LICENSE, DEPS, `pdfium.gni`, `build_overrides/pdfium.gni` and public headers were hashed from gitiles TEXT. No clone, `gclient sync`, binary download or install was performed. Independent tree hash and source-archive SHA-256 remain pending authorised acquisition.
+
+Phase B cannot start on this host until a Clang toolchain is present: official PDFium README states Clang is the supported compiler and no MSVC patches are taken. `clang-cl` is not installed here. `pdfium.gni` also asserts `enable_rust` and `enable_rust_cxx`. Default `gclient sync` would fetch V8, Skia, depot_tools and many Chromium pins; `checkout_configuration=minimal` is the proposed V8/Skia skip.
 
 ## Required Windows x64 build
 
@@ -34,4 +36,10 @@ Sandbox proof remains mandatory before `PdfBroker` launches a worker.
 
 ## Owner decision requested
 
-Approve or refuse this exact pin and a company-built Windows x64 text-only package under `toolchains/salix_nanshe/Windows/`. Until that decision, do not download PDFium.
+Staged permissions, none granted by the B02 continuation:
+
+- **A.** Fetch and hash exact official source `8d9f8aba18d48f3433103eae6851cde525821a26`.
+- **B.** Build an isolated Windows x64 V8/XFA-off package under `toolchains/salix_nanshe/Windows/`.
+- **C.** Link/enable that package only for isolated genuine extraction tests.
+
+Until those decisions, do not download PDFium. Ask first for A only.

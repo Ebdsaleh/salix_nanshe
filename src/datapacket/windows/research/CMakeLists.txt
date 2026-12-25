@@ -164,6 +164,14 @@ endif()
 
 set(_pdfium_closed_cases
     default_off_held
+    opt_in_unlinked_held
+    extract_unlinked_held
+    helper_truncated_held
+    helper_malformed_held
+    fixture_identity
+    approval_before_inprocess
+    inprocess_unlinked_held
+    inprocess_cancel_retire
     hash_mismatch
     scan_hold
     sandbox_unavailable)
