@@ -291,6 +291,11 @@ const char* pdf_error_name(PdfError error) noexcept {
     case PdfError::PackageTampered: return "package_tampered";
     case PdfError::WorkerCrashed: return "worker_crashed";
     case PdfError::ConsumerRejected: return "consumer_rejected";
+    case PdfError::DuplicatePacket: return "duplicate_packet";
+    case PdfError::StalePacket: return "stale_packet";
+    case PdfError::Backpressure: return "backpressure";
+    case PdfError::AckFailed: return "ack_failed";
+    case PdfError::DuplicateDocument: return "duplicate_document";
     }
     return "unknown";
 }
@@ -303,6 +308,7 @@ const char* pdf_completeness_name(PdfCompleteness completeness) noexcept {
     case PdfCompleteness::ImageOnly: return "image_only";
     case PdfCompleteness::Truncated: return "truncated";
     case PdfCompleteness::Incomplete: return "incomplete";
+    case PdfCompleteness::Partial: return "partial";
     }
     return "unknown";
 }
@@ -644,7 +650,11 @@ bool ProcessPdfWorker::launch(const PdfLaunchRequest& request,
             WaitForSingleObject(process.get(), 2000);
             result.cancelled = cancelled.load();
             result.timed_out = !cancelled.load();
-            result.retired = WaitForSingleObject(process.get(), 0) == WAIT_OBJECT_0;
+            result.retired = WaitForSingleObject(process.get(), 2000) == WAIT_OBJECT_0;
+            if (!result.retired) {
+                TerminateJobObject(job.get(), 1);
+                result.retired = WaitForSingleObject(process.get(), 2000) == WAIT_OBJECT_0;
+            }
             result.detail = result.cancelled ? "helper cancelled" : "helper deadline exceeded";
             return false;
         }
@@ -677,6 +687,13 @@ bool ProcessPdfWorker::launch(const PdfLaunchRequest& request,
         result.detail = "helper crashed";
         return false;
     }
+#ifdef NANSHE_PDFIUM_ENABLED
+    const auto after = verify_pdfium_beside_helper(helper_path_);
+    if (!after.ok) {
+        result.detail = after.detail.empty() ? "pdfium.dll hash mismatch" : after.detail;
+        return false;
+    }
+#endif
     return !result.frame.empty();
 }
 

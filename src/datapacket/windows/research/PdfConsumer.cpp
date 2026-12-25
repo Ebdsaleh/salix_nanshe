@@ -19,16 +19,108 @@ bool utf8_boundary(const std::vector<std::uint8_t>& text, std::size_t at) {
     return (text[at] & 0xC0) != 0x80;
 }
 
+std::string digest_key(const salix::datapacket::Digest& digest) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(digest.size() * 2, '0');
+    for (std::size_t i = 0; i < digest.size(); ++i) {
+        out[i * 2] = kHex[(digest[i] >> 4) & 0x0f];
+        out[i * 2 + 1] = kHex[digest[i] & 0x0f];
+    }
+    return out;
+}
+
+salix::datapacket::Digest packet_identity(const salix::datapacket::Digest& source,
+                                          std::uint32_t document_seq,
+                                          std::uint32_t index,
+                                          const salix::datapacket::Digest& chunk_digest) {
+    std::vector<std::uint8_t> material;
+    material.insert(material.end(), source.begin(), source.end());
+    material.push_back(static_cast<std::uint8_t>(document_seq));
+    material.push_back(static_cast<std::uint8_t>(document_seq >> 8));
+    material.push_back(static_cast<std::uint8_t>(document_seq >> 16));
+    material.push_back(static_cast<std::uint8_t>(document_seq >> 24));
+    material.push_back(static_cast<std::uint8_t>(index));
+    material.push_back(static_cast<std::uint8_t>(index >> 8));
+    material.push_back(static_cast<std::uint8_t>(index >> 16));
+    material.push_back(static_cast<std::uint8_t>(index >> 24));
+    material.insert(material.end(), chunk_digest.begin(), chunk_digest.end());
+    return salix::datapacket::sha256(material);
+}
+
 } // namespace
+
+bool PdfConsumerLedger::accept(const PdfChunk& chunk, PdfError& error, std::string& detail) {
+    const auto id = digest_key(chunk.packet_id);
+    if (seen_.count(id) != 0) {
+        error = PdfError::DuplicatePacket;
+        detail = "duplicate packet rejected";
+        return false;
+    }
+    if (chunk.index != next_index(chunk.source_digest)) {
+        error = PdfError::StalePacket;
+        detail = "out-of-order or stale packet rejected";
+        return false;
+    }
+    seen_.insert(id);
+    error = PdfError::None;
+    detail.clear();
+    return true;
+}
+
+bool PdfConsumerLedger::acknowledge(const PdfChunk& chunk,
+                                    const std::atomic<bool>& cancelled,
+                                    PdfError& error,
+                                    std::string& detail) {
+    if (cancelled.load()) {
+        error = PdfError::Cancelled;
+        detail = "cancelled during acknowledgement";
+        return false;
+    }
+    const auto id = digest_key(chunk.packet_id);
+    if (seen_.count(id) == 0) {
+        error = PdfError::AckFailed;
+        detail = "acknowledgement without accepted packet";
+        return false;
+    }
+    if (acked_.count(id) != 0) {
+        error = PdfError::DuplicatePacket;
+        detail = "duplicate acknowledgement rejected";
+        return false;
+    }
+    acked_.insert(id);
+    error = PdfError::None;
+    detail.clear();
+    return true;
+}
+
+bool PdfConsumerLedger::seen(const salix::datapacket::Digest& packet_id) const {
+    return seen_.count(digest_key(packet_id)) != 0;
+}
+
+std::uint32_t PdfConsumerLedger::next_index(const salix::datapacket::Digest& source) const {
+    (void)source;
+    return static_cast<std::uint32_t>(acked_.size());
+}
 
 bool consume_pdf_outcome(const PdfOutcome& outcome,
                          const std::atomic<bool>& cancelled,
                          std::size_t chunk_bytes,
                          PdfConsumeResult& out) {
+    PdfConsumerLedger ledger;
+    return consume_pdf_outcome(outcome, cancelled, chunk_bytes, 0, ledger, out);
+}
+
+bool consume_pdf_outcome(const PdfOutcome& outcome,
+                         const std::atomic<bool>& cancelled,
+                         std::size_t chunk_bytes,
+                         std::uint32_t document_seq,
+                         PdfConsumerLedger& ledger,
+                         PdfConsumeResult& out) {
     out = PdfConsumeResult{};
     out.source_digest = outcome.source_digest;
     out.derived_digest = outcome.derived_digest;
     out.completeness = outcome.completeness;
+    out.document_seq = document_seq;
     if (cancelled.load()) {
         fail(out, PdfError::Cancelled, outcome.completeness, "cancelled before consume");
         return false;
@@ -76,6 +168,8 @@ bool consume_pdf_outcome(const PdfOutcome& outcome,
         }
         PdfChunk chunk;
         chunk.index = index++;
+        chunk.document_seq = document_seq;
+        chunk.source_digest = outcome.source_digest;
         chunk.text.assign(outcome.text.begin() + static_cast<std::ptrdiff_t>(at),
                           outcome.text.begin() + static_cast<std::ptrdiff_t>(end));
         if (!pdf_text_ok(chunk.text)) {
@@ -83,6 +177,13 @@ bool consume_pdf_outcome(const PdfOutcome& outcome,
             return false;
         }
         chunk.digest = salix::datapacket::sha256(chunk.text);
+        chunk.packet_id = packet_identity(outcome.source_digest, document_seq, chunk.index, chunk.digest);
+        PdfError error = PdfError::None;
+        std::string detail;
+        if (!ledger.accept(chunk, error, detail)) {
+            fail(out, error, PdfCompleteness::Incomplete, detail.c_str());
+            return false;
+        }
         salix::datapacket::Packet part;
         part.kind = salix::datapacket::PacketKind::PassiveText;
         part.correlation_id = pdf_correlation_id(outcome.source_digest);
@@ -100,6 +201,12 @@ bool consume_pdf_outcome(const PdfOutcome& outcome,
             fail(out, PdfError::Sdp1Failed, PdfCompleteness::Incomplete, "chunk SDP1 verification failed");
             return false;
         }
+        if (!ledger.acknowledge(chunk, cancelled, error, detail)) {
+            fail(out, error, PdfCompleteness::Incomplete,
+                 detail.empty() ? "acknowledgement failed" : detail.c_str());
+            return false;
+        }
+        chunk.acknowledged = true;
         out.chunks.push_back(std::move(chunk));
         at = end;
     }
@@ -110,7 +217,7 @@ bool consume_pdf_outcome(const PdfOutcome& outcome,
     out.ok = true;
     out.error = PdfError::None;
     out.completeness = PdfCompleteness::Complete;
-    out.detail = "bounded PassiveText chunks consumed";
+    out.detail = "bounded PassiveText chunks consumed and acknowledged";
     return true;
 }
 

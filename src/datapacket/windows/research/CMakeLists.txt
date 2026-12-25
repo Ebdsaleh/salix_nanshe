@@ -37,7 +37,8 @@ add_library(nanshe_windows_research STATIC
     PdfBroker.cpp
     PdfiumExtract.cpp
     PdfiumPackage.cpp
-    PdfConsumer.cpp)
+    PdfConsumer.cpp
+    PdfBatch.cpp)
 target_include_directories(nanshe_windows_research PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${NANSHE_ROOT}/src")
@@ -196,7 +197,14 @@ set(_pdfium_closed_cases
     idempotent_replay
     consume_cancel
     path_alias_token
-    fake_crash_typed)
+    fake_crash_typed
+    batch_two_docs
+    batch_duplicate
+    batch_partial
+    duplicate_packet
+    stale_packet
+    ack_cancel
+    batch_backpressure)
 if(NOT NANSHE_ENABLE_PDFIUM)
     list(APPEND _pdfium_closed_cases
         opt_in_unlinked_held
@@ -244,7 +252,11 @@ if(NANSHE_ENABLE_PDFIUM)
         real_truncated_outcome
         real_dll_tamper
         real_process_crash
-        real_e2e_consumer)
+        real_e2e_consumer
+        real_batch_e2e
+        real_batch_mixed
+        real_restart_after_crash
+        real_hang_recovery)
     foreach(_case IN LISTS _pdfium_real_cases)
         add_test(NAME "nanshe.win_research.pdfium_${_case}"
                  COMMAND nanshe_windows_real_pdf_tests "${_case}")

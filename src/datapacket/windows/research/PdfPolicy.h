@@ -27,6 +27,8 @@ constexpr std::uint32_t kPdfStatusImageOnly = 4;
 constexpr std::uint32_t kPdfStatusTruncated = 5;
 constexpr std::uint32_t kPdfStatusIncomplete = 6;
 constexpr std::size_t kPdfChunkBytes = 16;
+constexpr std::size_t kPdfMaxBatchDocs = 4;
+constexpr std::size_t kPdfMaxInflight = 1;
 
 enum class PdfError {
     None = 0,
@@ -58,7 +60,12 @@ enum class PdfError {
     ConcurrentBusy,
     PackageTampered,
     WorkerCrashed,
-    ConsumerRejected
+    ConsumerRejected,
+    DuplicatePacket,
+    StalePacket,
+    Backpressure,
+    AckFailed,
+    DuplicateDocument
 };
 
 enum class PdfCompleteness {
@@ -67,7 +74,8 @@ enum class PdfCompleteness {
     Empty,
     ImageOnly,
     Truncated,
-    Incomplete
+    Incomplete,
+    Partial
 };
 
 struct PdfPage {
