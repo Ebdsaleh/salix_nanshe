@@ -1,16 +1,20 @@
 #include "History.h"
 #include <algorithm>
+#ifndef _WIN32
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 namespace interop {
+#ifndef _WIN32
 Fd::~Fd() {
     if (value >= 0)
         ::close(value);
 }
+#endif
 namespace {
 constexpr std::size_t maxFile = 72 * 1024;
 constexpr char mime[] = "application/octet-stream";
@@ -28,9 +32,7 @@ Bytes take(const Bytes &b, std::size_t &at, std::size_t n) {
     at += n;
     return {b.begin() + (at - n), b.begin() + at};
 }
-void append(Bytes &b, const Bytes &a) {
-    b.insert(b.end(), a.begin(), a.end());
-}
+void append(Bytes &b, const Bytes &a) { b.insert(b.end(), a.begin(), a.end()); }
 } // namespace
 void History::validate(const Pair &r) const {
     const Bytes &f = r.final;
@@ -48,25 +50,37 @@ void History::validate(const Pair &r) const {
 }
 History::History(const std::string &directory, const std::string &conversation, const std::string &expected,
                  bool fixture)
-    : dir(::open(directory.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW)), key(conversation),
-      name(key + ".sdp"), scripted(fixture) {
-    struct stat st{};
+#ifdef _WIN32
+    : dir(directory),
+#else
+    : dir(::open(directory.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW)),
+#endif
+      key(conversation), name(key + ".sdp"), scripted(fixture) {
     require(key.size() == 32 && key.find_first_not_of("0123456789abcdef") == std::string::npos &&
-            key != std::string(32, '0') && dir.value >= 0 && !fstat(dir.value, &st) &&
-            st.st_uid == geteuid() && !(st.st_mode & 0077) && !flock(dir.value, LOCK_EX | LOCK_NB));
+            key != std::string(32, '0'));
+#ifdef _WIN32
+    Bytes bytes = dir.load(name);
+    if (bytes.empty()) {
+#else
+    struct stat st{};
+    require(dir.value >= 0 && !fstat(dir.value, &st) && st.st_uid == geteuid() && !(st.st_mode & 0077) &&
+            !flock(dir.value, LOCK_EX | LOCK_NB));
     Fd file(openat(dir.value, name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
     if (file.value < 0) {
         require(errno == ENOENT);
+#endif
         if (expected == "new")
             return;
         require(expected.size() == 71 && expected.substr(0, 7) == "supply:");
         pending = expected.substr(7);
         return;
     }
+#ifndef _WIN32
     require(!fstat(file.value, &st) && S_ISREG(st.st_mode) && st.st_nlink == 1 && st.st_uid == geteuid() &&
             !(st.st_mode & 0077) && st.st_size > 0 && st.st_size <= static_cast<off_t>(maxFile));
     Bytes bytes(static_cast<std::size_t>(st.st_size));
     require(::read(file.value, bytes.data(), bytes.size()) == st.st_size);
+#endif
     restore(bytes, expected);
 }
 void History::receive(const Frame &f, Id id) {
@@ -149,6 +163,9 @@ void History::commit(Id id, const std::string &user, const std::string &answer, 
     p.content_sha256 = dp::sha256(b);
     Bytes bytes;
     require(dp::encode_packet(p, bytes) && bytes.size() <= maxFile);
+#ifdef _WIN32
+    dir.publish(name, id, bytes);
+#else
     const auto tmp = name + "." + std::to_string(id);
     Fd file(openat(dir.value, tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
     require(file.value >= 0);
@@ -158,5 +175,6 @@ void History::commit(Id id, const std::string &user, const std::string &answer, 
         require(false);
     }
     require(!fsync(dir.value));
+#endif
 }
 } // namespace interop

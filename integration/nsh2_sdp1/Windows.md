@@ -1,0 +1,43 @@
+# Windows pairing guide for the experimental NSH2 and SDP1 target
+
+Build this directory as a standalone CMake project. The shipping builds and NSH1 stay unchanged. The [B01 wire table](README.md#experimental-compatibility-decision), [golden bytes](golden.json) and [generator](golden.py) remain the compatibility baseline. Use exactly 0x30. There are no new fields or fallback modes. The Windows transport and mask still require native verification and approval.
+
+## Launch
+
+Use WinLaunch.cpp and WinVcccPort.h as the reference for one direct, supervised launch per turn. The client chooses every launch parameter outside the conversation. It must trust the installed executable, launcher, model, route, network consent and history pin. The two processes do not share a model, application state or an NSH1 side channel. They share a local operating system trust boundary. No public listener is installed.
+
+```text
+nanshe-packet.exe --windows DIRECTORY KEY PREVIOUS ROUTE NETWORK BACKEND LAUNCH_ID PARENT_HANDLE [GGUF]
+```
+
+* DIRECTORY is an absolute local fixed-drive path without a trailing separator, at most 210 UTF-16 units. Use an empty, fresh, private directory per child. Store(path, true) creates and checks one below an existing private parent. The reference launcher uses the user's local temporary folder. Do not use a junction, shared directory or UNC path.
+* KEY and LAUNCH_ID are distinct purposes. KEY is the stable nonzero lowercase 32-hex conversation key. LAUNCH_ID is a fresh, nonzero 128-bit random lowercase hex value, never a credential.
+* PREVIOUS is new or supply: followed immediately by the trusted 64-hex SHA-256 of the last committed snapshot. The latter requires Context on this connection. A bare pin instead reopens that exact file in an existing store. The supervised adapter always uses fresh destinations.
+* ROUTE is chat, search-open-first or page. NETWORK is offline by default. The controller must pass the explicit word. For a research route only, scripted requires the fixture and online requires granite plus intentional approval of the search and first result or the specific URL. BACKEND is fixture or granite. Only granite takes an absolute GGUF path and requires NANSHE_ENABLE_LLAMA=ON. Load occurs before Hello. No network or model option can be supplied by a packet.
+* PARENT_HANDLE is an inherited real handle to the launcher in unsigned decimal. Duplicate the current-process pseudo-handle with only PROCESS_QUERY_LIMITED_INFORMATION and SYNCHRONIZE. Use CreateProcessW with an absolute application path and a one-entry PROC_THREAD_ATTRIBUTE_HANDLE_LIST. Keep the child process handle through exit. The child clears inheritance, matches the recorded parent PID and checks the live process handle. Each side compares user SID, logon authentication ID and Windows session ID. Do not allow other launches to inherit the temporary handle.
+
+## Bind the live processes before Hello
+
+Each receiver creates its server first. The endpoint creates `\\.\pipe\SalixNanshe-B02-<LAUNCH_ID>-c2s`. The controller creates the corresponding `-s2c` server. Each then opens the other as a client, completes its own server connection and checks the kernel client and server PIDs on the appropriate handles against the held live peer. Both channels are mandatory for one session. No Linux bootstrap byte is used. The adapter allows 5 seconds to bind a fixture and 120 seconds for model startup at the controller. The endpoint allows 5 seconds after load. Profile 1 deadlines apply after binding.
+
+Use one instance, first-instance exclusivity, local clients only, overlapped message-mode servers, a protected single-user DACL with an exact 0x00100083 allow ACE, and identification-level SQOS on client opens using the same specific mask. The servers are duplex for this access mapping. Each server handle only receives. Each client handle only writes. No generic client write, pipe creation grant, impersonation, reconnect, inherited pipe handle or transfer of pipe handles. A process handle authenticates a live local peer in this trust model. A compromised account, binary substitution or handle theft remain outside it. Packet integrity provides neither identity nor encryption.
+
+One WriteFile message carries exactly one unchanged frame. Read into a bounded buffer. Maximum total message sizes are 73,840 for Context, 1,122 for regular inbound frames and 16,482 for responses. Reject partial, oversized, zero-byte and trailing records. No silence, wait timeout or peer exit counts as End. On I/O timeout, cancel the specific operation and retain its storage through completion.
+
+1. After the complete Final write the endpoint closes only its client write handle. Continue reading the reverse direction. The controller requires a valid terminal, drained messages and a fresh ReadFile returning ERROR_BROKEN_PIPE with no data while the child is alive. Only then send Ack.
+2. After writing Ack, close only the controller's client write handle. The endpoint requires the same positive read result with the launcher alive. Earlier valid controls crossing the seal consume their input sequences without rewriting Final. A timeout or extra message fails the receipt.
+3. A Completed result becomes a durable candidate only after valid receipt and same-ticket worker retirement. The parent requires exit 0 and an independently matched snapshot before promoting a pair. A valid non-Completed exchange ends with exit 0 and no new snapshot. Transport rejection exits 2. Preserve observed Final on later loss and mark the receipt uncertain. No automatic retries. On a stuck model, bound the caller's wait and quarantine the child and store. Never force termination, unload or infer retirement from a timeout.
+
+## Storage and tests
+
+The Windows store verifies each component using held handles. It rejects reparse points, multi-link files, other owners, unexpected grants and concurrent writers. It uses an exclusive delete-on-close lock, new private temporary file, file flush, same-directory write-through replacement and exact readback. The controller holds the trusted pin independently. The four-pair, 72 KiB CTX1 format and validation are shared with Linux. Files are plaintext. Keep them out of logs. A power interruption or uncertain receipt calls for reconciliation against the independent journal.
+
+From a clean, pinned checkout in an x64 Visual Studio Developer Command Prompt, pass two full commit IDs to the acceptance driver.
+
+```bat
+python -B integration\nsh2_sdp1\eridu.py NANSHE_SHA VCCC_SHA --fetch-vccc
+```
+
+The driver checks the Nanshe pin before and after, reads only pinned VCCC blobs from a sibling VirtualCompanyCommandCentre repository or --vccc-root, and with --fetch-vccc can fetch a missing commit into temporary storage. This flag concerns Git only. Tests never use live research or model weights. The driver creates a fresh Ninja build, requires all 11 tests, checks the JUnit inventory and returns a unique ZIP and SHA-256 on the Desktop or in the user home. Return both even on RED. The optional packet_pair program uses the real VCCC client, codec, journal and exchange code with an in-memory test backing for VCCC. It verifies the endpoint's on-disk readback and fresh process restart. This does not exercise an installed desktop, persistent VCCC storage or the GUI.
+
+For a direct pairing build, configure this directory with -DNANSHE_ENABLE_NET=ON and -DVCCC_CLIENT_ROOT pointing to the pinned checkout, build, then run CTest with --output-on-failure -V. For model use, also set -DNANSHE_ENABLE_LLAMA=ON and supply a trusted local path in Options::model. Every registered journey still uses the deterministic fixture. WinWitness.cpp exercises the native boundary even without the optional external client. Gate tests verify the acceptance parser independently.

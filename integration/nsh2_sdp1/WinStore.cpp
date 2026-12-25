@@ -1,0 +1,95 @@
+#include "WinSecurity.h"
+#include <algorithm>
+
+namespace interop::win {
+namespace {
+void inspect(HANDLE h, bool directory, bool privateObject) {
+    BY_HANDLE_FILE_INFORMATION st{};
+    NSH_LOCAL_CHECK(GetFileType(h) == FILE_TYPE_DISK && GetFileInformationByHandle(h, &st) &&
+                    !(st.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+                    bool(st.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == directory &&
+                    (directory || st.nNumberOfLinks == 1));
+    if (privateObject)
+        Security(false).verify(h);
+}
+std::wstring leaf(const std::string &name) {
+    NSH_LOCAL_CHECK(name.size() == 36 && name.substr(32) == ".sdp" &&
+                    name.find_first_not_of("0123456789abcdef") == 32 &&
+                    name.substr(0, 32) != std::string(32, '0'));
+    return wide(name);
+}
+} // namespace
+Store::Store(const std::string &path, bool create) {
+    auto p = wide(path);
+    NSH_LOCAL_CHECK(p.size() > 3 && p.size() <= 210 && p.substr(1, 2) == L":\\" &&
+                    ((p[0] >= L'A' && p[0] <= L'Z') || (p[0] >= L'a' && p[0] <= L'z')) &&
+                    p.find_first_of(L":/*?\"<>|", 2) == p.npos &&
+                    GetDriveTypeW(p.substr(0, 3).c_str()) == DRIVE_FIXED);
+    directory = L"\\\\?\\" + p + L"\\";
+    Security sec(false);
+    // Extended local syntax, validate and pin every component without sharing
+    // DELETE. Reject junctions even above the owner-only store.
+    for (size_t start = 3;;) {
+        auto end = p.find(L'\\', start);
+        const auto part = p.substr(start, end - start);
+        NSH_LOCAL_CHECK(!part.empty() && part.back() != L'.' && part.back() != L' ');
+        const auto prefix = L"\\\\?\\" + p.substr(0, end);
+        bool last = end == p.npos;
+        if (create && last)
+            NSH_LOCAL_CHECK(CreateDirectoryW(prefix.c_str(), sec.attributes()) != 0);
+        pinned.emplace_back(CreateFileW(prefix.c_str(),
+                                        FILE_TRAVERSE | FILE_READ_ATTRIBUTES | (last ? READ_CONTROL : 0),
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        NSH_LOCAL_CHECK(bool(pinned.back()));
+        inspect(pinned.back().get(), true, last);
+        if (last)
+            break;
+        start = end + 1;
+    }
+    lock = Handle(CreateFileW((directory + L".turn.lock").c_str(), DELETE | GENERIC_READ, 0, sec.attributes(),
+                              CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    NSH_LOCAL_CHECK(bool(lock));
+    inspect(lock.get(), false, true);
+}
+Bytes Store::load(const std::string &name) const {
+    auto path = directory + leaf(name);
+    Handle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                            FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!file) {
+        NSH_LOCAL_CHECK(GetLastError() == ERROR_FILE_NOT_FOUND);
+        return {};
+    }
+    inspect(file.get(), false, true);
+    LARGE_INTEGER size{};
+    NSH_LOCAL_CHECK(GetFileSizeEx(file.get(), &size) && size.QuadPart > 0 && size.QuadPart <= 72 * 1024);
+    Bytes b(static_cast<size_t>(size.QuadPart));
+    DWORD n = 0;
+    NSH_LOCAL_CHECK(ReadFile(file.get(), b.data(), static_cast<DWORD>(b.size()), &n, nullptr) &&
+                    n == b.size());
+    return b;
+}
+void Store::publish(const std::string &name, Id id, const Bytes &bytes) const {
+    NSH_LOCAL_CHECK(id && !bytes.empty() && bytes.size() <= 72 * 1024);
+    auto path = directory + leaf(name);
+    auto tmp = path + L"." + wide(token());
+    Security sec(false);
+    Handle file(CreateFileW(tmp.c_str(), GENERIC_READ | GENERIC_WRITE, 0, sec.attributes(), CREATE_NEW,
+                            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr));
+    NSH_LOCAL_CHECK(bool(file));
+    try {
+        inspect(file.get(), false, true);
+        DWORD n = 0;
+        NSH_LOCAL_CHECK(WriteFile(file.get(), bytes.data(), static_cast<DWORD>(bytes.size()), &n, nullptr) &&
+                        n == bytes.size() && FlushFileBuffers(file.get()));
+        file = Handle{};
+        NSH_LOCAL_CHECK(
+            MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0);
+    } catch (...) {
+        file = Handle{};
+        DeleteFileW(tmp.c_str());
+        throw;
+    }
+    NSH_LOCAL_CHECK(load(name) == bytes);
+}
+} // namespace interop::win

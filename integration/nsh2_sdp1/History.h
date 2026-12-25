@@ -2,10 +2,14 @@
 #include "Wire.h"
 #include <core/ConversationHistory.h>
 #include <deque>
+#ifdef _WIN32
+#include "WinLocal.h"
+#endif
 
 namespace interop {
 // A controller supplies a private store, conversation and expected previous digest.
 // One writer holds the directory lock throughout this single-use session.
+#ifndef _WIN32
 struct Fd {
     int value = -1;
     explicit Fd(int fd = -1) : value(fd) {}
@@ -13,6 +17,7 @@ struct Fd {
     Fd(const Fd &) = delete;
     Fd &operator=(const Fd &) = delete;
 };
+#endif
 class History {
     struct Pair {
         Id id;
@@ -20,7 +25,11 @@ class History {
         Bytes final;
         unsigned ack;
     };
+#ifdef _WIN32
+    win::Store dir;
+#else
     Fd dir;
+#endif
     std::string key, name;
     bool scripted;
     std::string pending;

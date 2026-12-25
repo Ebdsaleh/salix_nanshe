@@ -1,10 +1,14 @@
-// Single-use, controller-launched Linux interoperability endpoint. No public listener.
+// Single-use, controller-launched interoperability endpoint. No public listener.
 #include "Turn.h"
 #include <algorithm>
 #include <cerrno>
 #include <core/GenerationTurn.h>
 #include <cstdio>
 #include <cstring>
+#ifdef _WIN32
+#include "WinLocal.h"
+#else
+#include <csignal>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/random.h>
@@ -12,16 +16,19 @@
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
+#endif
 
 namespace interop {
 using namespace std::chrono_literals;
 namespace {
-Id now() {
-    return core::SteadyMonoClock{}.now_ms();
-}
-void check(Id limit) {
-    require(p1::deadline_open(now(), limit));
-}
+Id now() { return core::SteadyMonoClock{}.now_ms(); }
+void check(Id limit) { require(p1::deadline_open(now(), limit)); }
+#ifdef _WIN32
+using win::Link;
+using win::random16;
+unsigned selfPid() { return GetCurrentProcessId(); }
+#else
+unsigned selfPid() { return getpid(); }
 Bytes random16() {
     Bytes b(16);
     require(getrandom(b.data(), 16, 0) == 16 && b != Bytes(16));
@@ -116,6 +123,7 @@ class Link {
     void abandon() const { shutdown(socketFd.value, SHUT_RDWR); }
 };
 
+#endif
 // The monitor outlives the transport on loss. A future never proves queue-slot retirement.
 class Monitor {
     Worker &worker;
@@ -156,7 +164,7 @@ void serve(const Link &link, Worker &worker, History &history, Turn &turn, const
     require(session != nonce && worker.instance());
     session.insert(session.end(), nonce.begin(), nonce.end());
     put(session, worker.instance(), 8);
-    put(session, getpid(), 4);
+    put(session, selfPid(), 4);
     put(session, 0, 4);
     const Id id = correlate(session, conversation, static_cast<unsigned>(turn.mode));
     link.write(Caps, 1, 0, hello.payload, d.hello);
@@ -270,7 +278,14 @@ void serve(const Link &link, Worker &worker, History &history, Turn &turn, const
 
 int launch(int argc, char **argv) {
     // No options supplied by packet content. One explicit launch per user gesture.
-    require(argc == 8 || argc == 9);
+#ifdef _WIN32
+    require((argc == 10 || argc == 11) && std::string(argv[1]) == "--windows");
+    auto parent = win::launcher(argv[9]);
+    constexpr int modelIndex = 10;
+#else
+    require((argc == 8 || argc == 9) && std::string(argv[1]) == "--inherited");
+    constexpr int modelIndex = 8;
+#endif
     Turn turn;
     const std::string route = argv[5], network = argv[6], backend = argv[7];
     if (route == "search-open-first")
@@ -280,9 +295,9 @@ int launch(int argc, char **argv) {
     else
         require(route == "chat");
     turn.fixture = backend == "fixture";
-    require((turn.fixture && argc == 8) || (backend == "granite" && argc == 9));
+    require((turn.fixture && argc == modelIndex) || (backend == "granite" && argc == modelIndex + 1));
     if (!turn.fixture)
-        turn.model = argv[8];
+        turn.model = argv[modelIndex];
     turn.online = network == "online";
     turn.scriptedWeb = network == "scripted";
     require(network == "offline" || (turn.mode != Mode::Chat &&
@@ -290,16 +305,35 @@ int launch(int argc, char **argv) {
 #ifndef PACKET_NET
     require(network == "offline");
 #endif
-    require(std::string(argv[1]) == "--inherited");
     History history(argv[2], argv[3], argv[4], turn.fixture);
     Worker worker(makeEngine(turn, history), 1, maxPrompt);
+#ifdef _WIN32
+    Link link(std::move(parent), argv[8], true, now() + 5000);
+#else
     Link link;
+#endif
     serve(link, worker, history, turn, argv[3]);
     return 0;
 }
 } // namespace interop
-int main(int argc, char **argv) {
+#ifdef _WIN32
+int wmain(int argc, wchar_t **input) {
     try {
+        std::vector<std::string> args;
+        for (int i = 0; i < argc; ++i)
+            args.push_back(interop::win::utf8(input[i]));
+        std::vector<char *> ptrs;
+        for (auto &arg : args)
+            ptrs.push_back(arg.data());
+        auto argv = ptrs.data();
+#else
+int main(int argc, char **argv) {
+    // A controller can disappear with stderr still attached to its pipe.
+    // Return the protocol failure even when reporting it would raise SIGPIPE.
+    if (std::signal(SIGPIPE, SIG_IGN) == SIG_ERR)
+        return 2;
+    try {
+#endif
         return interop::launch(argc, argv);
     } catch (...) {
         std::fputs("NSH2 exchange failed closed\n", stderr);
