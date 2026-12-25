@@ -24,6 +24,7 @@ bool bind_pdfium_search_path(std::string& detail);
 PdfiumPackageStatus verify_pdfium_dll(const std::wstring& dll_path);
 PdfiumPackageStatus verify_loaded_pdfium();
 PdfiumPackageStatus verify_staged_pdfium_beside_module();
+PdfiumPackageStatus verify_pdfium_beside_helper(const std::wstring& helper_path);
 
 } // namespace nanshe::win_research
 #endif

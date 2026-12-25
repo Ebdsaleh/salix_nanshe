@@ -118,5 +118,15 @@ PdfiumPackageStatus verify_staged_pdfium_beside_module() {
     return verify_pdfium_dll(dir + L"\\pdfium.dll");
 }
 
+PdfiumPackageStatus verify_pdfium_beside_helper(const std::wstring& helper_path) {
+    PdfiumPackageStatus out;
+    const auto slash = helper_path.find_last_of(L"\\/");
+    if (helper_path.empty() || slash == std::wstring::npos) {
+        out.detail = "helper directory unavailable";
+        return out;
+    }
+    return verify_pdfium_dll(helper_path.substr(0, slash) + L"\\pdfium.dll");
+}
+
 } // namespace nanshe::win_research
 #endif

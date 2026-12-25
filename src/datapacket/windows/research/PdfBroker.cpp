@@ -282,16 +282,72 @@ const char* pdf_error_name(PdfError error) noexcept {
     case PdfError::TextRejected: return "text_rejected";
     case PdfError::Sdp1Failed: return "sdp1_failed";
     case PdfError::PackageUnverified: return "package_unverified";
+    case PdfError::EmptyText: return "empty_text";
+    case PdfError::ImageOnly: return "image_only";
+    case PdfError::Truncated: return "truncated";
+    case PdfError::Incomplete: return "incomplete";
+    case PdfError::StaleApproval: return "stale_approval";
+    case PdfError::ConcurrentBusy: return "concurrent_busy";
+    case PdfError::PackageTampered: return "package_tampered";
+    case PdfError::WorkerCrashed: return "worker_crashed";
+    case PdfError::ConsumerRejected: return "consumer_rejected";
     }
     return "unknown";
+}
+
+const char* pdf_completeness_name(PdfCompleteness completeness) noexcept {
+    switch (completeness) {
+    case PdfCompleteness::Unknown: return "unknown";
+    case PdfCompleteness::Complete: return "complete";
+    case PdfCompleteness::Empty: return "empty";
+    case PdfCompleteness::ImageOnly: return "image_only";
+    case PdfCompleteness::Truncated: return "truncated";
+    case PdfCompleteness::Incomplete: return "incomplete";
+    }
+    return "unknown";
+}
+
+std::uint64_t pdf_correlation_id(const salix::datapacket::Digest& source) noexcept {
+    std::uint64_t id = 0;
+    for (unsigned i = 0; i < 8; ++i) id |= static_cast<std::uint64_t>(source[i]) << (8 * i);
+    return id;
 }
 
 void hold(PdfOutcome& out, PdfError error, const char* detail) {
     out.disposition = PdfDisposition::Held;
     out.error = error;
+    out.completeness = PdfCompleteness::Incomplete;
     out.detail = detail;
     out.text.clear();
     out.sdp1.clear();
+}
+
+void hold_status(PdfOutcome& out, std::uint32_t status, const char* detail) {
+    if (status == kPdfStatusImageOnly) {
+        hold(out, PdfError::ImageOnly, detail);
+        out.completeness = PdfCompleteness::ImageOnly;
+        return;
+    }
+    if (status == kPdfStatusEmpty) {
+        hold(out, PdfError::EmptyText, detail);
+        out.completeness = PdfCompleteness::Empty;
+        return;
+    }
+    if (status == kPdfStatusTruncated) {
+        hold(out, PdfError::Truncated, detail);
+        out.completeness = PdfCompleteness::Truncated;
+        return;
+    }
+    if (status == kPdfStatusIncomplete) {
+        hold(out, PdfError::Incomplete, detail);
+        out.completeness = PdfCompleteness::Incomplete;
+        return;
+    }
+    if (status == kPdfStatusMalformed) {
+        hold(out, PdfError::MalformedOutput, detail);
+        return;
+    }
+    hold(out, PdfError::WorkerFailed, detail);
 }
 
 bool UnavailableSandbox::prove(std::string& detail) {
@@ -426,6 +482,15 @@ bool ProcessPdfWorker::launch(const PdfLaunchRequest& request,
         return false;
     }
     helper_dir.resize(slash);
+
+#ifdef NANSHE_PDFIUM_ENABLED
+    const auto package = verify_pdfium_beside_helper(helper_path_);
+    if (!package.ok) {
+        result.retired = true;
+        result.detail = package.detail.empty() ? "pdfium.dll unverified" : package.detail;
+        return false;
+    }
+#endif
 
     SECURITY_ATTRIBUTES inherit{};
     inherit.nLength = sizeof(inherit);
@@ -607,6 +672,11 @@ bool ProcessPdfWorker::launch(const PdfLaunchRequest& request,
         result.detail = "helper retirement uncertain";
         return false;
     }
+    DWORD exit_code = 0;
+    if (GetExitCodeProcess(process.get(), &exit_code) && exit_code != 0) {
+        result.detail = "helper crashed";
+        return false;
+    }
     return !result.frame.empty();
 }
 
@@ -627,10 +697,27 @@ PdfOutcome PdfBroker::extract(const std::string& token,
                               const PdfAttestation& attestation,
                               const salix::datapacket::Digest* approval_digest,
                               const std::atomic<bool>& cancelled) {
+    return extract(token, attestation, approval_digest, cancelled, 0);
+}
+
+PdfOutcome PdfBroker::extract(const std::string& token,
+                              const PdfAttestation& attestation,
+                              const salix::datapacket::Digest* approval_digest,
+                              const std::atomic<bool>& cancelled,
+                              std::uint64_t approval_epoch) {
     PdfOutcome out;
     out.launches = worker_.launches();
+    std::unique_lock<std::mutex> lock(mu_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        hold(out, PdfError::ConcurrentBusy, "concurrent extract refused");
+        return out;
+    }
     if (cancelled.load()) {
         hold(out, PdfError::Cancelled, "cancelled before extract");
+        return out;
+    }
+    if (approval_epoch != 0 && approval_epoch != approval_epoch_) {
+        hold(out, PdfError::StaleApproval, "stale approval epoch");
         return out;
     }
     if (!attestation.attested) {
@@ -686,6 +773,13 @@ PdfOutcome PdfBroker::extract(const std::string& token,
         return out;
     }
     out.approval_digest = *approval_digest;
+    out.approval_epoch = approval_epoch_;
+    if (have_cache_ && cached_token_ == token &&
+        salix::datapacket::equal_digest(cached_source_, id.digest) &&
+        cached_.disposition == PdfDisposition::Derived) {
+        cached_.launches = worker_.launches();
+        return cached_;
+    }
 
     std::string sandbox_detail;
     if (!sandbox_.prove(sandbox_detail)) {
@@ -720,14 +814,28 @@ PdfOutcome PdfBroker::extract(const std::string& token,
         hold(out, PdfError::Timeout, launched.detail.empty() ? "worker timeout" : launched.detail.c_str());
         return out;
     }
-    if (!launched_ok) {
-        hold(out, PdfError::WorkerFailed, launched.detail.empty() ? "worker failure" : launched.detail.c_str());
-        return out;
-    }
     PdfFrame frame;
     std::string detail;
-    if (!decode_pdf_result(launched.frame, challenge, frame, detail) || frame.status != kPdfStatusOk) {
+    const bool frame_decoded = !launched.frame.empty() &&
+                               decode_pdf_result(launched.frame, challenge, frame, detail);
+    if (frame_decoded && frame.status != kPdfStatusOk) {
+        hold_status(out, frame.status, detail.empty() ? "worker held extraction" : detail.c_str());
+        ++approval_epoch_;
+        return out;
+    }
+    if (!launched_ok) {
+        const bool crashed = launched.detail.find("crashed") != std::string::npos;
+        const bool tampered = launched.detail.find("hash mismatch") != std::string::npos ||
+                              launched.detail.find("pdfium.dll") != std::string::npos;
+        hold(out, crashed ? PdfError::WorkerCrashed
+                          : (tampered ? PdfError::PackageTampered : PdfError::WorkerFailed),
+             launched.detail.empty() ? "worker failure" : launched.detail.c_str());
+        ++approval_epoch_;
+        return out;
+    }
+    if (!frame_decoded || frame.status != kPdfStatusOk) {
         hold(out, PdfError::MalformedOutput, detail.empty() ? "malformed worker output" : detail.c_str());
+        ++approval_epoch_;
         return out;
     }
     if (!flatten_pdf_pages(frame, out.text, detail)) {
@@ -741,7 +849,7 @@ PdfOutcome PdfBroker::extract(const std::string& token,
     out.derived_digest = salix::datapacket::sha256(out.text);
     salix::datapacket::Packet packet;
     packet.kind = salix::datapacket::PacketKind::PassiveText;
-    packet.correlation_id = 1;
+    packet.correlation_id = pdf_correlation_id(out.source_digest);
     packet.mime = "text/plain";
     packet.payload = out.text;
     packet.content_sha256 = out.derived_digest;
@@ -753,13 +861,20 @@ PdfOutcome PdfBroker::extract(const std::string& token,
     if (!salix::datapacket::decode_packet(out.sdp1, decoded) ||
         decoded.kind != salix::datapacket::PacketKind::PassiveText ||
         decoded.mime != "text/plain" || decoded.payload != out.text ||
+        decoded.correlation_id != packet.correlation_id ||
         !salix::datapacket::equal_digest(decoded.content_sha256, out.derived_digest)) {
         hold(out, PdfError::Sdp1Failed, "SDP1 handoff verification failed");
         return out;
     }
     out.disposition = PdfDisposition::Derived;
     out.error = PdfError::None;
+    out.completeness = PdfCompleteness::Complete;
     out.detail = "validated derived text; source PDF is not sanitised";
+    cached_token_ = token;
+    cached_source_ = id.digest;
+    cached_ = out;
+    have_cache_ = true;
+    ++approval_epoch_;
     return out;
 }
 

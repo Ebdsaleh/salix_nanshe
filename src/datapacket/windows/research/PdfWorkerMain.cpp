@@ -28,6 +28,11 @@ int main() {
         const DWORD ms = static_cast<DWORD>(std::strtoul(stall, nullptr, 10));
         if (ms > 0 && ms <= 30000) Sleep(ms);
     }
+    char crash[8]{};
+    const DWORD crash_n = GetEnvironmentVariableA("NANSHE_WIN_RESEARCH_PDF_CRASH", crash, sizeof(crash));
+    if (crash_n == 1 && crash[0] == '1') {
+        ExitProcess(3);
+    }
     std::vector<std::uint8_t> input((std::istreambuf_iterator<char>(std::cin)),
                                     std::istreambuf_iterator<char>());
     std::array<std::uint8_t, kPdfChallengeBytes> challenge{};

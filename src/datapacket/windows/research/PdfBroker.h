@@ -8,6 +8,7 @@
 #include <datapacket/MonotonicClock.h>
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -28,12 +29,14 @@ struct PdfAttestation {
 struct PdfOutcome {
     PdfDisposition disposition = PdfDisposition::Held;
     PdfError error = PdfError::None;
+    PdfCompleteness completeness = PdfCompleteness::Unknown;
     std::string detail;
     std::vector<std::uint8_t> text;
     std::vector<std::uint8_t> sdp1;
     salix::datapacket::Digest source_digest{};
     salix::datapacket::Digest approval_digest{};
     salix::datapacket::Digest derived_digest{};
+    std::uint64_t approval_epoch = 0;
     bool worker_retired = true;
     int launches = 0;
 };
@@ -131,6 +134,12 @@ public:
                        const PdfAttestation& attestation,
                        const salix::datapacket::Digest* approval_digest,
                        const std::atomic<bool>& cancelled);
+    PdfOutcome extract(const std::string& token,
+                       const PdfAttestation& attestation,
+                       const salix::datapacket::Digest* approval_digest,
+                       const std::atomic<bool>& cancelled,
+                       std::uint64_t approval_epoch);
+    std::uint64_t approval_epoch() const noexcept { return approval_epoch_; }
 
 private:
     PrivateQuarantine& store_;
@@ -139,10 +148,18 @@ private:
     ISandboxGate& sandbox_;
     const salix::datapacket::IMonotonicClock& clock_;
     std::uint64_t timeout_ms_ = 0;
+    mutable std::mutex mu_;
+    std::uint64_t approval_epoch_ = 1;
+    std::string cached_token_;
+    salix::datapacket::Digest cached_source_{};
+    PdfOutcome cached_;
+    bool have_cache_ = false;
 };
 
 const char* pdf_disposition_name(PdfDisposition disposition) noexcept;
 const char* pdf_error_name(PdfError error) noexcept;
+const char* pdf_completeness_name(PdfCompleteness completeness) noexcept;
+std::uint64_t pdf_correlation_id(const salix::datapacket::Digest& source) noexcept;
 
 } // namespace nanshe::win_research
 #endif

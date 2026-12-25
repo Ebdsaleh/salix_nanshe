@@ -22,6 +22,11 @@ constexpr std::uint64_t kPdfJobMemoryBytes = 256ull * 1024ull * 1024ull;
 constexpr std::uint32_t kPdfStatusOk = 0;
 constexpr std::uint32_t kPdfStatusHeld = 1;
 constexpr std::uint32_t kPdfStatusMalformed = 2;
+constexpr std::uint32_t kPdfStatusEmpty = 3;
+constexpr std::uint32_t kPdfStatusImageOnly = 4;
+constexpr std::uint32_t kPdfStatusTruncated = 5;
+constexpr std::uint32_t kPdfStatusIncomplete = 6;
+constexpr std::size_t kPdfChunkBytes = 16;
 
 enum class PdfError {
     None = 0,
@@ -44,7 +49,25 @@ enum class PdfError {
     MalformedOutput,
     TextRejected,
     Sdp1Failed,
-    PackageUnverified
+    PackageUnverified,
+    EmptyText,
+    ImageOnly,
+    Truncated,
+    Incomplete,
+    StaleApproval,
+    ConcurrentBusy,
+    PackageTampered,
+    WorkerCrashed,
+    ConsumerRejected
+};
+
+enum class PdfCompleteness {
+    Unknown = 0,
+    Complete,
+    Empty,
+    ImageOnly,
+    Truncated,
+    Incomplete
 };
 
 struct PdfPage {

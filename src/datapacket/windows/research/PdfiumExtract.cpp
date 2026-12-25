@@ -111,15 +111,23 @@ PdfiumExtractResult extract_pdfium_text(const std::vector<std::uint8_t>& bytes) 
     if (!doc) {
         const unsigned long err = FPDF_GetLastError();
         FPDF_DestroyLibrary();
-        out.status = kPdfStatusHeld;
+        out.status = (err == FPDF_ERR_PASSWORD) ? kPdfStatusHeld : kPdfStatusTruncated;
         out.detail = (err == FPDF_ERR_PASSWORD) ? "encrypted PDF held" : "PDFium could not load document";
         return out;
     }
     const int pages = FPDF_GetPageCount(doc);
-    if (pages <= 0 || pages > static_cast<int>(kPdfMaxPages)) {
+    if (pages <= 0) {
         FPDF_CloseDocument(doc);
         FPDF_DestroyLibrary();
-        out.detail = "page budget exceeded or empty document";
+        out.status = kPdfStatusEmpty;
+        out.detail = "empty document";
+        return out;
+    }
+    if (pages > static_cast<int>(kPdfMaxPages)) {
+        FPDF_CloseDocument(doc);
+        FPDF_DestroyLibrary();
+        out.status = kPdfStatusIncomplete;
+        out.detail = "page budget exceeded";
         return out;
     }
     std::size_t total = 0;
@@ -128,6 +136,7 @@ PdfiumExtractResult extract_pdfium_text(const std::vector<std::uint8_t>& bytes) 
         if (!page) {
             FPDF_CloseDocument(doc);
             FPDF_DestroyLibrary();
+            out.status = kPdfStatusIncomplete;
             out.detail = "page load failed";
             out.pages.clear();
             return out;
@@ -137,6 +146,7 @@ PdfiumExtractResult extract_pdfium_text(const std::vector<std::uint8_t>& bytes) 
             FPDF_ClosePage(page);
             FPDF_CloseDocument(doc);
             FPDF_DestroyLibrary();
+            out.status = kPdfStatusIncomplete;
             out.detail = "text page unavailable";
             out.pages.clear();
             return out;
@@ -157,6 +167,7 @@ PdfiumExtractResult extract_pdfium_text(const std::vector<std::uint8_t>& bytes) 
         if (!utf16le_to_utf8(utf16.data(), written - 1, rec.utf8)) {
             FPDF_CloseDocument(doc);
             FPDF_DestroyLibrary();
+            out.status = kPdfStatusIncomplete;
             out.detail = "extracted text failed passive UTF-8 checks";
             out.pages.clear();
             return out;
@@ -165,6 +176,7 @@ PdfiumExtractResult extract_pdfium_text(const std::vector<std::uint8_t>& bytes) 
         if (total > kPdfMaxTextBytes) {
             FPDF_CloseDocument(doc);
             FPDF_DestroyLibrary();
+            out.status = kPdfStatusIncomplete;
             out.detail = "text budget exceeded";
             out.pages.clear();
             return out;
@@ -174,6 +186,7 @@ PdfiumExtractResult extract_pdfium_text(const std::vector<std::uint8_t>& bytes) 
     FPDF_CloseDocument(doc);
     FPDF_DestroyLibrary();
     if (out.pages.empty()) {
+        out.status = kPdfStatusImageOnly;
         out.detail = "no usable text";
         return out;
     }
