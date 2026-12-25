@@ -1,7 +1,9 @@
 #ifdef _WIN32
-// Default-off M03 helper. Genuine PDFium extraction is HELD. This process
-// never parses PDF, never opens URLs, and never writes derived text on success.
+// Isolated PDF helper. Default-off unless an approved PDFium build is linked
+// and NANSHE_WIN_RESEARCH_PDF_EXTRACT=1. Never opens URLs or executes document
+// content. Text extraction only; no renderer, JS, XFA or form fill.
 #include "PdfPolicy.h"
+#include "PdfiumExtract.h"
 #include <fcntl.h>
 #include <io.h>
 #include <iostream>
@@ -21,6 +23,11 @@ int main() {
     frame.status = kPdfStatusHeld;
     if (decode_pdf_request(input, challenge, payload)) {
         frame.challenge = challenge;
+        if (pdfium_compiled() && pdfium_runtime_opt_in()) {
+            const auto extracted = extract_pdfium_text(payload);
+            frame.status = extracted.status;
+            if (extracted.ok) frame.pages = extracted.pages;
+        }
     }
     std::vector<std::uint8_t> out;
     if (!encode_pdf_result(frame, out)) return 2;

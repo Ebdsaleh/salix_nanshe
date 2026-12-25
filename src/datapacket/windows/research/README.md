@@ -49,6 +49,17 @@ ctest --test-dir <fresh-build> -R "^nanshe[.]win_research[.]m02_" --no-tests=err
 
 No approved pinned PDFium toolchain is present. `PdfWorkerMain` is default-off and returns HELD. Named tests use `FakePdfWorker` and `ProvenSandboxForTest`. Genuine extraction stays HELD. The fake helper proves policy only.
 
+## PDFium real worker (opt-in)
+
+`PdfiumExtract` is the real text adapter. It stays unlinked unless `NANSHE_ENABLE_PDFIUM=ON` and `NANSHE_PDFIUM_ROOT` points at an owner-approved pin. Runtime extraction also requires `NANSHE_WIN_RESEARCH_PDF_EXTRACT=1`. Default builds fail closed. See `PdfiumDependency.md`.
+
+```bat
+cmake --build <fresh-build> --target nanshe_windows_real_pdf_tests --parallel 2
+ctest --test-dir <fresh-build> -R "^nanshe[.]win_research[.]pdfium_" --no-tests=error --output-on-failure
+```
+
+Fail-closed `pdfium_*` cases run without PDFium. Real extraction cases are registered only when the approved toolchain is enabled. Fake-worker M03 tests are not real-extraction evidence.
+
 ```bat
 cmake --build <fresh-build> --target nanshe_windows_pdf_tests --parallel 2
 ctest --test-dir <fresh-build> -R "^nanshe[.]win_research[.]m03_" --no-tests=error --output-on-failure

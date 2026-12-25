@@ -14,6 +14,8 @@ set(NANSHE_ENABLE_LLAMA OFF CACHE BOOL "M01 research pilot keeps llama OFF" FORC
 set(NANSHE_CUDA_BUILD OFF CACHE BOOL "M01 research pilot keeps CUDA OFF" FORCE)
 set(NANSHE_ENABLE_NET ON CACHE BOOL "M01 research pilot needs nanshe_net for scripted LiveReadingFetcher" FORCE)
 set(BUILD_TESTING OFF CACHE BOOL "Root tests stay out of the standalone research build" FORCE)
+option(NANSHE_ENABLE_PDFIUM "Link an owner-approved pinned PDFium for isolated text extraction" OFF)
+set(NANSHE_PDFIUM_ROOT "" CACHE PATH "Approved PDFium root containing include/ and lib/")
 
 get_filename_component(NANSHE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
 add_subdirectory("${NANSHE_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/nanshe_root")
@@ -32,7 +34,8 @@ add_library(nanshe_windows_research STATIC
     ResearchPilot.cpp
     PrivateQuarantine.cpp
     InspectionBroker.cpp
-    PdfBroker.cpp)
+    PdfBroker.cpp
+    PdfiumExtract.cpp)
 target_include_directories(nanshe_windows_research PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${NANSHE_ROOT}/src")
@@ -41,6 +44,20 @@ target_link_libraries(nanshe_windows_research PUBLIC nanshe_research salix_datap
 target_compile_definitions(nanshe_windows_research PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 if(MSVC)
     target_compile_options(nanshe_windows_research PRIVATE /W4 /WX /utf-8)
+endif()
+if(NANSHE_ENABLE_PDFIUM)
+    if(NOT NANSHE_PDFIUM_ROOT OR NOT EXISTS "${NANSHE_PDFIUM_ROOT}/include/fpdfview.h")
+        message(FATAL_ERROR "NANSHE_ENABLE_PDFIUM requires an approved NANSHE_PDFIUM_ROOT with include/fpdfview.h")
+    endif()
+    target_include_directories(nanshe_windows_research PUBLIC "${NANSHE_PDFIUM_ROOT}/include")
+    target_compile_definitions(nanshe_windows_research PUBLIC NANSHE_PDFIUM_ENABLED)
+    if(EXISTS "${NANSHE_PDFIUM_ROOT}/lib/pdfium.dll.lib")
+        target_link_libraries(nanshe_windows_research PUBLIC "${NANSHE_PDFIUM_ROOT}/lib/pdfium.dll.lib")
+    elseif(EXISTS "${NANSHE_PDFIUM_ROOT}/lib/pdfium.lib")
+        target_link_libraries(nanshe_windows_research PUBLIC "${NANSHE_PDFIUM_ROOT}/lib/pdfium.lib")
+    else()
+        message(FATAL_ERROR "approved PDFium import library not found under NANSHE_PDFIUM_ROOT/lib")
+    endif()
 endif()
 
 enable_testing()
@@ -131,3 +148,42 @@ foreach(_case IN LISTS _m03_cases)
     add_test(NAME "nanshe.win_research.m03_${_case}"
              COMMAND nanshe_windows_pdf_tests "${_case}")
 endforeach()
+
+add_executable(nanshe_windows_real_pdf_tests RealPdfTests.cpp)
+target_include_directories(nanshe_windows_real_pdf_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${NANSHE_ROOT}/src")
+target_compile_definitions(nanshe_windows_real_pdf_tests PRIVATE
+    "NANSHE_WIN_RESEARCH_FIXTURES=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures\""
+    WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(nanshe_windows_real_pdf_tests PRIVATE nanshe_windows_research)
+add_dependencies(nanshe_windows_real_pdf_tests nanshe_windows_pdf_worker)
+if(MSVC)
+    target_compile_options(nanshe_windows_real_pdf_tests PRIVATE /W4 /WX /utf-8)
+endif()
+
+set(_pdfium_closed_cases
+    default_off_held
+    hash_mismatch
+    scan_hold
+    sandbox_unavailable)
+foreach(_case IN LISTS _pdfium_closed_cases)
+    add_test(NAME "nanshe.win_research.pdfium_${_case}"
+             COMMAND nanshe_windows_real_pdf_tests "${_case}")
+endforeach()
+
+if(NANSHE_ENABLE_PDFIUM)
+    set(_pdfium_real_cases
+        real_good_text
+        real_malformed
+        real_truncated
+        real_over_pages
+        real_image_only
+        real_no_authority)
+    foreach(_case IN LISTS _pdfium_real_cases)
+        add_test(NAME "nanshe.win_research.pdfium_${_case}"
+                 COMMAND nanshe_windows_real_pdf_tests "${_case}")
+        set_tests_properties("nanshe.win_research.pdfium_${_case}" PROPERTIES
+            ENVIRONMENT "NANSHE_WIN_RESEARCH_PDF_EXTRACT=1")
+    endforeach()
+endif()
