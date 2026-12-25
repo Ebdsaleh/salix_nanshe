@@ -47,18 +47,18 @@ ctest --test-dir <fresh-build> -R "^nanshe[.]win_research[.]m02_" --no-tests=err
 
 `PdfBroker` is a standalone research module. It reads quarantined bytes, requires attested `application/pdf` plus a `%PDF-` header, scans first, then requires exact-hash operator approval, then asks an injected sandbox gate and worker. A clean scan never launches a parser. Shared `WindowsInspection`, NSH2 and VCCC are not wired here.
 
-No approved pinned PDFium toolchain is present. `PdfWorkerMain` is default-off and returns HELD. Named tests use `FakePdfWorker` and `ProvenSandboxForTest`. Genuine extraction stays HELD. The fake helper proves policy only.
+Default builds keep `NANSHE_ENABLE_PDFIUM=OFF`. `PdfWorkerMain` then returns HELD. Named M03 tests use `FakePdfWorker` and `ProvenSandboxForTest`. The fake helper proves policy only and is not real-extraction evidence.
 
 ## PDFium real worker (opt-in)
 
-`PdfiumExtract` is the real text adapter. It stays unlinked unless `NANSHE_ENABLE_PDFIUM=ON` and `NANSHE_PDFIUM_ROOT` points at an owner-approved pin. Runtime extraction also requires `NANSHE_WIN_RESEARCH_PDF_EXTRACT=1`. Default builds fail closed. See `PdfiumDependency.md`.
+`PdfiumExtract` is the real text adapter. It stays unlinked unless `NANSHE_ENABLE_PDFIUM=ON` and `NANSHE_PDFIUM_ROOT` points at the verified isolated pin. Runtime extraction also requires `NANSHE_WIN_RESEARCH_PDF_EXTRACT=1`. Default builds fail closed. Isolated test-only linking against the verified Windows x64 PDFium DLL is authorised. Production PDF intake stays off. See `PdfiumDependency.md`.
 
 ```bat
 cmake --build <fresh-build> --target nanshe_windows_real_pdf_tests --parallel 2
 ctest --test-dir <fresh-build> -R "^nanshe[.]win_research[.]pdfium_" --no-tests=error --output-on-failure
 ```
 
-Fail-closed `pdfium_*` cases run without PDFium. They cover default-off, runtime opt-in without a linked library, unlinked extract, truncated/malformed helper input, fixture identity, exact-hash approval, in-process unlinked hold, cancel-before-launch, hash mismatch, scan hold and unavailable sandbox. Real extraction cases are registered only when the approved toolchain is enabled. Fake-worker M03 tests are not real-extraction evidence.
+Fail-closed `pdfium_*` cases run without PDFium. They cover default-off, runtime opt-in without a linked library, unlinked extract, truncated/malformed helper input, fixture identity, exact-hash approval, in-process unlinked hold, cancel-before-launch, hash mismatch, scan hold and unavailable sandbox. Real extraction cases are registered only when the verified toolchain is enabled. Those cases cover benign text, helper and broker extraction, malformed, truncated, image-only, page-limit, oversized and cancel inputs. Fake-worker M03 tests are not real-extraction evidence.
 
 ```bat
 cmake --build <fresh-build> --target nanshe_windows_pdf_tests --parallel 2

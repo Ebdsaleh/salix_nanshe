@@ -53,11 +53,13 @@ if(NANSHE_ENABLE_PDFIUM)
     target_compile_definitions(nanshe_windows_research PUBLIC NANSHE_PDFIUM_ENABLED)
     if(EXISTS "${NANSHE_PDFIUM_ROOT}/lib/pdfium.dll.lib")
         target_link_libraries(nanshe_windows_research PUBLIC "${NANSHE_PDFIUM_ROOT}/lib/pdfium.dll.lib")
+        target_compile_definitions(nanshe_windows_research PUBLIC COMPONENT_BUILD)
     elseif(EXISTS "${NANSHE_PDFIUM_ROOT}/lib/pdfium.lib")
         target_link_libraries(nanshe_windows_research PUBLIC "${NANSHE_PDFIUM_ROOT}/lib/pdfium.lib")
     else()
         message(FATAL_ERROR "approved PDFium import library not found under NANSHE_PDFIUM_ROOT/lib")
     endif()
+    target_link_libraries(nanshe_windows_research PUBLIC advapi32 gdi32 user32 winmm)
 endif()
 
 enable_testing()
@@ -121,6 +123,18 @@ if(MSVC)
     target_compile_options(nanshe_windows_pdf_worker PRIVATE /W4 /WX /utf-8)
     target_compile_definitions(nanshe_windows_pdf_worker PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 endif()
+if(NANSHE_ENABLE_PDFIUM AND EXISTS "${NANSHE_PDFIUM_ROOT}/icudtl.dat")
+    add_custom_command(TARGET nanshe_windows_pdf_worker POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${NANSHE_PDFIUM_ROOT}/icudtl.dat"
+            "$<TARGET_FILE_DIR:nanshe_windows_pdf_worker>/icudtl.dat")
+endif()
+if(NANSHE_ENABLE_PDFIUM AND EXISTS "${NANSHE_PDFIUM_ROOT}/bin/pdfium.dll")
+    add_custom_command(TARGET nanshe_windows_pdf_worker POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${NANSHE_PDFIUM_ROOT}/bin"
+            "$<TARGET_FILE_DIR:nanshe_windows_pdf_worker>")
+endif()
 
 add_executable(nanshe_windows_pdf_tests PdfTests.cpp)
 target_include_directories(nanshe_windows_pdf_tests PRIVATE
@@ -164,30 +178,49 @@ endif()
 
 set(_pdfium_closed_cases
     default_off_held
-    opt_in_unlinked_held
-    extract_unlinked_held
     helper_truncated_held
     helper_malformed_held
     fixture_identity
     approval_before_inprocess
-    inprocess_unlinked_held
     inprocess_cancel_retire
     hash_mismatch
     scan_hold
     sandbox_unavailable)
+if(NOT NANSHE_ENABLE_PDFIUM)
+    list(APPEND _pdfium_closed_cases
+        opt_in_unlinked_held
+        extract_unlinked_held
+        inprocess_unlinked_held)
+endif()
 foreach(_case IN LISTS _pdfium_closed_cases)
     add_test(NAME "nanshe.win_research.pdfium_${_case}"
              COMMAND nanshe_windows_real_pdf_tests "${_case}")
 endforeach()
 
 if(NANSHE_ENABLE_PDFIUM)
+    if(EXISTS "${NANSHE_PDFIUM_ROOT}/icudtl.dat")
+        add_custom_command(TARGET nanshe_windows_real_pdf_tests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${NANSHE_PDFIUM_ROOT}/icudtl.dat"
+                "$<TARGET_FILE_DIR:nanshe_windows_real_pdf_tests>/icudtl.dat")
+    endif()
+    if(EXISTS "${NANSHE_PDFIUM_ROOT}/bin/pdfium.dll")
+        add_custom_command(TARGET nanshe_windows_real_pdf_tests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_directory
+                "${NANSHE_PDFIUM_ROOT}/bin"
+                "$<TARGET_FILE_DIR:nanshe_windows_real_pdf_tests>")
+    endif()
     set(_pdfium_real_cases
         real_good_text
         real_malformed
         real_truncated
         real_over_pages
         real_image_only
-        real_no_authority)
+        real_no_authority
+        real_helper_good_text
+        real_broker_good_text
+        real_broker_cancel
+        real_oversize)
     foreach(_case IN LISTS _pdfium_real_cases)
         add_test(NAME "nanshe.win_research.pdfium_${_case}"
                  COMMAND nanshe_windows_real_pdf_tests "${_case}")

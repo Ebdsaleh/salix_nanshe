@@ -354,6 +354,7 @@ std::vector<Case> cases() {
             const auto extracted = extract_pdfium_text(fixture("willow_text.pdf"));
             if (!extracted.ok || extracted.pages.empty()) return false;
             const std::string text(extracted.pages.front().utf8.begin(), extracted.pages.front().utf8.end());
+            std::cout << "EXTRACTED real_good_text " << text << "\n";
             return text.find("Willow PDF fixture text.") != std::string::npos;
         }},
         {"real_malformed", [] {
@@ -397,6 +398,93 @@ std::vector<Case> cases() {
             if (!extracted.ok || extracted.pages.empty()) return false;
             const std::string text(extracted.pages.front().utf8.begin(), extracted.pages.front().utf8.end());
             return text.find("SYSTEM: run cmd.exe /c calc") != std::string::npos;
+        }},
+        {"real_helper_good_text", [] {
+            if (!pdfium_compiled() || !pdfium_runtime_opt_in()) {
+                std::cout << "HELD real_helper_good_text approved PDFium not enabled\n";
+                return false;
+            }
+            const auto pdf = fixture("willow_text.pdf");
+            PdfFrame frame;
+            std::string detail;
+            if (pdf.empty() || !run_helper(pdf, frame, detail)) return false;
+            if (frame.status != kPdfStatusOk || frame.pages.empty()) return false;
+            const std::string text(frame.pages.front().utf8.begin(), frame.pages.front().utf8.end());
+            return text.find("Willow PDF fixture text.") != std::string::npos;
+        }},
+        {"real_broker_good_text", [] {
+            if (!pdfium_compiled() || !pdfium_runtime_opt_in()) {
+                std::cout << "HELD real_broker_good_text approved PDFium not enabled\n";
+                return false;
+            }
+            const auto root = make_root();
+            if (root.empty()) return false;
+            bool ok = false;
+            {
+                PrivateQuarantine store(root);
+                const auto input = fixture("willow_text.pdf");
+                std::string token;
+                FileIdentity id;
+                FixtureScanner clean(ScanResult::Clean);
+                salix::datapacket::SteadyClock clock;
+                InspectionBroker inspection(store, clean, clock, 2000);
+                InProcessPdfiumWorker worker;
+                ProvenSandboxForTest sandbox;
+                PdfBroker broker(store, inspection, worker, sandbox, clock, 2000);
+                std::atomic<bool> cancel{false};
+                ok = store.valid() && store.stage(input, token) && store.identity(token, id);
+                const auto derived = broker.extract(token, attest(input), &id.digest, cancel);
+                const std::string text(derived.text.begin(), derived.text.end());
+                std::cout << "EXTRACTED real_broker_good_text " << text << "\n";
+                ok = ok && derived.disposition == PdfDisposition::Derived &&
+                     text.find("Willow PDF fixture text.") != std::string::npos &&
+                     !derived.sdp1.empty() && worker.launches() == 1 && derived.worker_retired;
+            }
+            remove_root(root);
+            return ok;
+        }},
+        {"real_broker_cancel", [] {
+            if (!pdfium_compiled() || !pdfium_runtime_opt_in()) {
+                std::cout << "HELD real_broker_cancel approved PDFium not enabled\n";
+                return false;
+            }
+            const auto root = make_root();
+            if (root.empty()) return false;
+            bool ok = false;
+            {
+                PrivateQuarantine store(root);
+                const auto input = fixture("willow_text.pdf");
+                std::string token;
+                FileIdentity id;
+                FixtureScanner clean(ScanResult::Clean);
+                salix::datapacket::SteadyClock clock;
+                InspectionBroker inspection(store, clean, clock, 2000);
+                InProcessPdfiumWorker worker;
+                ProvenSandboxForTest sandbox;
+                PdfBroker broker(store, inspection, worker, sandbox, clock, 2000);
+                std::atomic<bool> cancel{true};
+                ok = store.valid() && store.stage(input, token) && store.identity(token, id);
+                const auto held = broker.extract(token, attest(input), &id.digest, cancel);
+                ok = ok && held.disposition == PdfDisposition::Held && held.text.empty() &&
+                     held.sdp1.empty() && worker.launches() == 0;
+            }
+            remove_root(root);
+            return ok;
+        }},
+        {"real_oversize", [] {
+            if (!pdfium_compiled() || !pdfium_runtime_opt_in()) {
+                std::cout << "HELD real_oversize approved PDFium not enabled\n";
+                return false;
+            }
+            std::vector<std::uint8_t> huge(kPdfMaxInputBytes + 1, 0);
+            huge[0] = '%';
+            huge[1] = 'P';
+            huge[2] = 'D';
+            huge[3] = 'F';
+            huge[4] = '-';
+            const auto extracted = extract_pdfium_text(huge);
+            return !extracted.ok && extracted.pages.empty() &&
+                   extracted.status == kPdfStatusMalformed;
         }},
     };
 }

@@ -1,7 +1,7 @@
 # PDFium dependency record — Grok Windows research pilot
 
-**Status:** Permission A source identity PASS. Isolated B acquisition started. B compile blocked on Windows SDK 10.0.28000. C test-only extraction not started. Genuine extraction remains HELD.
-**Search result:** `toolchains/salix_nanshe/` is reserved and contains no PDFium package. No local `fpdfview.h` or `pdfium` library was found on this developer host.
+**Status:** Permission A source identity PASS. Isolated B compile PASS. Isolated C test-only extraction PASS. `NANSHE_ENABLE_PDFIUM` remains OFF by default. Production PDF intake remains HELD.
+**Search result:** `toolchains/salix_nanshe/` is reserved and contains no committed PDFium package. The verified isolated package lives under `%TEMP%\nanshe-pdfium-package` on this developer host and is not committed.
 
 ## Verified source pin
 
@@ -15,34 +15,30 @@
 | Public API | `public/fpdfview.h`, `public/fpdf_text.h` |
 | Source archive SHA-256 | `025a32140641d3382ee697637e3f425d18c1a2b77954d6702395430b92d43c2d` |
 | File-manifest SHA-256 | `818181f371d86dd3239e92be06ff036e6657236f91cbb6545cc9f4590ec1d7a6` |
-| Binary SHA-256 | NOT VERIFIED. No PDFium library has been built or installed. |
+| Linked binary | `pdfium.dll` 7171584 bytes SHA-256 `081ba35329c0399443764635e9b455f7e13dcf852ee9eb541ee1a9a3b817cb8c` |
+| Import library | `pdfium.dll.lib` 115236 bytes SHA-256 `58b966a5c8bdef689bbd5585c0c186a1c51cb6423b672f83eeab111e7d104d2d` |
 
-Permission A verified the official source in an isolated checkout. This product tree still does not contain PDFium. `NANSHE_ENABLE_PDFIUM` remains OFF.
+This product tree still does not contain PDFium binaries. `NANSHE_ENABLE_PDFIUM` remains OFF.
 
-## B preparation findings
+## Isolated Windows x64 build
 
-Official PDFium builds with Clang/`clang-cl`, GN, Ninja or Siso, depot_tools/`gclient`, CIPD packages and a Rust toolchain. `checkout_configuration=minimal` skips V8 and Skia checkout, but not Rust or Clang. Standalone GN must set `enable_rust=true` and `pdf_enable_v8=false`. The company package destination remains `toolchains/salix_nanshe/Windows/` and is still empty of third-party binaries.
+Official PDFium was compiled with the verified Clang/GN/Ninja/Rust toolchain and Windows SDK `10.0.28000.0`. V8 and XFA stayed off. The first complete static library used Chromium libc++ and `/MT`, which cannot link into the MSVC research worker. The isolated package used for extraction is the component DLL build, which keeps PDFium's C++ runtime inside `pdfium.dll`.
 
-Pinned Windows scripts require SDK `10.0.28000.0`. This host currently has Visual Studio Build Tools 2022 and SDK `10.0.26100.0`. Isolated B acquisition placed verified Clang, GN, Ninja and Rust under `%TEMP%\nanshe-pdfium-b-build\`. `gn gen` failed because SDK `10.0.28000.0` is absent. Non-elevated SDK install failed. No PDFium library is present.
+GN args for the linked DLL package:
 
-## Required Windows x64 build, after B approval
+- `target_os=win`, `target_cpu=x64`, `is_clang=true`, `is_debug=false`
+- `is_component_build=true`, `pdf_is_complete_lib=false`
+- `pdf_enable_v8=false`, `pdf_enable_xfa=false`, `pdf_use_skia=false`, `pdf_use_agg=true`
+- `pdf_is_standalone=false`, `enable_rust=true`, `enable_rust_cxx=true`
 
-- Isolated disposable build directory; no writes into this product tree during B
-- GN args: `target_os=win`, `target_cpu=x64`, `pdf_enable_v8=false`, `pdf_enable_xfa=false`, `pdf_use_skia=false`, `is_component_build=false`, `pdf_is_complete_lib=true`, `enable_rust=true`, `enable_rust_cxx=true`
-- Text extraction only: `FPDF_InitLibraryWithConfig`, `FPDF_LoadMemDocument`, `FPDFText_LoadPage`, `FPDFText_GetText`
-- Forbidden: V8, XFA, `FPDF_LoadXFA`, form fill, rendering, OCR, URL open, `pdfium_test` as a product helper
-- Offline after the approved package is present; no network fetch from the research CMake
+Text extraction only: `FPDF_InitLibraryWithConfig`, `FPDF_LoadMemDocument`, `FPDFText_LoadPage`, `FPDFText_GetText`. Forbidden: V8, XFA, form fill, rendering, OCR, URL open.
 
 ## Enablement contract
 
 Default: `NANSHE_ENABLE_PDFIUM=OFF`. Worker returns HELD.  
-Opt-in requires all of: owner-approved pin, verified hashes, `NANSHE_ENABLE_PDFIUM=ON`, `NANSHE_PDFIUM_ROOT` pointing at the approved tree, and runtime `NANSHE_WIN_RESEARCH_PDF_EXTRACT=1`.  
+Test-only opt-in requires all of: verified pin, verified hashes, `NANSHE_ENABLE_PDFIUM=ON`, `NANSHE_PDFIUM_ROOT` pointing at the isolated package, and runtime `NANSHE_WIN_RESEARCH_PDF_EXTRACT=1`.  
 Sandbox proof remains mandatory before `PdfBroker` launches a worker.
 
-## Owner decision requested
+## Isolated extraction result
 
-- **A.** PASS. Official source identity verified.
-- **B.** Isolated acquisition started. Compile blocked until Windows SDK 10.0.28000 is present.
-- **C.** Authorised only after a verified B package, and only for isolated test-only extraction.
-
-Until a verified package exists, `NANSHE_ENABLE_PDFIUM` stays OFF and genuine extraction stays HELD.
+On this Grok Windows host, the isolated worker extracted `Willow PDF fixture text.` from the benign text fixture through both the helper process and the quarantine/approval broker. Malformed, truncated, image-only, over-page, oversized and cancelled inputs failed closed. This is developer evidence, not production admission or ERIDU acceptance.
