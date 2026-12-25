@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iterator>
 #include <sstream>
+#include <unordered_set>
 
 namespace nanshe::win_research {
 namespace {
@@ -64,6 +65,28 @@ bool parse_receipt(const std::string& line, PdfDocumentReceipt& receipt) {
     return true;
 }
 
+bool receipts_ordered(const std::vector<PdfDocumentReceipt>& receipts, std::string& detail) {
+    std::unordered_set<std::string> ids;
+    std::unordered_set<std::string> sources;
+    for (std::size_t i = 0; i < receipts.size(); ++i) {
+        if (receipts[i].document_seq != static_cast<std::uint32_t>(i)) {
+            detail = "reordered journal receipt rejected";
+            return false;
+        }
+        const auto id = digest_hex(receipts[i].receipt_id);
+        const auto source = digest_hex(receipts[i].source_digest);
+        if (!ids.insert(id).second) {
+            detail = "duplicate journal receipt rejected";
+            return false;
+        }
+        if (!sources.insert(source).second) {
+            detail = "duplicate journal source rejected";
+            return false;
+        }
+    }
+    return true;
+}
+
 bool read_file(const std::wstring& path, std::string& out) {
     std::ifstream in(path, std::ios::binary);
     if (!in) return false;
@@ -76,6 +99,68 @@ bool write_file(const std::wstring& path, const std::string& body) {
     if (!out) return false;
     out.write(body.data(), static_cast<std::streamsize>(body.size()));
     return static_cast<bool>(out);
+}
+
+std::string body_digest_hex(const std::string& body) {
+    const auto digest = salix::datapacket::sha256(std::vector<std::uint8_t>(body.begin(), body.end()));
+    return digest_hex(digest);
+}
+
+bool parse_journal_body(const std::string& body, std::vector<PdfDocumentReceipt>& receipts,
+                        std::string& detail) {
+    receipts.clear();
+    std::istringstream in(body);
+    std::string line;
+    if (!std::getline(in, line) || line != "NPBJ1") {
+        detail = "journal header rejected";
+        return false;
+    }
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        PdfDocumentReceipt receipt;
+        if (!parse_receipt(line, receipt)) {
+            detail = "journal receipt rejected";
+            return false;
+        }
+        receipts.push_back(receipt);
+    }
+    return true;
+}
+
+bool parse_receipt_lines(const std::string& body, std::vector<PdfDocumentReceipt>& receipts,
+                         std::string& detail) {
+    receipts.clear();
+    std::istringstream in(body);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        PdfDocumentReceipt receipt;
+        if (!parse_receipt(line, receipt)) {
+            detail = "journal receipt rejected";
+            return false;
+        }
+        receipts.push_back(receipt);
+    }
+    return true;
+}
+
+bool prefix_matches_checkpoint(const std::string& body, const std::string& checkpoint,
+                               std::string& prefix) {
+    if (body_digest_hex(body) == checkpoint) {
+        prefix = body;
+        return true;
+    }
+    for (std::size_t i = 0; i < body.size(); ++i) {
+        if (body[i] != '\n') continue;
+        const auto candidate = body.substr(0, i + 1);
+        if (body_digest_hex(candidate) == checkpoint) {
+            prefix = candidate;
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace
@@ -123,8 +208,7 @@ bool PdfBatchJournal::checkpoint(PdfError& error, std::string& detail) {
         detail = "journal missing before checkpoint";
         return false;
     }
-    const auto digest = salix::datapacket::sha256(std::vector<std::uint8_t>(body.begin(), body.end()));
-    if (!write_file(checkpoint_path(), digest_hex(digest) + "\n")) {
+    if (!write_file(checkpoint_path(), body_digest_hex(body) + "\n")) {
         error = PdfError::ResourceExhausted;
         detail = "checkpoint write failed";
         return false;
@@ -149,24 +233,11 @@ bool PdfBatchJournal::load(std::vector<PdfDocumentReceipt>& receipts, bool& reco
         detail = "journal unreadable";
         return false;
     }
-    std::istringstream in(body);
-    std::string line;
-    if (!std::getline(in, line) || line != "NPBJ1") {
-        error = PdfError::JournalCorrupt;
-        detail = "journal header rejected";
-        return false;
-    }
-    while (std::getline(in, line)) {
-        if (line.empty()) continue;
-        PdfDocumentReceipt receipt;
-        if (!parse_receipt(line, receipt)) {
+    if (GetFileAttributesW(checkpoint_path().c_str()) == INVALID_FILE_ATTRIBUTES) {
+        if (!parse_journal_body(body, receipts, detail) || !receipts_ordered(receipts, detail)) {
             error = PdfError::JournalCorrupt;
-            detail = "journal receipt rejected";
             return false;
         }
-        receipts.push_back(receipt);
-    }
-    if (GetFileAttributesW(checkpoint_path().c_str()) == INVALID_FILE_ATTRIBUTES) {
         recovered_uncheckpointed = !receipts.empty();
         error = PdfError::None;
         detail = recovered_uncheckpointed ? "recovered uncheckpointed receipts" : "";
@@ -181,10 +252,45 @@ bool PdfBatchJournal::load(std::vector<PdfDocumentReceipt>& receipts, bool& reco
     while (!checkpoint.empty() && (checkpoint.back() == '\n' || checkpoint.back() == '\r')) {
         checkpoint.pop_back();
     }
-    const auto digest = salix::datapacket::sha256(std::vector<std::uint8_t>(body.begin(), body.end()));
-    if (checkpoint != digest_hex(digest)) {
+    std::string prefix;
+    if (!prefix_matches_checkpoint(body, checkpoint, prefix)) {
         error = PdfError::JournalCorrupt;
         detail = "checkpoint hash mismatch";
+        return false;
+    }
+    if (!parse_journal_body(prefix, receipts, detail) || !receipts_ordered(receipts, detail)) {
+        error = PdfError::JournalCorrupt;
+        return false;
+    }
+    if (prefix.size() < body.size()) {
+        const auto suffix = body.substr(prefix.size());
+        if (!suffix.empty() && suffix.back() != '\n') {
+            recovered_uncheckpointed = true;
+            error = PdfError::None;
+            detail = "repaired truncated journal tail";
+            return true;
+        }
+        std::vector<PdfDocumentReceipt> extra;
+        std::string extra_detail;
+        if (!parse_receipt_lines(suffix, extra, extra_detail) || extra.empty()) {
+            error = PdfError::JournalCorrupt;
+            detail = extra_detail.empty() ? "uncheckpointed journal suffix rejected" : extra_detail;
+            return false;
+        }
+        auto combined = receipts;
+        combined.insert(combined.end(), extra.begin(), extra.end());
+        if (!receipts_ordered(combined, detail)) {
+            error = PdfError::JournalCorrupt;
+            return false;
+        }
+        receipts = std::move(combined);
+        recovered_uncheckpointed = true;
+        error = PdfError::None;
+        detail = "recovered uncheckpointed receipts";
+        return true;
+    }
+    if (!receipts_ordered(receipts, detail)) {
+        error = PdfError::JournalCorrupt;
         return false;
     }
     error = PdfError::None;
@@ -209,11 +315,240 @@ bool PdfBatchJournal::completed_match(const std::vector<PdfBatchItem>& items,
     return true;
 }
 
+PdfBatchCatalog::PdfBatchCatalog(std::wstring directory) : directory_(std::move(directory)) {}
+
+std::wstring PdfBatchCatalog::catalog_path() const { return directory_ + L"\\batches.npcat"; }
+
+bool PdfBatchCatalog::load(std::vector<std::vector<PdfDocumentReceipt>>& batches, PdfError& error,
+                           std::string& detail) {
+    batches.clear();
+    if (GetFileAttributesW(catalog_path().c_str()) == INVALID_FILE_ATTRIBUTES) {
+        error = PdfError::None;
+        detail.clear();
+        return true;
+    }
+    std::string body;
+    if (!read_file(catalog_path(), body) || body.size() > kPdfMaxJournalBytes) {
+        error = PdfError::JournalCorrupt;
+        detail = "catalog unreadable";
+        return false;
+    }
+    std::istringstream in(body);
+    std::string line;
+    if (!std::getline(in, line) || line != "NPCAT1") {
+        error = PdfError::JournalCorrupt;
+        detail = "catalog header rejected";
+        return false;
+    }
+    std::uint32_t expected = 0;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        std::istringstream header(line);
+        std::string tag;
+        std::uint32_t seq = 0;
+        std::uint32_t count = 0;
+        if (!(header >> tag >> seq >> count) || tag != "B" || seq != expected) {
+            error = PdfError::JournalCorrupt;
+            detail = "reordered or duplicate catalog batch rejected";
+            return false;
+        }
+        std::vector<PdfDocumentReceipt> receipts;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            if (!std::getline(in, line)) {
+                error = PdfError::JournalCorrupt;
+                detail = "catalog receipt missing";
+                return false;
+            }
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            PdfDocumentReceipt receipt;
+            if (!parse_receipt(line, receipt)) {
+                error = PdfError::JournalCorrupt;
+                detail = "catalog receipt rejected";
+                return false;
+            }
+            receipts.push_back(receipt);
+        }
+        if (!receipts_ordered(receipts, detail)) {
+            error = PdfError::JournalCorrupt;
+            return false;
+        }
+        batches.push_back(std::move(receipts));
+        ++expected;
+    }
+    error = PdfError::None;
+    detail.clear();
+    return true;
+}
+
+bool PdfBatchCatalog::record_batch(std::uint32_t batch_seq,
+                                   const std::vector<PdfDocumentReceipt>& receipts,
+                                   PdfError& error, std::string& detail) {
+    if (directory_.empty() || GetFileAttributesW(directory_.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        error = PdfError::ResourceExhausted;
+        detail = "catalog directory unavailable";
+        return false;
+    }
+    if (receipts.empty() || !receipts_ordered(receipts, detail)) {
+        error = PdfError::JournalCorrupt;
+        if (detail.empty()) detail = "catalog receipts rejected";
+        return false;
+    }
+    std::vector<std::vector<PdfDocumentReceipt>> batches;
+    if (!load(batches, error, detail)) return false;
+    if (batch_seq != batches.size()) {
+        error = batch_seq < batches.size() ? PdfError::ReplayRefused : PdfError::StalePacket;
+        detail = batch_seq < batches.size() ? "duplicate catalog batch rejected"
+                                            : "stale catalog batch rejected";
+        return false;
+    }
+    std::string body = "NPCAT1\n";
+    if (GetFileAttributesW(catalog_path().c_str()) != INVALID_FILE_ATTRIBUTES &&
+        !read_file(catalog_path(), body)) {
+        error = PdfError::ResourceExhausted;
+        detail = "catalog read failed";
+        return false;
+    }
+    if (body.empty()) body = "NPCAT1\n";
+    std::ostringstream out;
+    out << body;
+    if (body.back() != '\n') out << '\n';
+    out << "B " << batch_seq << ' ' << receipts.size() << '\n';
+    for (const auto& receipt : receipts) out << receipt_line(receipt) << '\n';
+    const auto next = out.str();
+    if (next.size() > kPdfMaxJournalBytes) {
+        error = PdfError::ResourceExhausted;
+        detail = "catalog exceeded bound";
+        return false;
+    }
+    if (!write_file(catalog_path(), next)) {
+        error = PdfError::ResourceExhausted;
+        detail = "catalog write failed";
+        return false;
+    }
+    error = PdfError::None;
+    detail.clear();
+    return true;
+}
+
+bool PdfBatchCatalog::reconcile(std::uint32_t batch_seq,
+                                const std::vector<PdfDocumentReceipt>& receipts,
+                                PdfError& error, std::string& detail) {
+    std::vector<std::vector<PdfDocumentReceipt>> batches;
+    if (!load(batches, error, detail)) return false;
+    if (batch_seq >= batches.size() || batches[batch_seq].size() != receipts.size()) {
+        error = PdfError::JournalCorrupt;
+        detail = "catalog reconciliation failed";
+        return false;
+    }
+    for (std::size_t i = 0; i < receipts.size(); ++i) {
+        if (batches[batch_seq][i].document_seq != receipts[i].document_seq ||
+            !salix::datapacket::equal_digest(batches[batch_seq][i].source_digest, receipts[i].source_digest) ||
+            !salix::datapacket::equal_digest(batches[batch_seq][i].receipt_id, receipts[i].receipt_id)) {
+            error = PdfError::JournalCorrupt;
+            detail = "corrupted catalog provenance rejected";
+            return false;
+        }
+    }
+    error = PdfError::None;
+    detail.clear();
+    return true;
+}
+
+PdfAckJournal::PdfAckJournal(std::wstring directory) : directory_(std::move(directory)) {}
+
+std::wstring PdfAckJournal::ack_path() const { return directory_ + L"\\acks.npak"; }
+
+bool PdfAckJournal::record_ack(const PdfChunk& chunk, PdfError& error, std::string& detail) {
+    if (directory_.empty() || GetFileAttributesW(directory_.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        error = PdfError::ResourceExhausted;
+        detail = "ack journal directory unavailable";
+        return false;
+    }
+    std::string body;
+    if (GetFileAttributesW(ack_path().c_str()) != INVALID_FILE_ATTRIBUTES && !read_file(ack_path(), body)) {
+        error = PdfError::ResourceExhausted;
+        detail = "ack journal read failed";
+        return false;
+    }
+    if (body.empty()) body = "NPAK1\n";
+    std::ostringstream line;
+    line << "A " << digest_hex(chunk.source_digest) << ' ' << digest_hex(chunk.packet_id) << ' '
+         << chunk.document_seq << ' ' << chunk.index << '\n';
+    if (body.find(line.str()) != std::string::npos) {
+        error = PdfError::None;
+        detail = "acknowledgement replay accepted";
+        return true;
+    }
+    body += line.str();
+    if (body.size() > kPdfMaxJournalBytes) {
+        error = PdfError::ResourceExhausted;
+        detail = "ack journal exceeded bound";
+        return false;
+    }
+    if (!write_file(ack_path(), body)) {
+        error = PdfError::ResourceExhausted;
+        detail = "ack journal write failed";
+        return false;
+    }
+    error = PdfError::None;
+    detail.clear();
+    return true;
+}
+
+bool PdfAckJournal::restore(PdfConsumerLedger& ledger, PdfError& error, std::string& detail) {
+    if (GetFileAttributesW(ack_path().c_str()) == INVALID_FILE_ATTRIBUTES) {
+        error = PdfError::None;
+        detail.clear();
+        return true;
+    }
+    std::string body;
+    if (!read_file(ack_path(), body) || body.size() > kPdfMaxJournalBytes) {
+        error = PdfError::JournalCorrupt;
+        detail = "ack journal unreadable";
+        return false;
+    }
+    std::istringstream in(body);
+    std::string line;
+    if (!std::getline(in, line) || line != "NPAK1") {
+        error = PdfError::JournalCorrupt;
+        detail = "ack journal header rejected";
+        return false;
+    }
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        std::istringstream row(line);
+        std::string tag, source, packet;
+        PdfChunk chunk;
+        if (!(row >> tag >> source >> packet >> chunk.document_seq >> chunk.index) || tag != "A" ||
+            !parse_digest(source, chunk.source_digest) || !parse_digest(packet, chunk.packet_id)) {
+            error = PdfError::JournalCorrupt;
+            detail = "ack journal receipt rejected";
+            return false;
+        }
+        if (!ledger.restore_ack(chunk, error, detail)) {
+            if (error == PdfError::None) error = PdfError::JournalCorrupt;
+            return false;
+        }
+    }
+    error = PdfError::None;
+    detail.clear();
+    return true;
+}
+
 bool PdfBatchQueue::offer(PdfBatchSession* session, PdfError& error, std::string& detail) {
     if (session == nullptr) {
         error = PdfError::ConsumerRejected;
         detail = "queue session missing";
         return false;
+    }
+    for (auto* waiting : waiting_) {
+        if (waiting == session) {
+            error = PdfError::DuplicateDocument;
+            detail = "duplicate queued batch rejected";
+            return false;
+        }
     }
     if (waiting_.size() >= kPdfMaxQueuedBatches) {
         error = PdfError::Backpressure;
@@ -231,6 +566,10 @@ PdfBatchSession* PdfBatchQueue::next() {
     auto* session = waiting_.front();
     waiting_.erase(waiting_.begin());
     return session;
+}
+
+PdfBatchSession* PdfBatchQueue::peek() const {
+    return waiting_.empty() ? nullptr : waiting_.front();
 }
 
 } // namespace nanshe::win_research

@@ -39,7 +39,8 @@ add_library(nanshe_windows_research STATIC
     PdfiumPackage.cpp
     PdfConsumer.cpp
     PdfBatch.cpp
-    PdfJournal.cpp)
+    PdfJournal.cpp
+    PdfUntrusted.cpp)
 target_include_directories(nanshe_windows_research PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${NANSHE_ROOT}/src")
@@ -221,7 +222,19 @@ set(_pdfium_closed_cases
     queue_fairness
     queue_backpressure
     cancel_admission
-    journal_exhaust)
+    journal_exhaust
+    untrusted_inert
+    untrusted_action
+    untrusted_policy
+    journal_reorder
+    journal_duplicate_receipt
+    journal_stale_checkpoint
+    journal_truncated_tail
+    catalog_multibatch
+    catalog_duplicate
+    ack_interrupt
+    queue_starvation
+    cancel_ack_boundary)
 if(NOT NANSHE_ENABLE_PDFIUM)
     list(APPEND _pdfium_closed_cases
         opt_in_unlinked_held
@@ -279,7 +292,12 @@ if(NANSHE_ENABLE_PDFIUM)
         real_concurrent_batches
         real_journal_restart
         real_journal_corrupt
-        real_queue_contention)
+        real_queue_contention
+        real_untrusted_authority
+        real_untrusted_hostile
+        real_multibatch_journal
+        real_ack_restart
+        real_checkpoint_crash)
     foreach(_case IN LISTS _pdfium_real_cases)
         add_test(NAME "nanshe.win_research.pdfium_${_case}"
                  COMMAND nanshe_windows_real_pdf_tests "${_case}")

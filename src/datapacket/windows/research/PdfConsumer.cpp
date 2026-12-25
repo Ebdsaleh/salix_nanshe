@@ -56,12 +56,16 @@ bool PdfConsumerLedger::accept(const PdfChunk& chunk, PdfError& error, std::stri
         detail = "duplicate packet rejected";
         return false;
     }
-    if (chunk.index != next_index(chunk.source_digest)) {
+    const auto source = digest_key(chunk.source_digest);
+    const auto accepted = accepted_next_.find(source);
+    const auto expected = accepted == accepted_next_.end() ? 0u : accepted->second;
+    if (chunk.index != expected) {
         error = PdfError::StalePacket;
         detail = "out-of-order or stale packet rejected";
         return false;
     }
     seen_.insert(id);
+    accepted_next_[source] = chunk.index + 1;
     error = PdfError::None;
     detail.clear();
     return true;
@@ -99,8 +103,33 @@ bool PdfConsumerLedger::acknowledge(const PdfChunk& chunk,
     return true;
 }
 
+bool PdfConsumerLedger::restore_ack(const PdfChunk& chunk, PdfError& error, std::string& detail) {
+    const auto id = digest_key(chunk.packet_id);
+    if (acked_.count(id) != 0) {
+        error = PdfError::DuplicatePacket;
+        detail = "duplicate restored acknowledgement rejected";
+        return false;
+    }
+    if (chunk.index != next_index(chunk.source_digest)) {
+        error = PdfError::StalePacket;
+        detail = "out-of-order restored acknowledgement rejected";
+        return false;
+    }
+    seen_.insert(id);
+    acked_.insert(id);
+    next_[digest_key(chunk.source_digest)] = chunk.index + 1;
+    accepted_next_[digest_key(chunk.source_digest)] = chunk.index + 1;
+    error = PdfError::None;
+    detail.clear();
+    return true;
+}
+
 bool PdfConsumerLedger::seen(const salix::datapacket::Digest& packet_id) const {
     return seen_.count(digest_key(packet_id)) != 0;
+}
+
+bool PdfConsumerLedger::acknowledged(const salix::datapacket::Digest& packet_id) const {
+    return acked_.count(digest_key(packet_id)) != 0;
 }
 
 std::uint32_t PdfConsumerLedger::next_index(const salix::datapacket::Digest& source) const {
@@ -121,6 +150,16 @@ bool consume_pdf_outcome(const PdfOutcome& outcome,
                          std::size_t chunk_bytes,
                          std::uint32_t document_seq,
                          PdfConsumerLedger& ledger,
+                         PdfConsumeResult& out) {
+    return consume_pdf_outcome(outcome, cancelled, chunk_bytes, document_seq, ledger, false, out);
+}
+
+bool consume_pdf_outcome(const PdfOutcome& outcome,
+                         const std::atomic<bool>& cancelled,
+                         std::size_t chunk_bytes,
+                         std::uint32_t document_seq,
+                         PdfConsumerLedger& ledger,
+                         bool defer_ack,
                          PdfConsumeResult& out) {
     out = PdfConsumeResult{};
     out.source_digest = outcome.source_digest;
@@ -186,7 +225,9 @@ bool consume_pdf_outcome(const PdfOutcome& outcome,
         chunk.packet_id = packet_identity(outcome.source_digest, document_seq, chunk.index, chunk.digest);
         PdfError error = PdfError::None;
         std::string detail;
-        if (!ledger.accept(chunk, error, detail)) {
+        const bool already_acked = ledger.acknowledged(chunk.packet_id) ||
+                                   chunk.index < ledger.next_index(outcome.source_digest);
+        if (!already_acked && !ledger.accept(chunk, error, detail)) {
             fail(out, error, PdfCompleteness::Incomplete, detail.c_str());
             return false;
         }
@@ -207,12 +248,16 @@ bool consume_pdf_outcome(const PdfOutcome& outcome,
             fail(out, PdfError::Sdp1Failed, PdfCompleteness::Incomplete, "chunk SDP1 verification failed");
             return false;
         }
-        if (!ledger.acknowledge(chunk, cancelled, error, detail)) {
-            fail(out, error, PdfCompleteness::Incomplete,
-                 detail.empty() ? "acknowledgement failed" : detail.c_str());
-            return false;
+        if (already_acked) {
+            chunk.acknowledged = true;
+        } else if (!defer_ack) {
+            if (!ledger.acknowledge(chunk, cancelled, error, detail)) {
+                fail(out, error, PdfCompleteness::Incomplete,
+                     detail.empty() ? "acknowledgement failed" : detail.c_str());
+                return false;
+            }
+            chunk.acknowledged = true;
         }
-        chunk.acknowledged = true;
         out.chunks.push_back(std::move(chunk));
         at = end;
     }
@@ -223,7 +268,23 @@ bool consume_pdf_outcome(const PdfOutcome& outcome,
     out.ok = true;
     out.error = PdfError::None;
     out.completeness = PdfCompleteness::Complete;
-    out.detail = "bounded PassiveText chunks consumed and acknowledged";
+    out.detail = defer_ack ? "bounded PassiveText chunks consumed pending acknowledgement"
+                           : "bounded PassiveText chunks consumed and acknowledged";
+    return true;
+}
+
+bool acknowledge_pdf_chunks(PdfConsumeResult& consumed,
+                            PdfConsumerLedger& ledger,
+                            const std::atomic<bool>& cancelled,
+                            PdfError& error,
+                            std::string& detail) {
+    for (auto& chunk : consumed.chunks) {
+        if (chunk.acknowledged) continue;
+        if (!ledger.acknowledge(chunk, cancelled, error, detail)) return false;
+        chunk.acknowledged = true;
+    }
+    error = PdfError::None;
+    detail.clear();
     return true;
 }
 

@@ -26,10 +26,42 @@ private:
     std::wstring directory_;
 };
 
+class PdfBatchCatalog {
+public:
+    explicit PdfBatchCatalog(std::wstring directory);
+
+    bool record_batch(std::uint32_t batch_seq,
+                      const std::vector<PdfDocumentReceipt>& receipts,
+                      PdfError& error,
+                      std::string& detail);
+    bool load(std::vector<std::vector<PdfDocumentReceipt>>& batches, PdfError& error, std::string& detail);
+    bool reconcile(std::uint32_t batch_seq,
+                   const std::vector<PdfDocumentReceipt>& receipts,
+                   PdfError& error,
+                   std::string& detail);
+
+private:
+    std::wstring catalog_path() const;
+    std::wstring directory_;
+};
+
+class PdfAckJournal {
+public:
+    explicit PdfAckJournal(std::wstring directory);
+
+    bool record_ack(const PdfChunk& chunk, PdfError& error, std::string& detail);
+    bool restore(PdfConsumerLedger& ledger, PdfError& error, std::string& detail);
+
+private:
+    std::wstring ack_path() const;
+    std::wstring directory_;
+};
+
 class PdfBatchQueue {
 public:
     bool offer(PdfBatchSession* session, PdfError& error, std::string& detail);
     PdfBatchSession* next();
+    PdfBatchSession* peek() const;
     std::size_t waiting() const noexcept { return waiting_.size(); }
 
 private:
