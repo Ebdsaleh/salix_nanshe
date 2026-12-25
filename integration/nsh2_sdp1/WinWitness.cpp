@@ -36,6 +36,7 @@ Options options(std::string key = first, const Bytes &prior = {}, unsigned route
     return o;
 }
 struct Exchange {
+    const Id launchAt = now();
     Child process;
     Link &link;
     Id limit = now() + 10000, cid = 0, ticket = 0;
@@ -111,7 +112,12 @@ struct Exchange {
         link.finish();
         return process.retire(now() + 10000);
     }
-    void rejected() { NSH_LOCAL_CHECK(process.retire(now() + 10000, 2).empty()); }
+    void rejected() {
+        // A guard rejection cannot be proved by waiting for the 5 s receipt
+        // or 10 s prompt timeout. The deadline starts before this connection.
+        const auto bound = std::min<Id>(launchAt + 9000, now() + 3000);
+        NSH_LOCAL_CHECK(process.retire(bound, 2).empty());
+    }
 };
 void restart() {
     Exchange one(options());
@@ -174,6 +180,7 @@ void stop() {
 void negative() {
     // Reject legacy, unknown and malformed Hello records before admission.
     for (unsigned i = 0; i != 4; ++i) {
+        const auto bindStarted = now();
         Child child(options());
         auto &link = child.connect(now() + 5000);
         Bytes hello;
@@ -181,7 +188,7 @@ void negative() {
         put(hello, i == 2 ? 0 : maxPrompt, 4);
         put(hello, i == 0 ? 0x10 : i == 1 ? 0x70 : features, 4);
         link.write(Hello, 1, i == 3 ? 1 : 0, hello, now() + 5000);
-        NSH_LOCAL_CHECK(child.retire(now() + 10000, 2).empty());
+        NSH_LOCAL_CHECK(child.retire(bindStarted + 4000, 2).empty());
     }
     for (unsigned i = 0; i < 9; ++i) {
         Exchange x(options());
@@ -239,10 +246,13 @@ void loss() {
     trailing.link.write(Ack, 2, 2, {}, trailing.limit);
     trailing.rejected();
     Exchange silence(options());
+    const auto sentAt = now();
     silence.prompt("no eof");
     silence.terminal(1);
     silence.link.write(Ack, 2, 1, {}, silence.limit);
-    silence.rejected(); // silence after an Ack cannot commit
+    // These are deliberate deadline tests. Neither absence may be mistaken
+    // for immediate rejection or positive End.
+    NSH_LOCAL_CHECK(silence.process.retire(now() + 10000, 2).empty() && now() >= sentAt + 4000);
     Child stalled(options());
     stalled.connect(now() + 5000);
     NSH_LOCAL_CHECK(stalled.retire(now() + 8000, 2).empty());
