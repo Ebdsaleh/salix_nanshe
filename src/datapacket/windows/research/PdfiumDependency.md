@@ -1,32 +1,37 @@
 # PDFium dependency record — Grok Windows research pilot
 
-**Status:** PROPOSED. Not owner-approved. Genuine extraction remains HELD.  
+**Status:** Permission A source identity PASS. Permissions B and C HELD. Genuine extraction remains HELD.  
 **Search result:** `toolchains/salix_nanshe/` is reserved and contains no PDFium package. No local `fpdfview.h` or `pdfium` library was found on this developer host.
 
-## Proposed pin
+## Verified source pin
 
 | Item | Value |
 |---|---|
 | Upstream | `https://pdfium.googlesource.com/pdfium.git` |
-| Proposed commit | `8d9f8aba18d48f3433103eae6851cde525821a26` |
-| Proposed tree | `d0919468e289451bc93504adbd53846046b946e0` |
+| Commit | `8d9f8aba18d48f3433103eae6851cde525821a26` |
+| Tree | `d0919468e289451bc93504adbd53846046b946e0` |
 | Playbook-cited older commit | `ddc904a4cd3f0d88d9c43bda2d35af9eeb4069db` |
 | License | BSD-style PDFium notice plus Apache License 2.0 |
 | Public API | `public/fpdfview.h`, `public/fpdf_text.h` |
-| Source archive SHA-256 | NOT VERIFIED. Fetch is not authorised in this relay. |
-| Binary SHA-256 | NOT VERIFIED. No prebuilt binary is trusted or installed. |
+| Source archive SHA-256 | `025a32140641d3382ee697637e3f425d18c1a2b77954d6702395430b92d43c2d` |
+| File-manifest SHA-256 | `818181f371d86dd3239e92be06ff036e6657236f91cbb6545cc9f4590ec1d7a6` |
+| Binary SHA-256 | NOT VERIFIED. No PDFium library has been built or installed. |
 
-The current public `main` pin was read with `git ls-remote` and gitiles JSON only. Public LICENSE, DEPS, `pdfium.gni`, `build_overrides/pdfium.gni` and public headers were hashed from gitiles TEXT. No clone, `gclient sync`, binary download or install was performed. Independent tree hash and source-archive SHA-256 remain pending authorised acquisition.
+Permission A verified the official source in an isolated checkout. This product tree still does not contain PDFium. `NANSHE_ENABLE_PDFIUM` remains OFF.
 
-Phase B cannot start on this host until a Clang toolchain is present: official PDFium README states Clang is the supported compiler and no MSVC patches are taken. `clang-cl` is not installed here. `pdfium.gni` also asserts `enable_rust` and `enable_rust_cxx`. Default `gclient sync` would fetch V8, Skia, depot_tools and many Chromium pins; `checkout_configuration=minimal` is the proposed V8/Skia skip.
+## B preparation findings
 
-## Required Windows x64 build
+Official PDFium builds with Clang/`clang-cl`, GN, Ninja or Siso, depot_tools/`gclient`, CIPD packages and a Rust toolchain. `checkout_configuration=minimal` skips V8 and Skia checkout, but not Rust or Clang. Standalone GN must set `enable_rust=true` and `pdf_enable_v8=false`. The company package destination remains `toolchains/salix_nanshe/Windows/` and is still empty of third-party binaries.
 
-- VS2022 x64, CMake/Ninja consumer, `/MD` or the PDFium CRT chosen at approval time
-- GN args: `pdf_enable_v8=false`, `pdf_enable_xfa=false`, `pdf_is_standalone=true`, `is_component_build=false`, `target_cpu="x64"`
+Pinned Windows scripts require SDK `10.0.28000.0` and prefer Visual Studio 2026. This host currently has Visual Studio Build Tools 2022 and SDK `10.0.26100.0`. `clang-cl`, `gn` and `gclient` are absent. B acquisition and compile remain HELD.
+
+## Required Windows x64 build, after B approval
+
+- Isolated disposable build directory; no writes into this product tree during B
+- GN args: `target_os=win`, `target_cpu=x64`, `pdf_enable_v8=false`, `pdf_enable_xfa=false`, `pdf_use_skia=false`, `is_component_build=false`, `pdf_is_complete_lib=true`, `enable_rust=true`, `enable_rust_cxx=true`
 - Text extraction only: `FPDF_InitLibraryWithConfig`, `FPDF_LoadMemDocument`, `FPDFText_LoadPage`, `FPDFText_GetText`
 - Forbidden: V8, XFA, `FPDF_LoadXFA`, form fill, rendering, OCR, URL open, `pdfium_test` as a product helper
-- Offline after the approved source/package is present; no network fetch from the research CMake
+- Offline after the approved package is present; no network fetch from the research CMake
 
 ## Enablement contract
 
@@ -36,10 +41,8 @@ Sandbox proof remains mandatory before `PdfBroker` launches a worker.
 
 ## Owner decision requested
 
-Staged permissions, none granted by the B02 continuation:
+- **A.** PASS. Official source identity verified.
+- **B.** HELD. Acquire the pinned Windows toolchain and build an isolated V8/XFA-off package under `toolchains/salix_nanshe/Windows/`.
+- **C.** HELD. Link/enable that package only for isolated genuine extraction tests.
 
-- **A.** Fetch and hash exact official source `8d9f8aba18d48f3433103eae6851cde525821a26`.
-- **B.** Build an isolated Windows x64 V8/XFA-off package under `toolchains/salix_nanshe/Windows/`.
-- **C.** Link/enable that package only for isolated genuine extraction tests.
-
-Until those decisions, do not download PDFium. Ask first for A only.
+Until B and C are approved, do not download toolchains, compile PDFium, or enable extraction.
