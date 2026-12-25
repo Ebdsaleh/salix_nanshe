@@ -1,4 +1,4 @@
-# Windows DataPacket research pilot (M01/M02)
+# Windows DataPacket research pilot (M01/M02/M03)
 
 Private Windows-owned, model-free text research slice. It is not a shipping command, not a live network client, and not PDF admission.
 
@@ -42,3 +42,14 @@ ctest --test-dir <fresh-build> -R "^nanshe[.]win_research[.]m02_" --no-tests=err
 ```
 
 `FixtureScanner` and the quarantine test seams are test adapters, not shipping inputs. M02 does not parse PDF, run live HTTPS, or grant production admission.
+
+## M03 isolated PDF broker
+
+`PdfBroker` is a standalone research module. It reads quarantined bytes, requires attested `application/pdf` plus a `%PDF-` header, scans first, then requires exact-hash operator approval, then asks an injected sandbox gate and worker. A clean scan never launches a parser. Shared `WindowsInspection`, NSH2 and VCCC are not wired here.
+
+No approved pinned PDFium toolchain is present. `PdfWorkerMain` is default-off and returns HELD. Named tests use `FakePdfWorker` and `ProvenSandboxForTest`. Genuine extraction stays HELD. The fake helper proves policy only.
+
+```bat
+cmake --build <fresh-build> --target nanshe_windows_pdf_tests --parallel 2
+ctest --test-dir <fresh-build> -R "^nanshe[.]win_research[.]m03_" --no-tests=error --output-on-failure
+```

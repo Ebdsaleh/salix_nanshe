@@ -31,12 +31,13 @@ target_compile_definitions(nanshe_net PRIVATE
 add_library(nanshe_windows_research STATIC
     ResearchPilot.cpp
     PrivateQuarantine.cpp
-    InspectionBroker.cpp)
+    InspectionBroker.cpp
+    PdfBroker.cpp)
 target_include_directories(nanshe_windows_research PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${NANSHE_ROOT}/src")
 target_compile_features(nanshe_windows_research PUBLIC cxx_std_17)
-target_link_libraries(nanshe_windows_research PUBLIC nanshe_research salix_datapacket nanshe_net bcrypt advapi32)
+target_link_libraries(nanshe_windows_research PUBLIC nanshe_research salix_datapacket nanshe_net bcrypt advapi32 userenv)
 target_compile_definitions(nanshe_windows_research PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 if(MSVC)
     target_compile_options(nanshe_windows_research PRIVATE /W4 /WX /utf-8)
@@ -92,4 +93,41 @@ set(_m02_cases
 foreach(_case IN LISTS _m02_cases)
     add_test(NAME "nanshe.win_research.m02_${_case}"
              COMMAND nanshe_windows_quarantine_tests "${_case}")
+endforeach()
+
+add_executable(nanshe_windows_pdf_worker PdfWorkerMain.cpp)
+target_include_directories(nanshe_windows_pdf_worker PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${NANSHE_ROOT}/src")
+target_link_libraries(nanshe_windows_pdf_worker PRIVATE nanshe_windows_research)
+if(MSVC)
+    target_compile_options(nanshe_windows_pdf_worker PRIVATE /W4 /WX /utf-8)
+    target_compile_definitions(nanshe_windows_pdf_worker PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+endif()
+
+add_executable(nanshe_windows_pdf_tests PdfTests.cpp)
+target_include_directories(nanshe_windows_pdf_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${NANSHE_ROOT}/src")
+target_compile_definitions(nanshe_windows_pdf_tests PRIVATE
+    "NANSHE_WIN_RESEARCH_FIXTURES=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures\""
+    WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(nanshe_windows_pdf_tests PRIVATE nanshe_windows_research)
+add_dependencies(nanshe_windows_pdf_tests nanshe_windows_pdf_worker)
+if(MSVC)
+    target_compile_options(nanshe_windows_pdf_tests PRIVATE /W4 /WX /utf-8)
+endif()
+
+set(_m03_cases
+    approval_before_launch
+    unavailable_sandbox
+    good_text
+    malformed_output
+    timeout_retire
+    cancel_retire
+    over_budget
+    no_authority)
+foreach(_case IN LISTS _m03_cases)
+    add_test(NAME "nanshe.win_research.m03_${_case}"
+             COMMAND nanshe_windows_pdf_tests "${_case}")
 endforeach()
