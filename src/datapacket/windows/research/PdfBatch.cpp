@@ -1,5 +1,6 @@
 #ifdef _WIN32
 #include "PdfBatch.h"
+#include "PdfJournal.h"
 #include <datapacket/Sha256.h>
 #include <atomic>
 #include <sstream>
@@ -125,7 +126,10 @@ PdfFailureOrigin pdf_failure_origin(PdfError error) noexcept {
     case PdfError::ConsumerRejected:
     case PdfError::DuplicatePacket:
     case PdfError::StalePacket:
-    case PdfError::AckFailed: return PdfFailureOrigin::Consumer;
+    case PdfError::AckFailed:
+    case PdfError::ReplayRefused: return PdfFailureOrigin::Consumer;
+    case PdfError::JournalCorrupt:
+    case PdfError::ResourceExhausted: return PdfFailureOrigin::Broker;
     default: return PdfFailureOrigin::Broker;
     }
 }
@@ -216,6 +220,41 @@ bool PdfBatchSession::execute(PdfBroker& broker,
         std::lock_guard<std::mutex> lock(mu_);
         last_ = out;
         return false;
+    }
+    if (journal_ != nullptr) {
+        std::vector<PdfDocumentReceipt> journal_receipts;
+        PdfError journal_error = PdfError::None;
+        std::string journal_detail;
+        if (!resume_completed &&
+            journal_->completed_match(items, journal_receipts, journal_error, journal_detail)) {
+            fail_batch(out, PdfError::ReplayRefused, PdfCompleteness::Complete, PdfBatchState::Failed,
+                       "completed journal replay refused");
+            out.receipts = journal_receipts;
+            refresh_counters(out);
+            std::lock_guard<std::mutex> lock(mu_);
+            last_ = out;
+            return false;
+        }
+        if (journal_error == PdfError::JournalCorrupt) {
+            fail_batch(out, PdfError::JournalCorrupt, PdfCompleteness::Incomplete, PdfBatchState::Failed,
+                       journal_detail.c_str());
+            std::lock_guard<std::mutex> lock(mu_);
+            last_ = out;
+            return false;
+        }
+        if (resume_completed && prior.receipts.empty()) {
+            bool recovered = false;
+            if (!journal_->load(journal_receipts, recovered, journal_error, journal_detail)) {
+                fail_batch(out, journal_error, PdfCompleteness::Incomplete, PdfBatchState::Failed,
+                           journal_detail.c_str());
+                std::lock_guard<std::mutex> lock(mu_);
+                last_ = out;
+                return false;
+            }
+            prior.receipts = journal_receipts;
+            prior.documents.resize(journal_receipts.size());
+            prior.consumed.resize(journal_receipts.size());
+        }
     }
     const auto previous = g_inflight.fetch_add(1);
     if (previous >= kPdfMaxInflight) {
@@ -312,6 +351,22 @@ bool PdfBatchSession::execute(PdfBroker& broker,
             receipt.receipt_id = receipt_identity(outcome.source_digest, seq, outcome.derived_digest);
             receipt.detail = "document consumed and acknowledged";
             out.receipts.push_back(receipt);
+            if (journal_ != nullptr) {
+                PdfError journal_error = PdfError::None;
+                std::string journal_detail;
+                if (!journal_->append_receipt(receipt, journal_error, journal_detail) ||
+                    !journal_->checkpoint(journal_error, journal_detail)) {
+                    refresh_counters(out);
+                    fail_batch(out, journal_error, PdfCompleteness::Partial, PdfBatchState::Partial,
+                               journal_detail.c_str());
+                    g_inflight.fetch_sub(1);
+                    out.inflight = 0;
+                    out.status = pdf_batch_status_text(out);
+                    std::lock_guard<std::mutex> lock(mu_);
+                    last_ = out;
+                    return false;
+                }
+            }
             ++complete;
             continue;
         }

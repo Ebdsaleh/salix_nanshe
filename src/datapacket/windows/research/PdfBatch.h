@@ -51,8 +51,11 @@ struct PdfBatchResult {
     std::uint32_t retries = 0;
 };
 
+class PdfBatchJournal;
+
 class PdfBatchSession {
 public:
+    void bind_journal(PdfBatchJournal* journal) { journal_ = journal; }
     bool enqueue(const std::vector<PdfBatchItem>& items, PdfError& error, std::string& detail);
     bool run(PdfBroker& broker,
              const std::atomic<bool>& cancelled,
@@ -74,6 +77,7 @@ private:
     mutable std::mutex mu_;
     std::vector<PdfBatchItem> items_;
     PdfBatchResult last_{};
+    PdfBatchJournal* journal_ = nullptr;
 };
 
 bool ingest_pdf_batch(PdfBroker& broker,

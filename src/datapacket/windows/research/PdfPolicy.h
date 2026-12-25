@@ -30,6 +30,8 @@ constexpr std::size_t kPdfChunkBytes = 16;
 constexpr std::size_t kPdfMaxBatchDocs = 4;
 constexpr std::size_t kPdfMaxInflight = 1;
 constexpr std::uint32_t kPdfMaxRetries = 1;
+constexpr std::size_t kPdfMaxQueuedBatches = 2;
+constexpr std::size_t kPdfMaxJournalBytes = 64u * 1024u;
 
 enum class PdfError {
     None = 0,
@@ -66,7 +68,10 @@ enum class PdfError {
     StalePacket,
     Backpressure,
     AckFailed,
-    DuplicateDocument
+    DuplicateDocument,
+    JournalCorrupt,
+    ReplayRefused,
+    ResourceExhausted
 };
 
 enum class PdfCompleteness {

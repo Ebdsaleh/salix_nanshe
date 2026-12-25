@@ -296,6 +296,9 @@ const char* pdf_error_name(PdfError error) noexcept {
     case PdfError::Backpressure: return "backpressure";
     case PdfError::AckFailed: return "ack_failed";
     case PdfError::DuplicateDocument: return "duplicate_document";
+    case PdfError::JournalCorrupt: return "journal_corrupt";
+    case PdfError::ReplayRefused: return "replay_refused";
+    case PdfError::ResourceExhausted: return "resource_exhausted";
     }
     return "unknown";
 }

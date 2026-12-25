@@ -1,5 +1,6 @@
 #ifdef _WIN32
 #include "PdfBatch.h"
+#include "PdfJournal.h"
 #include "PdfBroker.h"
 #include "PdfConsumer.h"
 #include "PdfiumExtract.h"
@@ -1753,6 +1754,301 @@ std::vector<Case> cases() {
                 const bool second_ok = second.run(broker, cancel, kPdfChunkBytes, b);
                 runner.join();
                 ok = ok && a.ok && !second_ok && b.error == PdfError::Backpressure;
+            }
+            remove_root(root);
+            return ok;
+        }},
+        {"journal_reconcile", [] {
+            const auto root = make_root();
+            if (root.empty()) return false;
+            bool ok = false;
+            {
+                PrivateQuarantine store(root);
+                const auto first = fixture("willow_text.pdf");
+                const auto second = fixture("authority_text.pdf");
+                std::string token_a, token_b;
+                FileIdentity id_a, id_b;
+                FixtureScanner clean(ScanResult::Clean);
+                salix::datapacket::SteadyClock clock;
+                InspectionBroker inspection(store, clean, clock, 2000);
+                FakePdfWorker worker(FakePdfMode::Good);
+                ProvenSandboxForTest sandbox;
+                PdfBroker broker(store, inspection, worker, sandbox, clock, 2000);
+                std::atomic<bool> cancel{false};
+                ok = store.valid() && store.stage(first, token_a) && store.identity(token_a, id_a) &&
+                     store.stage(second, token_b) && store.identity(token_b, id_b);
+                PdfBatchJournal journal(root);
+                PdfBatchSession session;
+                session.bind_journal(&journal);
+                PdfError error = PdfError::None;
+                std::string detail;
+                PdfBatchItem a{token_a, attest(first), id_a.digest};
+                PdfBatchItem b{token_b, attest(second), id_b.digest};
+                PdfBatchResult batch;
+                ok = ok && session.enqueue({a, b}, error, detail) &&
+                     session.run(broker, cancel, kPdfChunkBytes, batch) && batch.completed == 2;
+                std::vector<PdfDocumentReceipt> loaded;
+                bool recovered = false;
+                ok = ok && journal.load(loaded, recovered, error, detail) && !recovered &&
+                     loaded.size() == 2 && loaded[0].state == PdfBatchState::Complete;
+            }
+            remove_root(root);
+            return ok;
+        }},
+        {"journal_corrupt", [] {
+            const auto root = make_root();
+            if (root.empty()) return false;
+            bool ok = false;
+            {
+                std::ofstream out(root + L"\\batch.npbj", std::ios::binary);
+                out << "NOTAJOURNAL\n";
+                out.close();
+                PdfBatchJournal journal(root);
+                std::vector<PdfDocumentReceipt> loaded;
+                bool recovered = false;
+                PdfError error = PdfError::None;
+                std::string detail;
+                ok = !journal.load(loaded, recovered, error, detail) && error == PdfError::JournalCorrupt;
+            }
+            remove_root(root);
+            return ok;
+        }},
+        {"journal_uncheckpointed", [] {
+            const auto root = make_root();
+            if (root.empty()) return false;
+            bool ok = false;
+            {
+                PdfBatchJournal journal(root);
+                PdfDocumentReceipt receipt;
+                receipt.document_seq = 0;
+                receipt.state = PdfBatchState::Complete;
+                receipt.completeness = PdfCompleteness::Complete;
+                receipt.source_digest[0] = 7;
+                receipt.receipt_id[0] = 8;
+                PdfError error = PdfError::None;
+                std::string detail;
+                std::vector<PdfDocumentReceipt> loaded;
+                bool recovered = false;
+                ok = journal.append_receipt(receipt, error, detail) &&
+                     journal.load(loaded, recovered, error, detail) && recovered && loaded.size() == 1;
+            }
+            remove_root(root);
+            return ok;
+        }},
+        {"journal_replay", [] {
+            const auto root = make_root();
+            if (root.empty()) return false;
+            bool ok = false;
+            {
+                PrivateQuarantine store(root);
+                const auto input = fixture("willow_text.pdf");
+                std::string token;
+                FileIdentity id;
+                FixtureScanner clean(ScanResult::Clean);
+                salix::datapacket::SteadyClock clock;
+                InspectionBroker inspection(store, clean, clock, 2000);
+                FakePdfWorker worker(FakePdfMode::Good);
+                ProvenSandboxForTest sandbox;
+                PdfBroker broker(store, inspection, worker, sandbox, clock, 2000);
+                std::atomic<bool> cancel{false};
+                ok = store.valid() && store.stage(input, token) && store.identity(token, id);
+                PdfBatchJournal journal(root);
+                PdfBatchItem item{token, attest(input), id.digest};
+                PdfBatchSession first;
+                first.bind_journal(&journal);
+                PdfError error = PdfError::None;
+                std::string detail;
+                PdfBatchResult batch;
+                ok = ok && first.enqueue({item}, error, detail) &&
+                     first.run(broker, cancel, kPdfChunkBytes, batch) && worker.launches() == 1;
+                PdfBatchSession replay;
+                replay.bind_journal(&journal);
+                PdfBatchResult refused;
+                ok = ok && replay.enqueue({item}, error, detail) &&
+                     !replay.run(broker, cancel, kPdfChunkBytes, refused) &&
+                     refused.error == PdfError::ReplayRefused && worker.launches() == 1;
+            }
+            remove_root(root);
+            return ok;
+        }},
+        {"queue_fairness", [] {
+            PdfBatchSession first;
+            PdfBatchSession second;
+            PdfBatchQueue queue;
+            PdfError error = PdfError::None;
+            std::string detail;
+            return queue.offer(&first, error, detail) && queue.offer(&second, error, detail) &&
+                   queue.next() == &first && queue.next() == &second && queue.next() == nullptr;
+        }},
+        {"queue_backpressure", [] {
+            PdfBatchSession a, b, c;
+            PdfBatchQueue queue;
+            PdfError error = PdfError::None;
+            std::string detail;
+            return queue.offer(&a, error, detail) && queue.offer(&b, error, detail) &&
+                   !queue.offer(&c, error, detail) && error == PdfError::Backpressure;
+        }},
+        {"cancel_admission", [] {
+            const auto root = make_root();
+            if (root.empty()) return false;
+            bool ok = false;
+            {
+                PrivateQuarantine store(root);
+                const auto input = fixture("willow_text.pdf");
+                std::string token;
+                FileIdentity id;
+                FixtureScanner clean(ScanResult::Clean);
+                salix::datapacket::SteadyClock clock;
+                InspectionBroker inspection(store, clean, clock, 2000);
+                FakePdfWorker worker(FakePdfMode::Good);
+                ProvenSandboxForTest sandbox;
+                PdfBroker broker(store, inspection, worker, sandbox, clock, 2000);
+                std::atomic<bool> cancel{true};
+                ok = store.valid() && store.stage(input, token) && store.identity(token, id);
+                PdfBatchItem item{token, attest(input), id.digest};
+                PdfBatchResult batch;
+                ok = ok && !ingest_pdf_batch(broker, {item}, cancel, kPdfChunkBytes, batch) &&
+                     batch.state == PdfBatchState::Cancelled && worker.launches() == 0;
+            }
+            remove_root(root);
+            return ok;
+        }},
+        {"journal_exhaust", [] {
+            PdfBatchJournal journal(L"C:\\nanshe-missing-journal-dir");
+            PdfDocumentReceipt receipt;
+            PdfError error = PdfError::None;
+            std::string detail;
+            return !journal.append_receipt(receipt, error, detail) &&
+                   error == PdfError::ResourceExhausted;
+        }},
+        {"real_journal_restart", [] {
+            if (!pdfium_compiled() || !pdfium_runtime_opt_in()) {
+                std::cout << "HELD real_journal_restart approved PDFium not enabled\n";
+                return false;
+            }
+            const auto root = make_root();
+            if (root.empty()) return false;
+            bool ok = false;
+            {
+                PrivateQuarantine store(root);
+                const auto first = fixture("willow_text.pdf");
+                const auto second = fixture("authority_text.pdf");
+                std::string token_a, token_b;
+                FileIdentity id_a, id_b;
+                FixtureScanner clean(ScanResult::Clean);
+                salix::datapacket::SteadyClock clock;
+                InspectionBroker inspection(store, clean, clock, 2000);
+                ProcessPdfWorker worker(helper_path());
+                AppContainerSandbox sandbox;
+                PdfBroker broker(store, inspection, worker, sandbox, clock, 4000);
+                std::atomic<bool> cancel{false};
+                ok = store.valid() && store.stage(first, token_a) && store.identity(token_a, id_a) &&
+                     store.stage(second, token_b) && store.identity(token_b, id_b);
+                PdfBatchItem a{token_a, attest(first), id_a.digest};
+                PdfBatchItem b{token_b, attest(second), id_b.digest};
+                PdfBatchJournal journal(root);
+                PdfBatchSession session;
+                session.bind_journal(&journal);
+                PdfError error = PdfError::None;
+                std::string detail;
+                ok = ok && session.enqueue({a, b}, error, detail);
+                PdfBatchResult interrupted;
+                std::thread runner([&] { session.run(broker, cancel, kPdfChunkBytes, interrupted); });
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                cancel.store(true);
+                runner.join();
+                cancel.store(false);
+                PdfBatchSession resumed_session;
+                resumed_session.bind_journal(&journal);
+                ok = ok && resumed_session.enqueue({a, b}, error, detail);
+                PdfBatchResult resumed;
+                const bool resumed_ok = resumed_session.resume(broker, cancel, kPdfChunkBytes, resumed);
+                ok = ok && interrupted.completeness != PdfCompleteness::Complete && resumed_ok &&
+                     resumed.ok && resumed.completed == 2;
+                const std::string text(resumed.documents.back().text.begin(),
+                                       resumed.documents.back().text.end());
+                std::cout << "EXTRACTED real_journal_restart " << text << "\n";
+            }
+            remove_root(root);
+            return ok;
+        }},
+        {"real_journal_corrupt", [] {
+            if (!pdfium_compiled() || !pdfium_runtime_opt_in()) {
+                std::cout << "HELD real_journal_corrupt approved PDFium not enabled\n";
+                return false;
+            }
+            const auto root = make_root();
+            if (root.empty()) return false;
+            bool ok = false;
+            {
+                std::ofstream out(root + L"\\batch.npbj", std::ios::binary);
+                out << "CORRUPT\n";
+                out.close();
+                PrivateQuarantine store(root);
+                const auto input = fixture("willow_text.pdf");
+                std::string token;
+                FileIdentity id;
+                FixtureScanner clean(ScanResult::Clean);
+                salix::datapacket::SteadyClock clock;
+                InspectionBroker inspection(store, clean, clock, 2000);
+                ProcessPdfWorker worker(helper_path());
+                AppContainerSandbox sandbox;
+                PdfBroker broker(store, inspection, worker, sandbox, clock, 4000);
+                std::atomic<bool> cancel{false};
+                ok = store.valid() && store.stage(input, token) && store.identity(token, id);
+                PdfBatchJournal journal(root);
+                PdfBatchSession session;
+                session.bind_journal(&journal);
+                PdfError error = PdfError::None;
+                std::string detail;
+                PdfBatchItem item{token, attest(input), id.digest};
+                PdfBatchResult batch;
+                ok = ok && session.enqueue({item}, error, detail) &&
+                     !session.run(broker, cancel, kPdfChunkBytes, batch) &&
+                     batch.error == PdfError::JournalCorrupt && worker.launches() == 0;
+            }
+            remove_root(root);
+            return ok;
+        }},
+        {"real_queue_contention", [] {
+            if (!pdfium_compiled() || !pdfium_runtime_opt_in()) {
+                std::cout << "HELD real_queue_contention approved PDFium not enabled\n";
+                return false;
+            }
+            const auto root = make_root();
+            if (root.empty()) return false;
+            bool ok = false;
+            {
+                PrivateQuarantine store(root);
+                const auto input = fixture("willow_text.pdf");
+                std::string token;
+                FileIdentity id;
+                FixtureScanner clean(ScanResult::Clean);
+                salix::datapacket::SteadyClock clock;
+                InspectionBroker inspection(store, clean, clock, 2000);
+                ProcessPdfWorker worker(helper_path());
+                AppContainerSandbox sandbox;
+                PdfBroker broker(store, inspection, worker, sandbox, clock, 4000);
+                std::atomic<bool> cancel{false};
+                ok = store.valid() && store.stage(input, token) && store.identity(token, id);
+                PdfBatchItem item{token, attest(input), id.digest};
+                PdfBatchSession first;
+                PdfBatchSession second;
+                PdfError error = PdfError::None;
+                std::string detail;
+                ok = ok && first.enqueue({item}, error, detail) && second.enqueue({item}, error, detail);
+                PdfBatchQueue queue;
+                PdfBatchResult a;
+                PdfBatchResult b;
+                std::thread runner([&] { first.run(broker, cancel, kPdfChunkBytes, a); });
+                std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                ok = ok && queue.offer(&second, error, detail);
+                runner.join();
+                auto* next = queue.next();
+                ok = ok && a.ok && next == &second && next->run(broker, cancel, kPdfChunkBytes, b) && b.ok;
+                const std::string text(b.documents[0].text.begin(), b.documents[0].text.end());
+                std::cout << "EXTRACTED real_queue_contention " << text << "\n";
+                ok = ok && text.find("Willow PDF fixture text.") != std::string::npos;
             }
             remove_root(root);
             return ok;
