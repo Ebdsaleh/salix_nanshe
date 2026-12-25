@@ -1,5 +1,6 @@
 #ifdef _WIN32
 #include "PdfiumExtract.h"
+#include "PdfiumPackage.h"
 #include <windows.h>
 #include <cstring>
 
@@ -85,6 +86,21 @@ PdfiumExtractResult extract_pdfium_text(const std::vector<std::uint8_t>& bytes) 
     out.detail = "approved PDFium toolchain is not linked";
     return out;
 #else
+    std::string bind_detail;
+    if (!bind_pdfium_search_path(bind_detail)) {
+        out.detail = bind_detail;
+        return out;
+    }
+    const auto staged = verify_staged_pdfium_beside_module();
+    if (!staged.ok) {
+        out.detail = staged.detail;
+        return out;
+    }
+    const auto loaded = verify_loaded_pdfium();
+    if (!loaded.ok) {
+        out.detail = loaded.detail;
+        return out;
+    }
     FPDF_LIBRARY_CONFIG config{};
     config.version = 2;
     config.m_pUserFontPaths = nullptr;

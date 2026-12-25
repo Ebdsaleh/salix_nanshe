@@ -35,12 +35,13 @@ add_library(nanshe_windows_research STATIC
     PrivateQuarantine.cpp
     InspectionBroker.cpp
     PdfBroker.cpp
-    PdfiumExtract.cpp)
+    PdfiumExtract.cpp
+    PdfiumPackage.cpp)
 target_include_directories(nanshe_windows_research PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${NANSHE_ROOT}/src")
 target_compile_features(nanshe_windows_research PUBLIC cxx_std_17)
-target_link_libraries(nanshe_windows_research PUBLIC nanshe_research salix_datapacket nanshe_net bcrypt advapi32 userenv)
+target_link_libraries(nanshe_windows_research PUBLIC nanshe_research salix_datapacket nanshe_net bcrypt advapi32 userenv kernel32)
 target_compile_definitions(nanshe_windows_research PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 if(MSVC)
     target_compile_options(nanshe_windows_research PRIVATE /W4 /WX /utf-8)
@@ -185,7 +186,9 @@ set(_pdfium_closed_cases
     inprocess_cancel_retire
     hash_mismatch
     scan_hold
-    sandbox_unavailable)
+    sandbox_unavailable
+    package_missing_held
+    path_escape_token)
 if(NOT NANSHE_ENABLE_PDFIUM)
     list(APPEND _pdfium_closed_cases
         opt_in_unlinked_held
@@ -220,7 +223,14 @@ if(NANSHE_ENABLE_PDFIUM)
         real_helper_good_text
         real_broker_good_text
         real_broker_cancel
-        real_oversize)
+        real_oversize
+        real_package_hash
+        real_sdp1_handoff
+        real_process_good_text
+        real_process_timeout
+        real_js_inert
+        real_text_budget
+        real_broker_malformed)
     foreach(_case IN LISTS _pdfium_real_cases)
         add_test(NAME "nanshe.win_research.pdfium_${_case}"
                  COMMAND nanshe_windows_real_pdf_tests "${_case}")

@@ -41,4 +41,4 @@ Sandbox proof remains mandatory before `PdfBroker` launches a worker.
 
 ## Isolated extraction result
 
-On this Grok Windows host, the isolated worker extracted `Willow PDF fixture text.` from the benign text fixture through both the helper process and the quarantine/approval broker. Malformed, truncated, image-only, over-page, oversized and cancelled inputs failed closed. This is developer evidence, not production admission or ERIDU acceptance.
+On this Grok Windows host, the isolated worker extracted `Willow PDF fixture text.` from the benign text fixture through the helper process, the quarantine/approval broker and the AppContainer process worker. Derived text is handed off as a verified SDP1 PassiveText packet. The staged `pdfium.dll` hash and loaded path are checked before extraction. Malformed, truncated, image-only, over-page, oversized, over-text, JavaScript-action, cancelled and timed-out inputs failed closed. This is developer evidence, not production admission or ERIDU acceptance.

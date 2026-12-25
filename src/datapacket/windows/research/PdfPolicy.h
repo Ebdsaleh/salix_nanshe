@@ -23,6 +23,30 @@ constexpr std::uint32_t kPdfStatusOk = 0;
 constexpr std::uint32_t kPdfStatusHeld = 1;
 constexpr std::uint32_t kPdfStatusMalformed = 2;
 
+enum class PdfError {
+    None = 0,
+    Cancelled,
+    Unattested,
+    MimeRejected,
+    ReadbackFailed,
+    HeaderRejected,
+    DigestMismatch,
+    ScannerRejected,
+    ScannerHold,
+    ApprovalRequired,
+    ApprovalRefused,
+    ApprovedBytesChanged,
+    SandboxUnavailable,
+    ChallengeUnavailable,
+    RetirementUncertain,
+    Timeout,
+    WorkerFailed,
+    MalformedOutput,
+    TextRejected,
+    Sdp1Failed,
+    PackageUnverified
+};
+
 struct PdfPage {
     std::uint16_t page = 0;
     std::vector<std::uint8_t> utf8;

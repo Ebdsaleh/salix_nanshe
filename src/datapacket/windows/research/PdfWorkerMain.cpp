@@ -4,8 +4,11 @@
 // content. Text extraction only; no renderer, JS, XFA or form fill.
 #include "PdfPolicy.h"
 #include "PdfiumExtract.h"
+#include "PdfiumPackage.h"
+#include <windows.h>
 #include <fcntl.h>
 #include <io.h>
+#include <cstdlib>
 #include <iostream>
 #include <iterator>
 #include <vector>
@@ -15,6 +18,16 @@ using namespace nanshe::win_research;
 int main() {
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
+#ifdef NANSHE_PDFIUM_ENABLED
+    std::string bind_detail;
+    bind_pdfium_search_path(bind_detail);
+#endif
+    char stall[16]{};
+    const DWORD stall_n = GetEnvironmentVariableA("NANSHE_WIN_RESEARCH_PDF_STALL_MS", stall, sizeof(stall));
+    if (stall_n > 0 && stall_n < sizeof(stall)) {
+        const DWORD ms = static_cast<DWORD>(std::strtoul(stall, nullptr, 10));
+        if (ms > 0 && ms <= 30000) Sleep(ms);
+    }
     std::vector<std::uint8_t> input((std::istreambuf_iterator<char>(std::cin)),
                                     std::istreambuf_iterator<char>());
     std::array<std::uint8_t, kPdfChallengeBytes> challenge{};

@@ -27,10 +27,12 @@ struct PdfAttestation {
 
 struct PdfOutcome {
     PdfDisposition disposition = PdfDisposition::Held;
+    PdfError error = PdfError::None;
     std::string detail;
     std::vector<std::uint8_t> text;
     std::vector<std::uint8_t> sdp1;
     salix::datapacket::Digest source_digest{};
+    salix::datapacket::Digest approval_digest{};
     salix::datapacket::Digest derived_digest{};
     bool worker_retired = true;
     int launches = 0;
@@ -140,6 +142,7 @@ private:
 };
 
 const char* pdf_disposition_name(PdfDisposition disposition) noexcept;
+const char* pdf_error_name(PdfError error) noexcept;
 
 } // namespace nanshe::win_research
 #endif
