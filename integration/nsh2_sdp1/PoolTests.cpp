@@ -155,7 +155,7 @@ int main() {
         });
         CHECK_POOL(outcome == Start::Cancelled && !cancelled.valid());
         CHECK_POOL(Reservation::snapshot() == snapshot);
-        CHECK_POOL(Reservation::contention().find("\\"waiting\\":0,") != std::string::npos);
+        CHECK_POOL(Reservation::contention().find("\"waiting\":0,") != std::string::npos);
         std::cout << "PASS cancelled admission owns no lease or waiter" << std::endl;
     }
     std::cout << "PASS kernel-backed lease slots, policy roundtrip, synthetic RAM and device competition and "
