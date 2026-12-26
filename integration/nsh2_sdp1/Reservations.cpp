@@ -201,12 +201,21 @@ class Registry {
 };
 struct Transaction {
     Registry &reg;
-    explicit Transaction(Registry &r) : reg(r) {
+    explicit Transaction(Registry &r, const Startup *startup = nullptr) : reg(r) {
         for (int n = 0; n < 50; ++n) {
-            if (reg.lock(0))
+            // Do not spend the whole 100 ms contention window after a
+            // controller has cancelled or its absolute load deadline expired.
+            if (startup)
+                startup->check();
+            if (reg.lock(0)) {
+                if (startup)
+                    startup->check();
                 return;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
+        if (startup)
+            startup->check();
         throw StartupError{Start::Reservation};
     }
     ~Transaction() {
@@ -446,8 +455,9 @@ void Reservation::acquire(const ModelPolicy &p, const Startup &startup, Ledger &
                 }
             }
             const auto usage = observe(clockMs());
+            startup.check();
             {
-                Transaction guard(state->reg);
+                Transaction guard(state->reg, &startup);
                 startup.check();
                 const Id now = clockMs();
                 if (queue.slot && now >= until)

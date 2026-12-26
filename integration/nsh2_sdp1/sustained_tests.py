@@ -290,6 +290,45 @@ class Sustained(unittest.TestCase):
         self.settle(other)
         self.settle(self.start("expired"))
 
+    def test_cancelled_head_releases_queue_for_next_controller(self):
+        # Stop the first queued controller without stopping the loaded
+        # holder. The second waiter must become the sole FIFO head and
+        # receive the next grant after the holder retires.
+        holder = self.start("holder", "--pool-mib=96")
+        head = self.launch("head", "--pool-mib=96", "--pool-wait-ms=5000")
+        self.depth(1)
+        successor = self.launch("successor", "--pool-mib=96", "--pool-wait-ms=5000")
+        self.depth(2)
+        (self.root / "head" / "stop").touch()
+        stopped = self.receive(head, "load_cancelled")
+        self.assertEqual(stopped["code"], 54)
+        self.depth(1)
+        self.assertEqual(status("pool")["active"], 1)
+        self.assertFalse((self.root / "head" / (A + ".sdp")).exists())
+        self.settle(holder)
+        self.receive(successor)
+        self.assertEqual(status("pool")["active"], 1)
+        self.settle(successor)
+        self.idle()
+        self.settle(self.start("head", "--pool-mib=96"))
+        self.idle()
+
+    def test_staggered_refusal_does_not_block_existing_waiter(self):
+        holder = self.start("holder", "--pool-mib=96")
+        waiter = self.launch("waiter", "--pool-mib=96", "--pool-wait-ms=5000")
+        self.depth(1)
+        # An impossible minimum reservation is refused immediately and
+        # must not consume a queue ticket or disturb the waiting controller.
+        rejected = self.launch("impossible", "--pool-mib=64", "--pool-wait-ms=5000")
+        failure = self.receive(rejected, "ram_reservation")
+        self.assertEqual(failure["code"], 51)
+        self.depth(1)
+        self.assertEqual(status("pool")["active"], 1)
+        self.settle(holder)
+        self.receive(waiter)
+        self.settle(waiter)
+        self.idle()
+
     def test_staggered_load_crash_handoff_and_recovery(self):
         # The holder is already loaded, while two later independent model
         # processes wait for the same aggregate memory. Killing the holder
