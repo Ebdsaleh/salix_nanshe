@@ -77,24 +77,79 @@ removed/still-supported identifiers; silence is not agreement. A citation says w
 came from, not that it is true. No trained model was used to judge synthesis quality.
 
 ## Core's short result and the detail reference
-The text payload stays at most 768 bytes, and is now also sized so that question + text fits
-Core's 1024-byte input (`text_bytes` 128..768 overrides). It leads with a disagreement and
-`Not found:` lines. In process, `response.detail` ends with `detail_ref=N`:
+The text payload stays at most 768 bytes, and is sized so that question + text fits Core's
+1024-byte input (`text_bytes` 128..768 overrides). It leads with disagreements and `Not found:`
+lines and is a SUMMARY: it is not the complete evidence. For that, use `detail`.
+
+## Research detail: `nanshe.research-detail/1`
+In process only. After an `ask` in the default text format, `response.detail` ends with
+`detail_ref=N` (7 digits). No network and no model are used to retrieve.
+
 ```cpp
-req.op = "detail"; req.args = {{"ref", "N"}};        // full JSON, no new network
+req.op = "detail"; req.args = {{"ref", ref}};                 // whole stored JSON (Core M06)
+req.args = {{"ref", ref}, {"view", "records"}};                // first slice
+req.args = {{"ref", ref}, {"cursor", "6"}, {"offset", "0"}};  // continue: next_cursor, next_offset
+req.args = {{"ref", ref}, {"id", "s-26c94f1235e64433"}};      // one record
 ```
-The last 4 results are kept in memory and readable only with the same `state_dir`. A separate
-process cannot use it; ask for `format=json` there. Core does not call `detail` today.
+
+| Argument | Meaning |
+|---|---|
+| `ref` | required |
+| `session` | optional caller scope (1..64 of `A-Z a-z 0-9 . _ -`); give the SAME value to `ask` and `detail` |
+| `cursor`, `offset` | record index, and byte offset into that record's excerpt |
+| `id` | one record by evidence id |
+| `max_bytes` | bound on the whole payload. JSON 1024..8192 (default 4096); text 512..768 |
+| `format` | `json` (default) or `text` (plain lines that fit the 768-byte literal seam) |
+| `view` | `records` or `full`. Default: `full` for a bare `ref`, `records` once any slicing argument is given |
+
+Payload: `contract, state, ref, request_id, expires_in_ms, total_records, cursor, next_cursor
+(null at the end), next_offset, complete, untrusted, synthetic, records[]`.
+
+Records, in this order so that a small budget sees problems first:
+
+| `type` | fields |
+|---|---|
+| `summary` | counts, `incomplete[]`, `basis` |
+| `conflict` | `topic`, `sides[{value, claim, n}]` |
+| `unknown` | `need`: a part of the question that nothing retrieved covers |
+| `claim` | `status` (`supported`/`conflicting`), `needs[]`, `source` (id), `n`, `text` (quotation) |
+| `source` | `n, title, url, retrieved, sha256` (null if missing), `injection_warning, page_truncated, excerpt_clipped, excerpt` (+ `excerpt_offset, excerpt_total, excerpt_next`) |
+| `query`, `failure` | what was searched; what could not be read |
+| `omitted` | a record too large for `max_bytes`; ask again with more |
+
+**Citation mapping.** `n` is the `[n]` in the short text. `claim.source` names a `source.id`.
+Ids are hashes of address and content digest (sources), plus the quotation (claims), so the same
+material gets the same id in a later request. A `ref` counts up from a random start and is not
+reused within a process. It is a handle, not a secret: scope (`state_dir`, `session`) is the limit.
+
+`supported` means a fetched source says it. It does NOT mean it is true: claims are quotations
+chosen by keyword rules. Simple (single-question) results have sources but no claims.
+
+**Evidence states** (`state`): `ok`, `partial` (see `incomplete`), `no-evidence`, `cancelled`,
+`refused-offline`, `error`. **Retrieval refusals** (status `held`, no records): `expired`,
+`unknown-ref` (also for another scope's reference), `unknown-id`, `invalid-request`,
+`cancelled-retrieval`. A disabled extension is refused by the registry with an empty payload.
+
+**Lifetime.** 10 minutes (`set_evidence_ttl_ms`, host only, at most 1 hour), at most 4 results
+per process, oldest evicted first and reported `expired`. Memory only; gone at exit, after
+which old references are `unknown-ref`.
+
+**Cancellation.** `ScopedStopCheck` and the registration's cancel flag are polled before each
+record; a cancelled retrieval returns no records.
+
+Demonstration: `nanshe-research-detail-demo --demo` (build tree, `tests/`; SYNTHETIC pages).
 
 ## What Core does today
 `integration/nsh2_sdp1` registers `live_runner()` and calls `ask` with `question`, `online=1`
-and a 12 s deadline. It selects research only for words such as latest, current, web or news,
+and a 12 s deadline. Since M06, "Research in detail: ..." and some "Compare ..." questions also call
+bare `detail` and append the full JSON. It selects research only for words such as latest, current, web or news,
 so "Compare SDL2 and SDL3" alone stays in chat; "Compare the latest SDL2 and SDL3" researches.
 
 ## What a fuller host does
 1. Route: decide itself, or `route` for explicit current/latest/web questions.
 2. `ask` with the USER's message and the user's authorisation.
-3. On `ok`: fetch `detail`, run `synthesis.prompt` in its own inference with no tools; buffer it.
+3. On `ok`: page through `detail`, build the input from its records (or use
+   `synthesis.prompt` from the full form) in its own inference with no tools; buffer it.
 4. `check` the reply. If citations are invalid, show the evidence instead.
 5. Keep excerpts out of trusted history.
 

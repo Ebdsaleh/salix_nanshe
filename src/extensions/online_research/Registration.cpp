@@ -33,30 +33,6 @@ Response run(const Request& request, const Runner& runner, const std::atomic<boo
     return work.get();
 }
 
-// The last few full results, so an in-process host can fetch detail without searching again.
-// Bounded, memory only, and readable only with the same state directory.
-struct Stored { unsigned long ref; std::string state_dir, json; int exit_code; };
-class Details {
-public:
-    unsigned long put(const std::string& state_dir, const Response& r) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (items_.size() == 4) items_.pop_front();
-        items_.push_back({++next_, state_dir, r.json, r.exit_code});
-        return next_;
-    }
-    bool get(const std::string& state_dir, const std::string& ref, Response& out) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (const auto& s : items_)
-            if (std::to_string(s.ref) == ref && s.state_dir == state_dir) { out = {s.exit_code, s.json, {}}; return true; }
-        return false;
-    }
-private:
-    std::mutex mutex_;
-    std::deque<Stored> items_;
-    unsigned long next_ = 0;
-};
-Details& details() { static Details d; return d; }
-
 extensions::ExtensionResponse to_extension(const Response& r, const std::string& status, const std::string& detail) {
     extensions::ExtensionResponse out;
     out.id = kId;
@@ -97,7 +73,9 @@ bool parse_typed(const extensions::ExtensionRequest& in, Request& out, std::stri
             if (value == "1") args.push_back("--allow-online");
             else if (value != "0") { why = "online is 0 or 1"; return false; }
         }
-        else if (key == "provider" || key == "lang" || key == "sources" || key == "mode" || key == "ref") { args.push_back("--" + key); args.push_back(value); }
+        else if (key == "provider" || key == "lang" || key == "sources" || key == "mode" || key == "ref" || key == "session" ||
+                 key == "id" || key == "cursor" || key == "offset" || key == "view") { args.push_back("--" + key); args.push_back(value); }
+        else if (key == "max_bytes") { args.push_back("--max-bytes"); args.push_back(value); }
         else if (key == "text_bytes") { args.push_back("--text-bytes"); args.push_back(value); }
         else if (key == "prompt_bytes") { args.push_back("--prompt-bytes"); args.push_back(value); }
         else if (key == "deadline_ms") { args.push_back("--deadline-ms"); args.push_back(value); }
@@ -123,12 +101,33 @@ bool register_online_research(Runner runner, const std::atomic<bool>* cancel, re
             Request typed;
             std::string why;
             if (!parse_typed(request, typed, why)) return to_extension(invalid_request(why), "error", why);
+            const std::string scope = request.state_dir + "\n" + typed.session;
             if (typed.op == Operation::Detail) {
-                Response stored;
-                if (!details().get(request.state_dir, typed.ref, stored))
-                    return to_extension(registry_result(2, "held", "no such stored result"), "held", "no such stored result");
-                const char* kept = stored.exit_code == 0 ? "ok" : (stored.exit_code == 2 ? "held" : "error");
-                return to_extension(stored, kept, "stored result");
+                const auto format = request.args.find("format");
+                typed.detail.text = format != request.args.end() && format->second == "text";
+                const auto stop = [cancel]() { return (cancel && cancel->load()) || (t_stop_check && t_stop_check()); };
+                auto reply = [](const DetailResult& d) {
+                    auto out = to_extension({d.ok ? 0 : 2, {}, {}, {}}, d.ok ? "ok" : "held", "research detail: " + d.state);
+                    out.payload = d.payload;
+                    return out;
+                };
+                StoredResult stored;
+                const Lookup found = find_evidence(scope, typed.ref, stored);
+                if (found != Lookup::Found)
+                    return reply(detail_refusal(found == Lookup::Expired ? "expired" : "unknown-ref", typed.ref, typed.detail.text));
+                if (stop()) return reply(detail_refusal("cancelled-retrieval", typed.ref, typed.detail.text));
+                // A bare `detail ref=N` returns the whole stored result, as it did before; any
+                // slicing argument (or view=records) selects nanshe.research-detail/1.
+                bool records = false;
+                for (const char* key : {"cursor", "offset", "id", "max_bytes", "format"}) records = records || request.args.count(key);
+                const auto view = request.args.find("view");
+                if (view != request.args.end()) records = view->second == "records";
+                if (!records) {
+                    const char* kept = stored.exit_code == 0 ? "ok" : (stored.exit_code == 2 ? "held" : "error");
+                    return to_extension({stored.exit_code, stored.json, {}, {}}, kept, "stored result");
+                }
+                return reply(render_detail(stored.evidence ? *stored.evidence : Evidence{}, typed.ref, typed.detail,
+                                           stored.expires_in_ms, stop));
             }
             const Response r = run(typed, runner, cancel, progress);
             const char* status = r.exit_code == 0 ? "ok" : (r.exit_code == 2 ? "held" : "error");
@@ -136,7 +135,7 @@ bool register_online_research(Runner runner, const std::atomic<bool>* cancel, re
             const auto format = request.args.find("format");
             if (typed.op == Operation::Research && (format == request.args.end() || format->second == "text")) {
                 out.payload = r.text;
-                const std::string ref = "detail_ref=" + std::to_string(details().put(request.state_dir, r));
+                const std::string ref = "detail_ref=" + keep_evidence(scope, {r.evidence, r.json, r.exit_code, 0});
                 out.detail = (r.exit_code == 0 ? "cited excerpts; " : "no evidence; ") + ref;
                 if (r.exit_code == 0 && r.text.empty()) {   // nothing fits beside this question
                     out.ok = false;
@@ -158,7 +157,7 @@ int run_process(int argc, char** argv, Runner runner) {
     std::signal(SIGPIPE, SIG_IGN);
 #endif
     if (argc < 4 || std::string(argv[1]) != "--state" || !*argv[2])
-        return emit(invalid_request("usage: --state DIR -- enable|disable|describe|route|research|check"));
+        return emit(invalid_request("usage: --state DIR -- enable|disable|describe|route|research|check|detail"));
     const std::string state = argv[2];
     std::vector<std::string> args(argv + 3, argv + argc);
     if (!args.empty() && args[0] == "--") args.erase(args.begin());

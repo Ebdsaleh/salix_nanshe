@@ -37,6 +37,7 @@ struct Citation {
     unsigned number = 0;
     std::string title, url, fetched_utc, digest_hex, passage;
     bool injection_warning = false;
+    bool truncated = false, excerpt_clipped = false;   // page cut at the read limit; passage cut
 };
 struct ModelReply {
     bool ok = false, cancelled = false;

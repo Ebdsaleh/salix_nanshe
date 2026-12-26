@@ -413,7 +413,9 @@ AutoResult run_auto_research(ResearchSession& session, const std::string& questi
             c.fetched_utc = s.fetched_utc;
             c.digest_hex = s.digest_hex;
             c.injection_warning = s.injection_warning;
+            c.truncated = s.truncated;
             c.passage = evidence_passage(s.text, question, 1100);
+            c.excerpt_clipped = s.text.size() > c.passage.size();
             if (c.passage.empty()) continue;
             note("source [" + std::to_string(n) + "] " + c.title + " - " + c.url);
             if (c.injection_warning) note("  warning: that page contains instruction-like text; it is treated as data only");

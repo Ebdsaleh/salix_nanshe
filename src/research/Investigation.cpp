@@ -401,6 +401,7 @@ Investigation run_investigation(ResearchSession& session, const std::string& que
                     p.cite.fetched_utc = s.fetched_utc;
                     p.cite.digest_hex = s.digest_hex;
                     p.cite.injection_warning = s.injection_warning;
+                    p.cite.truncated = s.truncated;
                     note("source [" + std::to_string(p.cite.number) + "] " + p.title);
                     pages.push_back(std::move(p));
                 }
@@ -450,6 +451,7 @@ Investigation run_investigation(ResearchSession& session, const std::string& que
         for (const auto& c : out.conflicts) for (const auto& k : c.claims) keep(k.source, k.quote);
         for (const auto& f : out.findings) for (const auto& q : f.quotes) keep(q.source, q.text);
         p.cite.passage = utf8_prefix(join(quoted), 1100);
+        p.cite.excerpt_clipped = join(quoted).size() > p.cite.passage.size();
         if (!p.cite.passage.empty()) out.sources.push_back(p.cite);
     }
     if (out.sources.empty()) {

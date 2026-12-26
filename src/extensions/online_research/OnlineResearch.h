@@ -3,6 +3,7 @@
 // for nanshe.extensions/1 (see Registration.h). Payload: one line of JSON. It owns no
 // inference and no routing authority. Online access is per invocation and OFF unless the
 // caller passes online=1 (--allow-online). Retrieved text is untrusted data.
+#include <extensions/online_research/Evidence.h>
 #include <research/Investigation.h>
 #include <atomic>
 #include <cstdint>
@@ -35,6 +36,8 @@ struct Request {
     Mode mode = Mode::Auto;                  // auto: multi-source only for composite questions
     std::size_t text_bytes = 0;              // 0: sized so that question + text fits Core's input
     std::string ref;                         // detail: reference of an earlier result
+    std::string session;                     // optional caller scope; detail must repeat it
+    DetailQuery detail;                      // detail: which slice
     std::string provider = "wikipedia", lang = "en";
     std::size_t prompt_bytes = 1024;         // ceiling for synthesis.prompt, 512..4096
     std::uint32_t deadline_ms = kDefaultDeadlineMs;
@@ -49,6 +52,7 @@ struct Response {
     int exit_code = 1;
     std::string json{};                      // one line, no trailing newline
     std::string text{};                      // ok research only: excerpts + URLs, <= kMaxTextBytes
+    std::shared_ptr<const Evidence> evidence{};   // research only: what detail retrieves
 };
 // `session` supplies the DataPacket lane; `online` must reflect whether its gate is open.
 Response handle(const Request& request, research::ResearchSession& session,
@@ -61,6 +65,8 @@ Response registry_result(int exit_code, const std::string& status, const std::st
 std::string synthesis_prompt(const std::string& question, const std::vector<research::Citation>& sources,
                              std::size_t max_bytes, std::vector<unsigned>& allowed);
 std::string json_string(const std::string& text);
+// Spaces control bytes and "<x" so quoted web text cannot form model control sequences.
+std::string inert_text(const std::string& text);
 std::size_t text_budget(const Request& request);
 // The multi-source form of compact_text: disagreements and gaps first, then quoted sources.
 std::string compact_text(const research::Investigation& investigation, std::size_t max_bytes);
