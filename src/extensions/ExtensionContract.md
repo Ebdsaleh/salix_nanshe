@@ -1,0 +1,128 @@
+# nanshe.extensions/1 contract
+
+This is the frozen M01 registry contract plus the M02 Core-facing callable adapter. It is not a new wire protocol and does not replace `nanshe.resident-client/1`.
+
+## Registry
+
+Trusted built-in identifiers:
+
+| id | Owner | Default enabled | Availability |
+|---|---|---|---|
+| `pdf_workspace` | Grok | yes | available only when PDFium is compiled and `NANSHE_WIN_RESEARCH_PDF_EXTRACT=1` |
+| `local_notes` | Grok | yes | always available |
+| `online_research` | Claudia, after registration | no | unavailable until Claudia registers a handler |
+
+Unknown identifiers return `status=error` and `detail=unknown extension`.
+
+## Persistent enabled state
+
+State directory is caller-supplied. The adapter reads and writes `extensions.txt`:
+
+```
+NSEXT1
+pdf_workspace 1
+local_notes 1
+online_research 0
+```
+
+`1` means enabled, `0` means disabled. Missing file means the defaults above. Enable/disable persist immediately and do not load or restart an inference model. One writer at a time. Concurrent writers are not coordinated.
+
+`status` also writes `extensions.status` in the same directory.
+
+## Status surface for future VCCC switches
+
+```
+nanshe.extensions/1
+id=pdf_workspace available=yes enabled=yes availability=available
+id=local_notes available=yes enabled=yes availability=available
+id=online_research available=no enabled=no availability=unregistered
+```
+
+VCCC can treat `enabled` as the ON/OFF boolean and `available` as whether the switch is usable.
+
+## Request
+
+C++: `nanshe::extensions::ExtensionRequest`
+
+```
+contract = nanshe.extensions/1
+id       = local_notes
+op       = add | list | search | <extension-defined>
+state_dir = <directory>
+args     = key/value map
+```
+
+`local_notes` arguments:
+
+- `add`: `workspace`, `text`
+- `list`: `workspace`
+- `search`: `workspace`, `query`
+
+`pdf_workspace` arguments are the existing B11 operator tokens, passed as `argv0`, `argv1`, ... or as `op` plus remaining args.
+
+`online_research` arguments are defined by Claudia after registration. Suggested keys: `question`, `online` (`0`/`1`), `workspace`.
+
+CLI equivalent:
+
+```
+nanshe_extension_adapter invoke --state <dir> --id local_notes --op add --workspace <dir> --text "Willow research note"
+```
+
+## Response
+
+C++: `nanshe::extensions::ExtensionResponse`
+
+```
+nanshe.extensions/1
+ok=yes|no
+status=ok|refused|held|error
+id=<id>
+detail=<text>
+exit_code=<n>
+payload:
+<extension output>
+```
+
+| Condition | status | exit_code |
+|---|---|---|
+| success | `ok` | 0 |
+| disabled | `refused` | 2 |
+| unavailable or unregistered | `held` | 2 |
+| unknown id, bad request, persist failure | `error` | 1 |
+| extension-defined no-match | `held` or `error` | 2 or 1 |
+
+Disabled invocation is refused before the extension runs. Enablement does not load a model.
+
+## Core callable bridge
+
+Include `src/extensions/ExtensionApi.h` and compile `src/extensions/ExtensionApi.cpp`.
+
+```
+list_extensions(state_dir)
+inspect_extension(state_dir, id, out)
+set_extension_enabled(state_dir, id, enabled)
+invoke_extension(request)
+status_text(state_dir)
+```
+
+OpenAI Core can call these from the resident request path. No NSH2 or SDP1 change is required.
+
+## Claudia registration seam
+
+```
+ExtensionRecord descriptor;
+descriptor.id = "online_research";
+descriptor.name = "Online research";
+descriptor.description = "Automatic search, read and cited answer.";
+register_extension(descriptor, available_fn, invoke_fn);
+```
+
+`available_fn` returns false while online research is offline or otherwise held. `invoke_fn` receives the typed request and returns an `ExtensionResponse`. Retrieved text remains untrusted. The existing `nanshe-research` CLI stays in place. Grok does not rewrite the research controller.
+
+## Concurrency and holds
+
+- Single-writer state directory
+- No network listener
+- No downloaded plugins
+- Production PDF intake remains HELD
+- `NANSHE_ENABLE_PDFIUM` remains OFF by default

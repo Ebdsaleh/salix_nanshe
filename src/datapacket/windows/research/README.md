@@ -84,6 +84,17 @@ nanshe_windows_extension_host enable --state %TEMP%\nanshe-ext-m01 --id local_no
 nanshe_windows_extension_host status --state %TEMP%\nanshe-ext-m01
 ```
 
+## M02 Core-facing extension adapter
+
+`nanshe.extensions/1` is documented in `src/extensions/ExtensionContract.md`. `nanshe_extension_adapter` is the callable Core bridge over the M01 registry. It does not replace the M01 host. OpenAI Core can include `src/extensions/ExtensionApi.h`. Claudia can register `online_research` through `register_extension`. Production PDF intake remains HELD.
+
+```bat
+nanshe_extension_adapter demo --state %TEMP%\nanshe-ext-m02 --workspace %TEMP%\nanshe-ext-m02-notes
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m02 --id local_notes --op add --workspace %TEMP%\nanshe-ext-m02-notes --text "Willow research note"
+nanshe_extension_adapter disable --state %TEMP%\nanshe-ext-m02 --id local_notes
+nanshe_extension_adapter status --state %TEMP%\nanshe-ext-m02
+```
+
 ## PDFium real worker (opt-in)
 
 `PdfiumExtract` is the real text adapter. It stays unlinked unless `NANSHE_ENABLE_PDFIUM=ON` and `NANSHE_PDFIUM_ROOT` points at the verified isolated pin. Runtime extraction also requires `NANSHE_WIN_RESEARCH_PDF_EXTRACT=1`. Default builds fail closed. Isolated test-only linking against the verified Windows x64 PDFium DLL is authorised. Production PDF intake stays off. See `PdfiumDependency.md`.

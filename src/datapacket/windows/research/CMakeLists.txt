@@ -231,6 +231,48 @@ add_test(NAME "nanshe.win_research.pdfium_operator_help"
 add_test(NAME "nanshe.win_research.pdfium_operator_held"
          COMMAND nanshe_windows_pdf_operator_tests operator_held)
 
+add_library(nanshe_extensions STATIC
+    "${NANSHE_ROOT}/src/extensions/ExtensionApi.cpp")
+target_include_directories(nanshe_extensions PUBLIC
+    "${NANSHE_ROOT}/src"
+    "${NANSHE_ROOT}/src/extensions")
+target_compile_features(nanshe_extensions PUBLIC cxx_std_17)
+target_link_libraries(nanshe_extensions PUBLIC nanshe_windows_research)
+if(MSVC)
+    target_compile_options(nanshe_extensions PRIVATE /W4 /WX /utf-8)
+    target_compile_definitions(nanshe_extensions PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+endif()
+
+add_executable(nanshe_extension_adapter
+    "${NANSHE_ROOT}/src/extensions/ExtensionAdapterMain.cpp")
+target_link_libraries(nanshe_extension_adapter PRIVATE nanshe_extensions)
+add_dependencies(nanshe_extension_adapter nanshe_windows_pdf_worker)
+if(MSVC)
+    target_compile_options(nanshe_extension_adapter PRIVATE /W4 /WX /utf-8)
+    target_compile_definitions(nanshe_extension_adapter PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+endif()
+
+add_executable(nanshe_extension_adapter_tests
+    "${NANSHE_ROOT}/src/extensions/ExtensionAdapterTests.cpp")
+target_link_libraries(nanshe_extension_adapter_tests PRIVATE nanshe_extensions)
+if(MSVC)
+    target_compile_options(nanshe_extension_adapter_tests PRIVATE /W4 /WX /utf-8)
+    target_compile_definitions(nanshe_extension_adapter_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+endif()
+
+set(_adapter_cases
+    adapter_help
+    adapter_notes
+    adapter_disable_refuse
+    adapter_status
+    adapter_research_unregistered
+    adapter_research_register
+    adapter_demo)
+foreach(_case IN LISTS _adapter_cases)
+    add_test(NAME "nanshe.win_research.pdfium_${_case}"
+             COMMAND nanshe_extension_adapter_tests "${_case}")
+endforeach()
+
 add_executable(nanshe_windows_extension_host ExtensionHostMain.cpp)
 target_include_directories(nanshe_windows_extension_host PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
