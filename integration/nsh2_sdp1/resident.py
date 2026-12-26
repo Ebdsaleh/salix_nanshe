@@ -178,7 +178,10 @@ class Session:
 
     def command(self, op):
         if op == b"N":
-            data = op + bytes([32 | getattr(self, "permissions", 0)])
+            mask = getattr(self, "permissions", 0)
+            data = op + bytes([32 | (mask & 31)])
+            if mask >> 5:
+                data += bytes([mask >> 5])
             if self.port:
                 self.port.io(b"M", data=data)
             else:

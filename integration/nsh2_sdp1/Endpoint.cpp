@@ -383,12 +383,14 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
         if (command == Bytes{'Q'})
             break;
         require(turn.reservation.valid() && (command == Bytes{'N'} ||
-                (command.size() == 2 && command[0] == 'N' && command[1] >= 16 && command[1] < 64 &&
+                ((command.size() == 2 || (command.size() == 3 && command[2] > 0 &&
+                  command[2] <= 15 && (command[1] & 48) == 48)) && command[0] == 'N' && command[1] >= 16 && command[1] < 64 &&
                  (command[1] == 32 || (command[1] & 16)))));
-        turn.permissions = command.size() == 2 ? command[1] & 31u : 0;
+        turn.permissions = command.size() >= 2 ? command[1] & 31u : 0;
+        if (command.size() == 3) turn.permissions |= unsigned(command[2]) << 5;
         unsigned sequence = 0;
         std::string summary;
-        if (command.size() == 2 && (command[1] & 32)) {
+        if (command.size() >= 2 && (command[1] & 32)) {
             turn.diagnostic = [&](const std::string &row) {
                 const auto line = std::to_string(++sequence) + " " + row;
                 if (sequence > 40 || summary.size() + line.size() + 1 > 4096) return;
@@ -503,13 +505,7 @@ int launch(int argc, char **argv) {
         require(mask >= 16 && mask < 32);
         const std::string prompt(data + 1, count - 1);
         require(literal(prompt));
-        switch (plan(mask, prompt)) {
-        case Route::Chat: std::puts("chat"); break;
-        case Route::Research: std::puts("research"); break;
-        case Route::Inspect: std::puts("inspect"); break;
-        case Route::List: std::puts("list"); break;
-        case Route::Search: std::puts("search"); break;
-        }
+        std::puts(routeName(plan(mask, prompt)));
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--describe-resident-research") {

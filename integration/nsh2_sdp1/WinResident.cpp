@@ -116,7 +116,7 @@ API_FN resident_io(Operator *op, char action, unsigned char *data, unsigned size
         case 'M':
         case 'N': {
             NSH_LOCAL_CHECK(!op->turn);
-            NSH_LOCAL_CHECK(action == 'N' || (size == 2 && data[0] == 'N'));
+            NSH_LOCAL_CHECK(action == 'N' || ((size == 2 || size == 3) && data[0] == 'N'));
             control.raw(action == 'N' ? Bytes{'N'} : Bytes(data, data + size), limit);
             auto b = control.message(limit, 32);
             op->turn = std::make_unique<Link>(control.copyPeer(), std::string(b.begin(), b.end()),

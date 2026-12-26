@@ -443,17 +443,21 @@ class Bridge:
         permissions = 0
         if "settings" in msg:
             flags = ("local_notes", "online_research", "online", "fallback")
+            workspace = ("local_files", "project_context", "git_workspace", "build_evidence")
             policy = msg["settings"]
-            if (type(policy) is not dict or set(policy) != set(flags)
-                    or any(type(policy[k]) is not bool for k in flags)):
+            if (type(policy) is not dict or not set(flags) <= set(policy) <= set(flags + workspace)
+                    or any(type(policy[k]) is not bool for k in policy)):
                 return self.reject("settings")
             permissions = 16 + sum(1 << i for i, k in enumerate(flags) if policy[k])
+            permissions |= sum(32 << i for i, k in enumerate(workspace) if policy.get(k))
         if self.catalog:
             try:
                 operation = self.catalog.operation(self.args.endpoint, text, permissions)
             except ERRORS:
                 return self.reject("plan_unavailable")
-            if ((operation in ("list", "search") and not permissions & 1) or
+            need = {"read":32, "overview":64, "lookup":64, "status":128, "log":128,
+                    "summary":256, "failures":256}.get(operation)
+            if ((need and not permissions & need) or (operation in ("list", "search") and not permissions & 1) or
                     (operation == "research" and permissions & 6 != 6)):
                 return self.reject("operation_disabled")
             selection = msg.get("selection", {"role": self.catalog.routes.get(operation, "answer")})

@@ -215,8 +215,7 @@ class Engine final : public IEngine, public ITypedEngine {
         turn.report("route");
         auto extension = [&](Route selected) {
             const auto started = SteadyMonoClock{}.now_ms();
-            turn.report(selected == Route::Research ? "research" :
-                        selected == Route::List ? "list" : "search");
+            turn.report(routeName(selected));
             auto text = dispatchRoute(turn, selected, std::string(prompt), *opts.cancel);
             turn.report("result " + std::to_string(text.size()) + " " +
                         std::to_string(SteadyMonoClock{}.now_ms() - started) + " " +

@@ -164,3 +164,60 @@ With settings present the bridge runs the same pure Core planner in a short-live
 Catalog size is bounded to 16 KiB and two to eight local entries. Availability is preflight eligibility, not proof of a load. The per-entry RAM hint and file size must fit the configured pool. The engine checks actual GGUF metadata, host capacity and reservations. One model slot, one active turn, up to 16 launch attempts per bridge lifetime including recovery and 16 submitted inference turns per service session. Same-ID requests reuse the worker. A change positively retires the previous process, then opens the next with the last confirmed conversation pin. No simultaneous inference. A failed switch leaves the slot empty. Another valid submit can refill it. Unconfirmed retirement holds the bridge.
 
 Status includes a redacted catalog, resident and loading IDs, attempts, confirmed loads, reuses, process retirements and generation. The per-worker terminal load_serial and unloads remain local to the child. Use catalog counters across transitions. Before negotiation a loading event issues a scoped load ticket. Cancel with the existing cancel shape and that request/ticket. transition_cancelled or transition_failed ends the pre-inference request without a receipt or committed turn. After loaded, wait for accepted and use its distinct worker ticket for NSH2 cancellation. Load tickets cannot stop inference. Status and diag retain historical per-model attribution, role, planned operation, generation and admission decision. Token counts use each selected model's own vocabulary. Combined counts are arithmetic only and do not imply equivalent compute. Transition-only attempts have no inference record. The Windows private DLL must match this launcher. Windows runtime qualification is pending.
+
+## Core M05 | Workspace turns
+
+The same local resident-client/1 submit accepts four additional boolean settings.
+Absent workspace flags are false. Keep all four original flags. An operator must
+also explicitly enable each used ID in the private extensions/extensions.txt
+(NSEXT1 followed by one ID and 0 or 1 per line, including local_notes and
+online_research). Put one canonical absolute path to a trusted local project in
+extensions/workspace.txt beside it. Keep this private state outside the project.
+Only authorise projects suitable for disclosure to the local model and conversation
+journal. Do not point at an untrusted writable checkout or secrets. No client root,
+command, executable, revision or shell expression is accepted.
+
+Example submit after ready, replacing SESSION with the negotiated session ID
+
+    {"session":"SESSION","op":"submit","request":1,"text":"Find symbol OrchardCount","settings":{"local_notes":false,"online_research":false,"online":false,"fallback":false,"project_context":true}}
+
+Add routes to the existing models/1 catalog as needed, for example
+`"routes":{"lookup":"analysis","overview":"analysis","read":"analysis","status":"analysis","log":"analysis","summary":"analysis","failures":"analysis","research":"answer"}`.
+Use one operation per submit. Commands below are case-insensitive, retaining argument case.
+
+| Message | Setting | Plan and registered operation |
+|---|---|---|
+| Inspect project | project_context | overview |
+| Find symbol OrchardCount | project_context | lookup (text match) |
+| Read file README.md | local_files | read (first 20 lines) |
+| Show Git status | git_workspace | status |
+| Show recent commits | git_workspace | log |
+| Show build summary | build_evidence | summary |
+| Show test failures | build_evidence | failures |
+
+The model receives quoted untrusted evidence. Final delivery includes a tagged
+excerpt (workspace payload up to 640 bytes, explicit clipping marker). Only the
+original user message selects a function. Neither generated output nor evidence
+can dispatch another operation. Research retains its independent 768-byte limit.
+Use request, correlation, ticket and receipt as before. diag shows the plan,
+extension result, bytes and elapsed time separately from answer model calls.
+A rejected preflight has no ticket. Worker refusal has no committed turn.
+
+Use matching endpoint, bridge and Windows DLL. Workspace flags use an optional
+third private control byte only. Public NSH2 and SDP1 remain unchanged.
+Git requires a plain local .git directory and simple core or remote/branch
+configuration. Linked worktrees, custom filters, includes and other configuration
+are refused. The Linux integration build supplies the registry's missing run_git
+primitive at configure time, guarded by exact stub match. It needs GNU libc
+with posix_spawn_file_actions_addclosefrom_np and /usr/bin/git. No shell, writes,
+remote operations, user-selected arguments or builds. Windows uses the existing
+adapter. The demo creates its own temporary repository and fixture commits.
+
+From the product root, for the Linux offline CPU demonstration including scripted research
+
+    cmake -S integration/nsh2_sdp1 -B build/chat -G Ninja -DCMAKE_BUILD_TYPE=Debug -DGGML_NATIVE=OFF -DNANSHE_ENABLE_LLAMA=ON -DNANSHE_ENABLE_NET=ON -DNANSHE_CUDA_BUILD=OFF -DNANSHE_ENABLE_PDFIUM=OFF -DCORE_ROUTE_FIXTURE=ON
+    cmake --build build/chat --parallel 5
+    python3 -B integration/nsh2_sdp1/workspace_demo.py build/chat/nanshe-packet
+
+Never use CORE_ROUTE_FIXTURE for live results. Without it the demo omits the web
+turn. Synthetic weights exercise inference and attribution only.
