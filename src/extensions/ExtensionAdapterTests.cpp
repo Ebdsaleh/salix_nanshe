@@ -71,7 +71,8 @@ int main(int argc, char** argv) {
         return text.find("nanshe.extensions/1") == 0 &&
                        text.find("id=local_notes") != std::string::npos &&
                        text.find("id=online_research") != std::string::npos &&
-                       text.find("id=local_files") != std::string::npos
+                       text.find("id=local_files") != std::string::npos &&
+                       text.find("id=project_context") != std::string::npos
                    ? 0
                    : 1;
     }
@@ -185,6 +186,77 @@ int main(int argc, char** argv) {
         const auto workspace = (fs::path(state) / "work").string();
         fs::create_directories(workspace);
         char* args[] = {const_cast<char*>("nanshe_extension_adapter"), const_cast<char*>("files-demo"),
+                        const_cast<char*>("--state"), const_cast<char*>(state.c_str()),
+                        const_cast<char*>("--workspace"), const_cast<char*>(workspace.c_str())};
+        const int rc = run_extension_adapter(6, args);
+        fs::remove_all(state);
+        return rc == 0 ? 0 : 1;
+    }
+    if (name == "adapter_context_overview" || name == "adapter_context_lookup" || name == "adapter_context_unknown" ||
+        name == "adapter_context_escape" || name == "adapter_context_disable") {
+        const auto state = make_root();
+        const auto workspace = (fs::path(state) / "work").string();
+        fs::create_directories(fs::path(workspace) / "src");
+        fs::create_directories(fs::path(workspace) / "docs");
+        {
+            std::ofstream cmake(fs::path(workspace) / "CMakeLists.txt");
+            cmake << "project(WillowFixture)\n";
+            std::ofstream readme(fs::path(workspace) / "README.md");
+            readme << "WillowInspect is documented here.\n";
+            std::ofstream widget(fs::path(workspace) / "src" / "widget.cpp");
+            widget << "int WillowInspect() { return 1; }\n";
+            std::ofstream util(fs::path(workspace) / "src" / "util.cpp");
+            util << "int UseWidget() { return WillowInspect(); }\n";
+            std::ofstream docs(fs::path(workspace) / "docs" / "README.md");
+            docs << "WillowInspect appears in documentation.\n";
+        }
+        ExtensionRequest request;
+        request.id = kProjectContext;
+        request.state_dir = state;
+        request.args["root"] = workspace;
+        int rc = 1;
+        if (name == "adapter_context_overview") {
+            request.op = "overview";
+            const auto viewed = invoke_extension(request);
+            rc = viewed.ok && viewed.payload.find("MANIFEST path=CMakeLists.txt") != std::string::npos &&
+                         viewed.payload.find("SOURCE path=src/widget.cpp") != std::string::npos
+                     ? 0
+                     : 1;
+        } else if (name == "adapter_context_lookup") {
+            request.op = "lookup";
+            request.args["query"] = "WillowInspect";
+            const auto found = invoke_extension(request);
+            rc = found.ok && found.payload.find("EXCERPT path=src/widget.cpp") != std::string::npos &&
+                         found.payload.find("EXCERPT path=src/util.cpp") != std::string::npos &&
+                         found.payload.find("LINE ") != std::string::npos
+                     ? 0
+                     : 1;
+        } else if (name == "adapter_context_unknown") {
+            request.op = "lookup";
+            request.args["query"] = "NoSuchSymbolXYZ";
+            const auto missing = invoke_extension(request);
+            rc = !missing.ok && missing.status == "held" ? 0 : 1;
+        } else if (name == "adapter_context_escape") {
+            request.op = "overview";
+            request.args["path"] = "../outside";
+            const auto rejected = invoke_extension(request);
+            rc = !rejected.ok && rejected.detail.find("outside") != std::string::npos ? 0 : 1;
+        } else {
+            request.op = "overview";
+            const auto disabled = set_extension_enabled(state, kProjectContext, false);
+            const auto refused = invoke_extension(request);
+            const auto enabled = set_extension_enabled(state, kProjectContext, true);
+            const auto again = invoke_extension(request);
+            rc = disabled.ok && refused.status == "refused" && enabled.ok && again.ok ? 0 : 1;
+        }
+        fs::remove_all(state);
+        return rc;
+    }
+    if (name == "adapter_context_demo") {
+        const auto state = make_root();
+        const auto workspace = (fs::path(state) / "work").string();
+        fs::create_directories(workspace);
+        char* args[] = {const_cast<char*>("nanshe_extension_adapter"), const_cast<char*>("context-demo"),
                         const_cast<char*>("--state"), const_cast<char*>(state.c_str()),
                         const_cast<char*>("--workspace"), const_cast<char*>(workspace.c_str())};
         const int rc = run_extension_adapter(6, args);

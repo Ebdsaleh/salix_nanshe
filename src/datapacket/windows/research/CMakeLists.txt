@@ -273,7 +273,13 @@ set(_adapter_cases
     adapter_files_search
     adapter_files_escape
     adapter_files_disable
-    adapter_files_demo)
+    adapter_files_demo
+    adapter_context_overview
+    adapter_context_lookup
+    adapter_context_unknown
+    adapter_context_escape
+    adapter_context_disable
+    adapter_context_demo)
 foreach(_case IN LISTS _adapter_cases)
     add_test(NAME "nanshe.win_research.pdfium_${_case}"
              COMMAND nanshe_extension_adapter_tests "${_case}")

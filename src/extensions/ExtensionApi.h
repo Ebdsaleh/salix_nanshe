@@ -13,6 +13,7 @@ inline constexpr const char* kPdfWorkspace = "pdf_workspace";
 inline constexpr const char* kLocalNotes = "local_notes";
 inline constexpr const char* kOnlineResearch = "online_research";
 inline constexpr const char* kLocalFiles = "local_files";
+inline constexpr const char* kProjectContext = "project_context";
 
 struct ExtensionRecord {
     std::string id;

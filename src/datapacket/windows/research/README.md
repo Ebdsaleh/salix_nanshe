@@ -108,6 +108,18 @@ nanshe_extension_adapter disable --state %TEMP%\nanshe-ext-m03 --id local_files
 nanshe_extension_adapter enable --state %TEMP%\nanshe-ext-m03 --id local_files
 ```
 
+## M04 project context
+
+`project_context` is a read-only built-in on the same registry. It reuses `local_files` path confinement and bounded traversal to assemble a project overview and line-numbered source/documentation excerpts for a requested symbol or text. Matching is text search. Retrieved source remains untrusted evidence. Generated, binary and third-party trees such as `build`, `.git` and `vendor` are skipped.
+
+```bat
+nanshe_extension_adapter context-demo --state %TEMP%\nanshe-ext-m04 --workspace %TEMP%\nanshe-ext-m04-work
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m04 --id project_context --op overview --root %TEMP%\nanshe-ext-m04-work
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m04 --id project_context --op lookup --root %TEMP%\nanshe-ext-m04-work --query WillowInspect
+nanshe_extension_adapter disable --state %TEMP%\nanshe-ext-m04 --id project_context
+nanshe_extension_adapter enable --state %TEMP%\nanshe-ext-m04 --id project_context
+```
+
 ## PDFium real worker (opt-in)
 
 `PdfiumExtract` is the real text adapter. It stays unlinked unless `NANSHE_ENABLE_PDFIUM=ON` and `NANSHE_PDFIUM_ROOT` points at the verified isolated pin. Runtime extraction also requires `NANSHE_WIN_RESEARCH_PDF_EXTRACT=1`. Default builds fail closed. Isolated test-only linking against the verified Windows x64 PDFium DLL is authorised. Production PDF intake stays off. See `PdfiumDependency.md`.

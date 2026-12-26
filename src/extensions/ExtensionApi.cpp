@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <set>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -49,7 +50,11 @@ bool write_text(const fs::path& path, const std::string& text) {
 }
 
 std::map<std::string, bool> default_enabled() {
-    return {{kPdfWorkspace, true}, {kLocalNotes, true}, {kOnlineResearch, false}, {kLocalFiles, true}};
+    return {{kPdfWorkspace, true},
+            {kLocalNotes, true},
+            {kOnlineResearch, false},
+            {kLocalFiles, true},
+            {kProjectContext, true}};
 }
 
 bool load_enabled(const std::string& state_dir, std::map<std::string, bool>& enabled) {
@@ -68,7 +73,7 @@ bool load_enabled(const std::string& state_dir, std::map<std::string, bool>& ena
 bool persist_enabled(const std::string& state_dir, const std::map<std::string, bool>& enabled) {
     std::ostringstream out;
     out << "NSEXT1\n";
-    const char* order[] = {kPdfWorkspace, kLocalNotes, kOnlineResearch, kLocalFiles};
+    const char* order[] = {kPdfWorkspace, kLocalNotes, kOnlineResearch, kLocalFiles, kProjectContext};
     std::map<std::string, bool> written;
     for (const char* id : order) {
         const auto it = enabled.find(id);
@@ -374,13 +379,42 @@ ExtensionResponse files_ok(const std::string& id, const std::string& payload) {
     return response;
 }
 
-bool collect_entries(const fs::path& root, const fs::path& start, std::vector<fs::path>& out, std::string& error) {
+std::string folded_name(const fs::path& path) {
+    std::string name = path.filename().string();
+    for (char& c : name) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+    }
+    return name;
+}
+
+bool excluded_dir_name(const fs::path& path) {
+    const std::string name = folded_name(path);
+    return name == ".git" || name == ".svn" || name == "build" || name == "cmake-build" ||
+           name == "node_modules" || name == "__pycache__" || name == ".vs" || name == "out" ||
+           name == "dist" || name == "vendor";
+}
+
+bool excluded_file_name(const fs::path& path) {
+    const std::string name = folded_name(path);
+    const auto dot = name.find_last_of('.');
+    const std::string ext = dot == std::string::npos ? std::string() : name.substr(dot);
+    return ext == ".exe" || ext == ".dll" || ext == ".obj" || ext == ".o" || ext == ".lib" ||
+           ext == ".png" || ext == ".jpg" || ext == ".pdf" || ext == ".zip" || ext == ".pyc";
+}
+
+bool collect_entries(const fs::path& root, const fs::path& start, std::vector<fs::path>& out, std::string& error,
+                     bool* truncated = nullptr, std::size_t max_visit = kFilesMaxVisit,
+                     std::size_t max_list = kFilesMaxList) {
     std::vector<std::pair<fs::path, int>> stack{{start, 0}};
     std::size_t visits = 0;
     while (!stack.empty()) {
         const auto current = stack.back();
         stack.pop_back();
-        if (++visits > kFilesMaxVisit) {
+        if (++visits > max_visit) {
+            if (truncated) {
+                *truncated = true;
+                break;
+            }
             error = "traversal limit reached";
             return false;
         }
@@ -394,11 +428,18 @@ bool collect_entries(const fs::path& root, const fs::path& start, std::vector<fs
             }
             const auto child = it->path();
             if (is_reparse_path(child)) continue;
+            if (excluded_dir_name(child) || credential_name(child)) continue;
             fs::path confined;
             std::string confine_error;
             if (!confine_path(root, child, confined, confine_error)) continue;
             out.push_back(confined);
-            if (out.size() > kFilesMaxList) {
+            if (out.size() > max_list) {
+                if (truncated) {
+                    *truncated = true;
+                    out.resize(max_list);
+                    std::sort(out.begin(), out.end());
+                    return true;
+                }
                 error = "list limit reached";
                 return false;
             }
@@ -561,6 +602,224 @@ ExtensionResponse local_files_invoke(const ExtensionRequest& request) {
     return files_error(request.id, "local_files unknown operation");
 }
 
+constexpr std::size_t kContextMaxVisit = 1024;
+constexpr std::size_t kContextMaxList = 512;
+constexpr std::size_t kContextMaxExcerpts = 8;
+constexpr std::size_t kContextMaxRelated = 6;
+constexpr std::size_t kContextExcerptRadius = 2;
+constexpr std::size_t kContextMaxPayload = 6144;
+
+bool source_like(const fs::path& path) {
+    const std::string name = folded_name(path);
+    const auto dot = name.find_last_of('.');
+    const std::string ext = dot == std::string::npos ? std::string() : name.substr(dot);
+    return ext == ".cpp" || ext == ".h" || ext == ".hpp" || ext == ".c" || ext == ".cc" || ext == ".py" ||
+           ext == ".md" || ext == ".txt" || ext == ".cmake" || name == "cmakelists.txt" || name == "readme.md";
+}
+
+std::vector<std::string> split_lines(const std::string& text) {
+    std::vector<std::string> lines;
+    std::istringstream in(text);
+    std::string line;
+    while (std::getline(in, line)) lines.push_back(line);
+    return lines;
+}
+
+bool append_bounded(std::ostringstream& payload, const std::string& line, bool& truncated) {
+    if (payload.tellp() >= 0 && static_cast<std::size_t>(payload.tellp()) + line.size() + 1 > kContextMaxPayload) {
+        truncated = true;
+        return false;
+    }
+    payload << line;
+    return true;
+}
+
+ExtensionResponse project_context_invoke(const ExtensionRequest& request) {
+    const auto root_it = request.args.find("root") != request.args.end() ? request.args.find("root")
+                                                                        : request.args.find("workspace");
+    if (root_it == request.args.end() || root_it->second.empty()) {
+        return files_error(request.id, "project_context requires root");
+    }
+    const fs::path root = root_it->second;
+    const auto path_it = request.args.find("path");
+    const fs::path requested = (path_it == request.args.end() || path_it->second.empty())
+                                   ? fs::path(".")
+                                   : fs::path(path_it->second);
+    fs::path canonical;
+    std::string error;
+    if (!confine_path(root, requested, canonical, error)) return files_error(request.id, error);
+
+    std::error_code ec;
+    const auto root_can = fs::weakly_canonical(root);
+    bool truncated = false;
+    std::vector<fs::path> entries;
+    if (fs::is_directory(fs::symlink_status(canonical, ec))) {
+        if (!collect_entries(root, canonical, entries, error, &truncated, kContextMaxVisit, kContextMaxList)) {
+            return files_error(request.id, error);
+        }
+    } else {
+        entries.push_back(canonical);
+    }
+
+    if (request.op == "overview") {
+        std::ostringstream payload;
+        append_bounded(payload, "OVERVIEW root=.\n", truncated);
+        append_bounded(payload, "ANALYSIS mode=text-match semantic=unsupported\n", truncated);
+        const char* manifests[] = {"CMakeLists.txt", "README.md", "package.json", "Cargo.toml",
+                                   "go.mod",         "pyproject.toml", "Makefile"};
+        for (const char* name : manifests) {
+            const auto candidate = root_can / name;
+            if (fs::is_regular_file(fs::symlink_status(candidate, ec)) && !credential_name(candidate)) {
+                append_bounded(payload, std::string("MANIFEST path=") + name + "\n", truncated);
+            }
+        }
+        const char* dirs[] = {"src", "include", "docs", "tests", "integration"};
+        for (const char* name : dirs) {
+            const auto candidate = root_can / name;
+            if (fs::is_directory(fs::symlink_status(candidate, ec)) && !is_reparse_path(candidate)) {
+                append_bounded(payload, std::string("DIR path=") + name + "\n", truncated);
+            }
+        }
+        std::size_t sources = 0;
+        std::size_t docs = 0;
+        for (const auto& entry : entries) {
+            if (!fs::is_regular_file(fs::symlink_status(entry, ec)) || excluded_file_name(entry)) continue;
+            const auto rel = relative_display(root_can, entry);
+            const std::string name = folded_name(entry);
+            if (name.size() >= 3 && name.substr(name.size() - 3) == ".md") {
+                if (docs < 8) append_bounded(payload, "DOC path=" + rel + "\n", truncated);
+                ++docs;
+            } else if (source_like(entry)) {
+                if (sources < 12) append_bounded(payload, "SOURCE path=" + rel + "\n", truncated);
+                ++sources;
+            }
+        }
+        if (sources > 12 || docs > 8) truncated = true;
+        append_bounded(payload, std::string("COUNTS sources=") + std::to_string(sources) +
+                                    " docs=" + std::to_string(docs) + " entries=" + std::to_string(entries.size()) +
+                                    "\n",
+                       truncated);
+        append_bounded(payload, truncated ? "TRUNCATED yes\n" : "TRUNCATED no\n", truncated);
+        return files_ok(request.id, payload.str());
+    }
+
+    if (request.op == "lookup" || request.op == "context") {
+        auto query_it = request.args.find("query");
+        if (query_it == request.args.end() || query_it->second.empty()) query_it = request.args.find("symbol");
+        if (query_it == request.args.end() || query_it->second.empty() || query_it->second.size() > kFilesMaxQuery) {
+            return files_error(request.id, "project_context lookup requires query");
+        }
+        std::ostringstream payload;
+        append_bounded(payload, "LOOKUP query=" + query_it->second + "\n", truncated);
+        append_bounded(payload, "ANALYSIS mode=text-match semantic=unsupported\n", truncated);
+        std::size_t excerpts = 0;
+        std::set<std::string> related;
+        std::set<std::string> matched_dirs;
+        std::vector<fs::path> ordered = entries;
+        std::stable_sort(ordered.begin(), ordered.end(), [&](const fs::path& left, const fs::path& right) {
+            const auto rank = [&](const fs::path& path) {
+                const std::string name = folded_name(path);
+                std::string query = query_it->second;
+                for (char& c : query) {
+                    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+                }
+                int score = 3;
+                if (name.find(query) != std::string::npos) score = 0;
+                else if (name.size() >= 4 && (name.substr(name.size() - 4) == ".cpp" ||
+                                              name.substr(name.size() - 2) == ".h" ||
+                                              name.substr(name.size() - 4) == ".hpp")) {
+                    score = 1;
+                } else if (name.size() >= 3 && name.substr(name.size() - 3) == ".md") {
+                    score = 2;
+                }
+                return score;
+            };
+            return rank(left) < rank(right);
+        });
+        for (const auto& entry : ordered) {
+            if (excerpts >= kContextMaxExcerpts) {
+                truncated = true;
+                break;
+            }
+            if (!fs::is_regular_file(fs::symlink_status(entry, ec)) || excluded_file_name(entry) ||
+                credential_name(entry) || !source_like(entry)) {
+                continue;
+            }
+            const auto size = fs::file_size(entry, ec);
+            if (ec || size > kFilesMaxBytes) {
+                truncated = true;
+                continue;
+            }
+            std::string text;
+            if (!read_text(entry, text) || looks_binary(text)) continue;
+            const auto lines = split_lines(text);
+            const auto rel = relative_display(root_can, entry);
+            bool emitted_file = false;
+            for (std::size_t i = 0; i < lines.size(); ++i) {
+                if (lines[i].find(query_it->second) == std::string::npos) continue;
+                if (emitted_file) {
+                    truncated = true;
+                    break;
+                }
+                const unsigned line_no = static_cast<unsigned>(i + 1);
+                const std::size_t begin = i > kContextExcerptRadius ? i - kContextExcerptRadius : 0;
+                const std::size_t end = std::min(lines.size(), i + kContextExcerptRadius + 1);
+                if (!append_bounded(payload,
+                                    "EXCERPT path=" + rel + " line=" + std::to_string(line_no) + "\n", truncated)) {
+                    break;
+                }
+                for (std::size_t j = begin; j < end; ++j) {
+                    if (!append_bounded(payload, "LINE " + std::to_string(j + 1) + " " + lines[j] + "\n", truncated)) {
+                        break;
+                    }
+                }
+                ++excerpts;
+                emitted_file = true;
+                matched_dirs.insert(entry.parent_path().string());
+                related.insert(rel);
+                if (excerpts >= kContextMaxExcerpts) {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+        std::size_t related_count = 0;
+        const fs::path readme = root_can / "README.md";
+        if (fs::is_regular_file(fs::symlink_status(readme, ec))) {
+            append_bounded(payload, "RELATED path=README.md reason=project-doc\n", truncated);
+            ++related_count;
+        }
+        for (const auto& entry : entries) {
+            if (related_count >= kContextMaxRelated) {
+                truncated = true;
+                break;
+            }
+            if (!fs::is_regular_file(fs::symlink_status(entry, ec)) || !source_like(entry)) continue;
+            const auto rel = relative_display(root_can, entry);
+            if (related.count(rel)) continue;
+            if (!matched_dirs.count(entry.parent_path().string())) continue;
+            append_bounded(payload, "RELATED path=" + rel + " reason=same-directory\n", truncated);
+            ++related_count;
+        }
+        append_bounded(payload, "MATCHES excerpts=" + std::to_string(excerpts) + "\n", truncated);
+        append_bounded(payload, truncated ? "TRUNCATED yes\n" : "TRUNCATED no\n", truncated);
+        if (excerpts == 0) {
+            ExtensionResponse held;
+            held.id = request.id;
+            held.status = "held";
+            held.detail = "no matching project context";
+            held.payload = payload.str();
+            held.exit_code = 2;
+            return held;
+        }
+        auto response = files_ok(request.id, payload.str());
+        if (truncated) response.detail = "completed with truncation";
+        return response;
+    }
+
+    return files_error(request.id, "project_context unknown operation");
+}
+
 void ensure_builtins() {
     if (!handlers().empty()) return;
     Handler pdf;
@@ -586,6 +845,14 @@ void ensure_builtins() {
     files.available = [] { return true; };
     files.invoke = local_files_invoke;
     handlers().push_back(std::move(files));
+
+    Handler context;
+    context.descriptor.id = kProjectContext;
+    context.descriptor.name = "Project context";
+    context.descriptor.description = "Assemble bounded source and documentation context from an authorised project.";
+    context.available = [] { return true; };
+    context.invoke = project_context_invoke;
+    handlers().push_back(std::move(context));
 }
 
 Handler* find_handler(const std::string& id) {
@@ -627,7 +894,8 @@ void print_help() {
         << "  nanshe_extension_adapter invoke --state <dir> --id <id> --op <op> [--workspace <dir>] [--root <dir>] [--path <path>] [--text <text>] [--query <text>] [--start <n>] [--end <n>]\n"
         << "  nanshe_extension_adapter status --state <dir>\n"
         << "  nanshe_extension_adapter demo --state <dir> --workspace <dir>\n"
-        << "  nanshe_extension_adapter files-demo --state <dir> --workspace <dir>\n";
+        << "  nanshe_extension_adapter files-demo --state <dir> --workspace <dir>\n"
+        << "  nanshe_extension_adapter context-demo --state <dir> --workspace <dir>\n";
 }
 
 int cmd_demo(const std::string& state, const std::string& workspace) {
@@ -762,12 +1030,109 @@ int cmd_files_demo(const std::string& state, const std::string& workspace) {
     return 0;
 }
 
+int cmd_context_demo(const std::string& state, const std::string& workspace) {
+    std::cout << "DEMO begin Core-facing project_context workflow\n";
+    const fs::path root = workspace;
+    std::error_code ec;
+    fs::create_directories(root / "src", ec);
+    fs::create_directories(root / "docs", ec);
+    if (!write_text(root / "CMakeLists.txt", "project(WillowFixture)\nadd_library(widget src/widget.cpp src/util.cpp)\n") ||
+        !write_text(root / "README.md", "WillowInspect is the fixture symbol used by project_context.\n") ||
+        !write_text(root / "src" / "widget.cpp",
+                    "// WillowInspect is the authorised demo symbol.\n"
+                    "int WillowInspect() { return 1; }\n") ||
+        !write_text(root / "src" / "widget.h", "int WillowInspect();\n") ||
+        !write_text(root / "src" / "util.cpp",
+                    "int WillowInspect();\n"
+                    "int UseWidget() { return WillowInspect(); }\n") ||
+        !write_text(root / "docs" / "README.md",
+                    "WillowInspect is documented here for the project_context demo.\n")) {
+        std::cout << "ERROR demo workspace unwritable\n";
+        return 1;
+    }
+    for (int i = 0; i < 6; ++i) {
+        if (!write_text(root / "src" / ("extra" + std::to_string(i) + ".cpp"),
+                        "int WillowInspect();\n// extra WillowInspect reference\n")) {
+            std::cout << "ERROR demo workspace unwritable\n";
+            return 1;
+        }
+    }
+
+    ExtensionRequest overview;
+    overview.id = kProjectContext;
+    overview.op = "overview";
+    overview.state_dir = state;
+    overview.args["root"] = workspace;
+    auto viewed = invoke_extension(overview);
+    std::cout << render_response(viewed);
+    if (!viewed.ok || viewed.payload.find("MANIFEST path=CMakeLists.txt") == std::string::npos ||
+        viewed.payload.find("DIR path=src") == std::string::npos) {
+        return 1;
+    }
+
+    ExtensionRequest lookup;
+    lookup.id = kProjectContext;
+    lookup.op = "lookup";
+    lookup.state_dir = state;
+    lookup.args["root"] = workspace;
+    lookup.args["query"] = "WillowInspect";
+    auto found = invoke_extension(lookup);
+    std::cout << render_response(found);
+    if (!found.ok || found.payload.find("EXCERPT path=src/widget.cpp") == std::string::npos ||
+        found.payload.find("EXCERPT path=") == std::string::npos ||
+        found.payload.find("LINE ") == std::string::npos ||
+        found.payload.find("TRUNCATED yes") == std::string::npos) {
+        return 1;
+    }
+
+    ExtensionRequest missing;
+    missing.id = kProjectContext;
+    missing.op = "lookup";
+    missing.state_dir = state;
+    missing.args["root"] = workspace;
+    missing.args["query"] = "NoSuchSymbolXYZ";
+    auto unknown = invoke_extension(missing);
+    std::cout << render_response(unknown);
+    if (unknown.ok || unknown.status != "held") return 1;
+
+    ExtensionRequest escape;
+    escape.id = kProjectContext;
+    escape.op = "overview";
+    escape.state_dir = state;
+    escape.args["root"] = workspace;
+    escape.args["path"] = "../outside";
+    auto rejected = invoke_extension(escape);
+    std::cout << render_response(rejected);
+    if (rejected.ok || rejected.detail.find("outside") == std::string::npos) return 1;
+
+    auto disabled = set_extension_enabled(state, kProjectContext, false);
+    std::cout << render_response(disabled);
+    if (!disabled.ok) return 1;
+    auto refused = invoke_extension(overview);
+    std::cout << render_response(refused);
+    if (refused.ok || refused.status != "refused") return 1;
+
+    auto enabled = set_extension_enabled(state, kProjectContext, true);
+    std::cout << render_response(enabled);
+    if (!enabled.ok) return 1;
+    auto again = invoke_extension(overview);
+    std::cout << render_response(again);
+    if (!again.ok) return 1;
+    std::cout << status_text(state);
+    std::cout << "DEMO complete Core-facing project_context overview, lookup, truncation, refuse and re-enable\n";
+    std::cout << "BOUNDARY inference model not loaded\n";
+    return 0;
+}
+
 } // namespace
 
 bool register_extension(const ExtensionRecord& descriptor, AvailabilityFn available, InvokeFn invoke) {
     if (descriptor.id.empty() || !invoke) return false;
     ensure_builtins();
-    if (descriptor.id == kPdfWorkspace || descriptor.id == kLocalNotes || descriptor.id == kLocalFiles) return false;
+    if (descriptor.id == kPdfWorkspace || descriptor.id == kLocalNotes || descriptor.id == kLocalFiles ||
+        descriptor.id == kProjectContext) {
+        return false;
+    }
     for (auto& handler : handlers()) {
         if (handler.descriptor.id == descriptor.id) {
             handler.descriptor = descriptor;
@@ -923,6 +1288,14 @@ int run_extension_adapter(int argc, char** argv) {
             return 1;
         }
         return cmd_files_demo(state, workspace);
+    }
+    if (cmd == "context-demo") {
+        const char* workspace = arg_value(argc, argv, "--workspace");
+        if (!state || !workspace) {
+            print_help();
+            return 1;
+        }
+        return cmd_context_demo(state, workspace);
     }
     if (!state) {
         print_help();

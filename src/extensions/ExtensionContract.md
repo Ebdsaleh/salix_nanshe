@@ -12,6 +12,7 @@ Trusted built-in identifiers:
 | `local_notes` | Grok | yes | always available |
 | `online_research` | Claudia, after registration | no | unavailable until Claudia registers a handler |
 | `local_files` | Grok | yes | always available |
+| `project_context` | Grok | yes | always available |
 
 Unknown identifiers return `status=error` and `detail=unknown extension`.
 
@@ -25,6 +26,7 @@ pdf_workspace 1
 local_notes 1
 online_research 0
 local_files 1
+project_context 1
 ```
 
 `1` means enabled, `0` means disabled. Missing file means the defaults above. Enable/disable persist immediately and do not load or restart an inference model. One writer at a time. Concurrent writers are not coordinated.
@@ -39,6 +41,7 @@ id=pdf_workspace available=yes enabled=yes availability=available
 id=local_notes available=yes enabled=yes availability=available
 id=online_research available=no enabled=no availability=unregistered
 id=local_files available=yes enabled=yes availability=available
+id=project_context available=yes enabled=yes availability=available
 ```
 
 VCCC can treat `enabled` as the ON/OFF boolean and `available` as whether the switch is usable.
@@ -73,6 +76,13 @@ args     = key/value map
 - `search`: `query` against filenames and file contents; matches include `path` and `line`
 
 Payload lines use `ENTRY`, `META`, `READ`/`LINE`, `MATCH` and `SEARCH`. Out-of-workspace paths, reparse points, oversized files, credential names and binary content return `status=error`.
+
+`project_context` is read-only and reuses `local_files` confinement and traversal. Required argument: `root`. Optional `path` defaults to `.`.
+
+- `overview`: discover manifests, source directories and documentation entry points
+- `lookup` or `context`: `query` or `symbol`; return line-numbered excerpts and related files
+
+Payload lines use `OVERVIEW`, `MANIFEST`, `DIR`, `SOURCE`, `DOC`, `LOOKUP`, `EXCERPT`, `LINE`, `RELATED`, `MATCHES`, `ANALYSIS` and `TRUNCATED`. Matching is deterministic text search. Semantic symbol resolution is unsupported. Unknown queries return `status=held`. Generated, binary and third-party trees such as `build`, `.git` and `vendor` are skipped.
 
 CLI equivalent:
 
