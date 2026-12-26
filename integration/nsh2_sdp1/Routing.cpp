@@ -5,6 +5,7 @@
 #endif
 #endif
 #include "Turn.h"
+#include <chrono>
 #include <extensions/ExtensionApi.h>
 #include <filesystem>
 #include <fstream>
@@ -12,6 +13,19 @@
 #include <set>
 
 namespace interop {
+namespace {
+using Clock = std::chrono::steady_clock;
+thread_local const std::atomic<bool> *activeStop = nullptr;
+thread_local Clock::time_point expiry;
+struct StopScope {
+    explicit StopScope(const std::atomic<bool> &stop) {
+        expiry = Clock::now() + std::chrono::seconds(15);
+        activeStop = &stop;
+    }
+    ~StopScope() { activeStop = nullptr; }
+};
+}
+bool gitStop() { return activeStop && (activeStop->load() || Clock::now() >= expiry); }
 namespace ext = nanshe::extensions;
 namespace fs = std::filesystem;
 namespace {
@@ -120,6 +134,8 @@ bool workspaceRequest(ext::ExtensionRequest &req, Route route, const std::string
 }
 const char *routeName(Route route) {
     switch (route) {
+    case Route::Review: return "review";
+    case Route::Detailed: return "detailed";
     case Route::Chat: return "chat";
     case Route::List: return "list";
     case Route::Search: return "search";
@@ -138,6 +154,12 @@ const char *routeName(Route route) {
 Route plan(unsigned mask, const std::string &prompt) {
     if (!mask) return Route::Chat;
     auto s = fold(prompt);
+    if (s == "review latest commit" ||
+        (s.rfind("inspect the latest local commit", 0) == 0 &&
+         s.find("function") != s.npos && s.find("test") != s.npos)) return Route::Review;
+    if (s.rfind("research in detail: ", 0) == 0 ||
+        (s.rfind("compare ", 0) == 0 && (s.find("latest ") != s.npos ||
+         s.find("current ") != s.npos || s.find("api differences") != s.npos))) return Route::Detailed;
     if (s == "inspect project" || s == "show project overview") return Route::Overview;
     if (s.rfind("find symbol ", 0) == 0) return Route::Lookup;
     if (s.rfind("read file ", 0) == 0) return Route::Read;
@@ -165,6 +187,7 @@ bool uncertain(const std::string &answer) {
 }
 std::string dispatchRoute(const Turn &turn, Route route, const std::string &prompt,
                           const std::atomic<bool> &cancel) try {
+    StopScope scope(cancel);
     const bool web = route == Route::Research;
     auto deny = [&](const std::string &why) {
         if (web && turn.researchStatus) turn.researchStatus(why);
@@ -220,6 +243,153 @@ std::string dispatchRoute(const Turn &turn, Route route, const std::string &prom
     return "[" + req.id + "/" + req.op + "]\n" + response.payload;
 } catch (const std::exception &) { return {}; }
 
+
+namespace {
+bool permitted(const ext::ExtensionRequest &req) {
+    ext::ExtensionRecord record;
+    return validState(req.state_dir, req.id) && ext::inspect_extension(req.state_dir, req.id, record) &&
+           record.enabled && record.available;
+}
+
+// Only identifiers from added signature-like lines can become lookup arguments.
+// Neither paths nor arbitrary diff lines can become commands.
+std::pair<std::string,std::string> changedSymbol(const std::string &patch) {
+    std::istringstream lines(patch);
+    std::string line, path;
+    while (std::getline(lines,line)) {
+        if (line.rfind("DIFF diff --git ",0)==0) path.clear();
+        if (line.rfind("DIFF +++ b/",0)==0) {
+            path=line.substr(11);
+            if (path.empty() || path.size()>120 || path.find_first_not_of(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-")!=path.npos ||
+                path.find("..")!=path.npos) path.clear();
+            continue;
+        }
+        if (path.empty() || line.rfind("DIFF +",0)!=0) continue;
+        const auto open=line.find('(',6);
+        if (open==line.npos || open<=6) continue;
+        const auto start=line.find_last_not_of(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_",open-1);
+        if (start==line.npos || start<6 || open<=start+1 || open-start>97) continue;
+        auto id=line.substr(start+1,open-start-1);
+        if (id!="if" && id!="for" && id!="while" && id!="switch") return {path,id};
+    }
+    return {};
+}
+std::string excerpt(const std::string &s, std::size_t cap) {
+    if (s.size()<=cap) return s;
+    auto out=s.substr(0,cap-12);
+    while (!out.empty() && !literal(out)) out.pop_back();
+    return out+" [clipped]";
+}
+}
+
+Workflow executeWorkflow(const Turn &turn, Route route, const std::string &prompt,
+                         const std::atomic<bool> &cancel) try {
+    StopScope scope(cancel);
+    if (prompt.size()>200 || gitStop()) return {};
+    auto run = [&](const char *name, const ext::ExtensionRequest &req, std::size_t cap,
+                   bool skip=false) {
+        auto started=Clock::now();
+        turn.report(name);
+        ext::ExtensionResponse r;
+        if (!skip && !gitStop() && permitted(req)) r=ext::invoke_extension(req);
+        const bool late=gitStop();
+        bool valid=!skip && !late && r.ok && r.status=="ok" && !r.exit_code &&
+            r.contract==ext::kContract && r.id==req.id && !r.payload.empty() &&
+            r.payload.size()<=cap && literal(r.payload);
+        auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-started).count();
+        std::string result=cancel.load() ? "cancelled" : valid ? "completed" :
+            skip ? "refused skipped" : late || r.payload.size()>cap ? "refused budget" :
+            r.status=="held" ? "refused missing" : "refused unavailable";
+        turn.report("result "+std::to_string(valid ? r.payload.size() : 0)+" "+
+                    std::to_string(ms)+" "+result);
+        if (!valid) r.payload.clear();
+        return r;
+    };
+    ext::ExtensionRequest req;
+    req.state_dir=turn.extensionDir;
+    if (route==Route::Detailed) {
+#ifdef PACKET_NET
+        if ((turn.permissions & 6)!=6) return {};
+        req.id=ext::kOnlineResearch;
+        req.op="ask";
+        const auto question=fold(prompt).rfind("research in detail: ",0)==0 ? prompt.substr(20) : prompt;
+        if (question.empty()) return {};
+        req.args={{"question",question},{"online","1"},{"deadline_ms","12000"},
+                  {"mode","auto"},{"text_bytes","690"},{"prompt_bytes","1024"}};
+        const nanshe::online_research_extension::ScopedStopCheck stop([] {return gitStop();});
+        auto shortResult=run("research",req,768);
+        if (shortResult.payload.empty() || gitStop()) return {};
+        const std::string label="cited excerpts; detail_ref=";
+        if (shortResult.detail.rfind(label,0)!=0) return {};
+        auto ref=shortResult.detail.substr(label.size());
+        if (ref.empty() || ref.size()>7 || ref.find_first_not_of("0123456789")!=ref.npos) return {};
+        req.op="detail";
+        req.args={{"ref",ref}};
+        auto full=run("detail",req,12000);
+        if (gitStop()) return {};
+        turn.researchStatus("cited");
+        return {"[online_research/ask]\n"+shortResult.payload,
+                full.payload.empty() ? "\n[partial: detail unavailable or over budget]" :
+                "\n[online_research/detail "+ref+" untrusted]\n"+full.payload};
+#else
+        return {};
+#endif
+    }
+    if (route!=Route::Review) return {};
+    auto lookup=req, summary=req;
+    if (!workspaceRequest(req,Route::Status,"",turn.permissions) ||
+        !workspaceRequest(lookup,Route::Overview,"",turn.permissions) ||
+        !workspaceRequest(summary,Route::Summary,"",turn.permissions) ||
+        req.args.at("root")!=lookup.args.at("root") || req.args.at("root")!=summary.args.at("root") ||
+        !permitted(req) || !permitted(lookup) || !permitted(summary)) return {};
+    req.op="show";
+    req.args["rev"]="HEAD";
+    auto patch=run("show",req,8192).payload;
+    if (gitStop() || patch.rfind("INSPECT rev=",0)!=0) return {};
+    const auto rev=patch.substr(12,patch.find('\n')-12);
+    if ((rev.size()!=40 && rev.size()!=64) || rev.find_first_not_of("0123456789abcdef")!=rev.npos) return {};
+    const auto candidate=changedSymbol(patch);
+    lookup.op="lookup";
+    lookup.args["query"]=candidate.second;
+    auto matches=run("lookup",lookup,16384,candidate.second.empty()).payload;
+    if (gitStop()) return {};
+    auto tests=run("summary",summary,16384).payload;
+    if (gitStop()) return {};
+    std::string body="[git_workspace/show] "+rev+"\n";
+    const auto at=matches.find("EXCERPT path="+candidate.first+" line=");
+    if (at==matches.npos) body+="[partial: no matching changed function confirmed]\n";
+    else body+="[project_context/lookup] first textual candidate "+candidate.second+
+               " in working tree\n"+excerpt(matches.substr(at),190)+"\n";
+    const auto counts=tests.find("COUNTS ");
+    body+="[build_evidence/summary] local reports, commit binding unverified\n";
+    if (counts==tests.npos) body+="[partial: test results unavailable]";
+    else {
+        // Keep the actual totals even when the registry enumerates many reports first.
+        const auto end=tests.find('\n',counts);
+        const auto totals=tests.substr(counts,end-counts);
+        body+=excerpt(tests.substr(0,counts),130)+"\n"+excerpt(totals,110);
+        const auto failed=totals.find(" failed=");
+        if (failed!=totals.npos && failed+8<totals.size() &&
+            totals[failed+8]>='1' && totals[failed+8]<='9') {
+            summary.op="failures";
+            const auto errors=run("failures",summary,16384).payload;
+            if (gitStop()) return {};
+            const auto line=errors.find("FAIL ");
+            body+="\n[build_evidence/failures] ";
+            body+=line==errors.npos ? "partial: unavailable" : excerpt(
+                errors.substr(line,errors.find('\n',line)-line),120);
+        }
+    }
+    if (body.size()+prompt.size()+32 > maxPrompt) {
+        // Prefer preserving the counts over an optional long diagnostic.
+        const auto extra=body.find("\n[build_evidence/failures]");
+        if (extra!=body.npos) body.resize(extra);
+        body+="\n[excerpt clipped]";
+    }
+    return {body,{}};
+} catch (const std::exception &) { return {}; }
 
 #ifdef PACKET_NET
 void registerResearch(Turn &turn) {

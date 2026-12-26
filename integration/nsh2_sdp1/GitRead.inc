@@ -8,7 +8,17 @@ bool run_git(const fs::path& root, const std::vector<std::string>& args, std::st
         {"status","--porcelain=v1","-b","--untracked-files=normal"},
         {"log","-n","12","--format=%H%x09%h%x09%s"}};
     error = "git inspection unavailable";
-    if (!allowed.count(args)) return false;
+    const auto revision = [](const std::string &s) {
+        return (s.size()==40 || s.size()==64) && s.find_first_not_of("0123456789abcdef")==s.npos;
+    };
+    const bool show = args.size() == 7 && revision(args.back()) &&
+        std::vector<std::string>(args.begin(),args.end()-1) ==
+            std::vector<std::string>{"show","--no-ext-diff","--no-textconv","--no-color","--unified=2","--format="};
+    const bool names = args.size() == 6 && revision(args.back()) &&
+        std::vector<std::string>(args.begin(),args.end()-1) ==
+            std::vector<std::string>{"diff-tree","--root","--no-commit-id","--name-status","-r"};
+    if (interop::gitStop() || (!allowed.count(args) && !show && !names &&
+        args != std::vector<std::string>{"rev-parse","--verify","HEAD^{commit}"})) return false;
     std::vector<std::string> cmd{"/usr/bin/git","--no-pager","--no-optional-locks",
         "-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null","-c","protocol.allow=never",
         "-c","submodule.recurse=false","-C",root.string()};
@@ -40,7 +50,7 @@ bool run_git(const fs::path& root, const std::vector<std::string>& args, std::st
     if (child<1) { close(fd[0]); return false; }
     auto end = std::chrono::steady_clock::now()+std::chrono::seconds(2);
     bool eof=false;
-    while (std::chrono::steady_clock::now()<end) {
+    while (!interop::gitStop() && std::chrono::steady_clock::now()<end) {
         if (eof) {
             int status=0;
             auto res=waitpid(child,&status,WNOHANG);

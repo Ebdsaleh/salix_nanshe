@@ -6,7 +6,7 @@ from pathlib import Path
 from resident_smoke import Client, KEY, check, write, snapshot_rows
 
 
-def demo(root):
+def setup(root):
     a, b = root / "answer.gguf", root / "analysis.gguf"
     write(a, "granite")
     write(b, "qwen2")
@@ -17,7 +17,7 @@ def demo(root):
         return row
     config = root / "models.json"
     config.write_text(json.dumps(dict(contract="nanshe.models/1", pool_mib=96,
-        roles={"answer":"local-a", "analysis":"local-b"}, routes={k:"analysis" for k in ("overview","lookup","read","status","log","summary","failures")}, models=[
+        roles={"answer":"local-a", "analysis":"local-b"}, routes={k:"analysis" for k in ("overview","lookup","read","status","log","summary","failures","review")}, models=[
         spec("local-a", "answer", "granite", a), spec("local-b", "analysis", "qwen4", b),
         spec("missing", "analysis", "qwen4", root/"missing.gguf"),
         spec("disabled", "analysis", "qwen4", b, enabled=False),
@@ -52,6 +52,11 @@ def demo(root):
         '<failure message="expected 37">wrong count</failure></testcase></testsuite>\n')
     (root/"outside.txt").write_text("secret outside")
     path = store / (KEY + ".sdp")
+    return store, a, config, flags, head, path, state, project
+
+
+def demo(root):
+    store, a, config, flags, head, path, state, project = setup(root)
     with Client(store,a,extra=("--catalog", config)) as c:
         mode = c.ready()["capabilities"]["resident_research"]
         def submit(n, text, **extra):

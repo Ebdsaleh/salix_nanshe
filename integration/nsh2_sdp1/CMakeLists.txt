@@ -194,6 +194,9 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     endforeach()
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET nanshe-packet AND NANSHE_ENABLE_LLAMA)
+    add_test(NAME sdp1.resident.workflow COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/workflow_demo.py" "$<TARGET_FILE:nanshe-packet>")
+    set_tests_properties(sdp1.resident.workflow PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
     add_test(NAME sdp1.resident.workspace COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/workspace_demo.py" "$<TARGET_FILE:nanshe-packet>")
     set_tests_properties(sdp1.resident.workspace PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)

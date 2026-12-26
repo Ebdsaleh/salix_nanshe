@@ -44,7 +44,11 @@ bool ground(Turn &, const std::string &question, const std::atomic<bool> &cancel
 } // namespace interop
 
 namespace interop {
-enum class Route { Chat, List, Search, Research, Inspect, Overview, Lookup, Read, Status, Log, Summary, Failures };
+enum class Route { Chat, List, Search, Research, Inspect, Overview, Lookup, Read, Status, Log, Summary, Failures, Review, Detailed };
+struct Workflow {
+    std::string context, appendix;
+};
+Workflow executeWorkflow(const Turn &, Route, const std::string &, const std::atomic<bool> &);
 const char *routeName(Route route);
 Route plan(unsigned, const std::string &);
 bool uncertain(const std::string &);

@@ -456,8 +456,8 @@ class Bridge:
             except ERRORS:
                 return self.reject("plan_unavailable")
             need = {"read":32, "overview":64, "lookup":64, "status":128, "log":128,
-                    "summary":256, "failures":256}.get(operation)
-            if ((need and not permissions & need) or (operation in ("list", "search") and not permissions & 1) or
+                    "summary":256, "failures":256, "review":448, "detailed":6}.get(operation)
+            if ((need and permissions & need != need) or (operation in ("list", "search") and not permissions & 1) or
                     (operation == "research" and permissions & 6 != 6)):
                 return self.reject("operation_disabled")
             selection = msg.get("selection", {"role": self.catalog.routes.get(operation, "answer")})

@@ -17,6 +17,8 @@ file(CONFIGURE OUTPUT "${generated}" CONTENT "#include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <atomic>
+namespace interop { bool gitStop(); }
 @source@" @ONLY)
 target_sources(nanshe-packet PRIVATE "${generated}")
 target_include_directories(nanshe-packet PRIVATE "${root}/src/extensions" "${CMAKE_CURRENT_SOURCE_DIR}")

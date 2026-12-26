@@ -63,13 +63,22 @@ class Accounting:
         if self.ended or int(seq) != self.seq or self.seq > 40:
             raise ValueError()
         ops = self.active["operations"]
-        if name in ("route", "research", "list", "search", "draft", "answer", "synthesis","overview","lookup","read","status","log","summary","failures"):
+        if name in ("route", "research", "list", "search", "draft", "answer", "synthesis","overview","lookup","read","status","log","summary","failures","show","detail"):
             if len(ops) >= 6:
                 raise ValueError()
-            ops.append(dict(id=len(ops)+1, operation=name, calls=[],
+            deps = [op["id"] for op in ops if op["operation"] != "route"]
+            if name == "summary" and deps:
+                deps = deps[:1]
+            elif name in ("lookup","detail","failures") and deps:
+                deps = deps[-1:]
+            ops.append(dict(depends_on=deps, id=len(ops)+1, operation=name, calls=[],
                             result="completed" if name == "route" else "active"))
         elif name == "result":
-            size, ms, outcome = values
+            size, ms, outcome, *notes = values
+            if notes:
+                if len(notes) != 1 or notes[0] not in ("missing","skipped","budget","unavailable"):
+                    raise ValueError()
+                ops[-1]["reason"] = notes[0]
             if outcome not in OUTCOMES.values():
                 raise ValueError()
             ops[-1].update(result=outcome, evidence_bytes=int(size), duration_ms=int(ms))

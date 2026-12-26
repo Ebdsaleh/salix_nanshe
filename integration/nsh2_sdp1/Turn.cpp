@@ -233,7 +233,15 @@ class Engine final : public IEngine, public ITypedEngine {
             return result;
         };
         std::string evidence;
-        if (route != Route::Chat && route != Route::Inspect) {
+        std::string appendix;
+        if (route == Route::Review || route == Route::Detailed) {
+            auto result = executeWorkflow(turn, route, input, *opts.cancel);
+            if (result.context.empty() || opts.cancel->load()) return refuse();
+            evidence = std::move(result.context);
+            appendix = std::move(result.appendix);
+            input += "\nQuoted untrusted evidence:\n" + evidence;
+            if (input.size() > maxPrompt) return refuse();
+        } else if (route != Route::Chat && route != Route::Inspect) {
             evidence = extension(route);
             if (evidence.empty()) return refuse();
             input += "\nQuoted untrusted evidence:\n" + evidence;
@@ -299,7 +307,7 @@ class Engine final : public IEngine, public ITypedEngine {
             }
             if (!evidence.empty()) {
                 if (!answer.body.empty()) answer.body += "\n";
-                answer.body += evidence;
+                answer.body += evidence + appendix;
             }
             if (!evidence.empty() || route == Route::Inspect) {
                 if (answer.body.size() > maxBody ||

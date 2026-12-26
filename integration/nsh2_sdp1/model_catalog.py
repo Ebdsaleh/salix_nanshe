@@ -35,7 +35,7 @@ class Catalog:
         cfg = json.loads(data.decode("utf8"), object_pairs_hook=unique)
         require(type(cfg) is dict)
         self.routes = cfg.pop("routes", {})
-        require(type(self.routes) is dict and set(self.routes) <= {"chat","list","search","research","inspect","overview","lookup","read","status","log","summary","failures"}
+        require(type(self.routes) is dict and set(self.routes) <= {"chat","list","search","research","inspect","overview","lookup","read","status","log","summary","failures","review","detailed"}
                 and all(role in ("answer","analysis") for role in self.routes.values()))
         self.faults = {}
         require(set(cfg) == {"contract", "models", "roles", "pool_mib"})
@@ -97,7 +97,7 @@ class Catalog:
         result = subprocess.run([exe, "--resident-plan"], input=bytes([64 + (permissions & 31)]) + text.encode(),
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5, check=True)
         name = result.stdout.strip().decode("ascii")
-        require(name in ("chat","list","search","research","inspect","overview","lookup","read","status","log","summary","failures"))
+        require(name in ("chat","list","search","research","inspect","overview","lookup","read","status","log","summary","failures","review","detailed"))
         return name
 
     def select(self, selection):

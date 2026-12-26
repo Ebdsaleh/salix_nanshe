@@ -183,7 +183,7 @@ Example submit after ready, replacing SESSION with the negotiated session ID
 
 Add routes to the existing models/1 catalog as needed, for example
 `"routes":{"lookup":"analysis","overview":"analysis","read":"analysis","status":"analysis","log":"analysis","summary":"analysis","failures":"analysis","research":"answer"}`.
-Use one operation per submit. Commands below are case-insensitive, retaining argument case.
+For single-operation messages use the following forms. Commands below are case-insensitive, retaining argument case.
 
 | Message | Setting | Plan and registered operation |
 |---|---|---|
@@ -221,3 +221,50 @@ From the product root, for the Linux offline CPU demonstration including scripte
 
 Never use CORE_ROUTE_FIXTURE for live results. Without it the demo omits the web
 turn. Synthetic weights exercise inference and attribution only.
+
+## Core M06 | Multiple operations in one turn
+
+Use the same submit and receipt protocol. Example with the ready session ID
+
+    {"session":"SESSION","op":"submit","request":1,"text":"Inspect the latest local commit, identify affected source functions, and check whether the available tests passed.","settings":{"local_notes":false,"online_research":false,"online":false,"fallback":false,"git_workspace":true,"project_context":true,"build_evidence":true}}
+
+The short form is "Review latest commit". Configure models/1 routes with
+`"review":"analysis","detailed":"answer"` to use different roles. Both
+default to answer. Explicit selection still works. Enable all three IDs
+in extensions.txt and authorise the workspace as above.
+
+1. git_workspace/show uses HEAD and records the resolved commit. Only the first
+   candidate identifier from a signature-like added line can feed lookup.
+2. project_context/lookup searches the working tree. A match must reference
+   the changed path. This is a textual hint, not a semantic impact analysis.
+3. build_evidence/summary reports available local counts independently of lookup.
+   A positive failure count also selects build_evidence/failures for an excerpt.
+   These reports do not establish that tests ran against that commit.
+4. One answer stage receives the combined evidence. Missing matches and reports
+   are explicit partial evidence. A completed response may report those gaps.
+   Missing authority or an unusable commit refuses the review.
+
+"Research in detail: QUESTION" requests a short research answer plus the
+registered detail result. Comparisons starting with "Compare " mentioning
+"latest ", "current " or "API differences" select the same plan. Both online
+and online_research must be true and the extension enabled. Only the user's
+question goes to research. No workspace data is forwarded. The model sees the
+bounded cited extract. Full JSON from the same call's detail_ref is appended
+as untrusted evidence after generation, with a 12000-byte cap. Oversized or
+unavailable detail is marked partial, never clipped into malformed JSON.
+The existing short research route is unchanged.
+
+Workflow prompts are capped at 200 UTF-8 bytes. Up to four registered calls,
+no extension retries, 15-second cooperative workflow budget, 1024-byte composed
+input limit before history, one synthesis stage with at most four history
+reductions. Synchronous adapters can finish their bounded call before Stop
+is observed. Linux Git polls during subprocess waits. Research uses ScopedStopCheck.
+Use existing cancellation tickets. The diag operations array includes ordered IDs,
+depends_on, outcome, evidence size, elapsed time and measured inference attempts.
+A context refusal counts tokenized input separately from evaluated_min.
+
+Run the M05 fixture build above and then
+
+    python3 -B integration/nsh2_sdp1/workflow_demo.py build/chat/nanshe-packet
+
+Only scripted mode runs the research cancellation and comparison example.
