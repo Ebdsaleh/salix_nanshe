@@ -58,6 +58,18 @@ def controller():
         if not line:
             return
         client.prompt(line.strip())
+        if kind == "drop":
+            # Controller loss after Accepted: no positive End/Ack, therefore
+            # no durable pair, even if the model finishes its decode.
+            client.s.close()
+            exit_code = client.proc.wait(timeout=10)
+            send(
+                state="disconnected",
+                exit_code=exit_code,
+                durable=hashlib.sha256(saved.read_bytes()).hexdigest() if saved.exists() else "new",
+                receipt=peer.pins.get(A),
+            )
+            return
         if kind == "cancel":
             client.cancel()
         result = client.result()
@@ -398,6 +410,27 @@ class Sustained(unittest.TestCase):
             rows = snapshot_rows(raw, A, False)
             self.assertEqual(len(rows), 4)
             self.assertNotIn(b"east" if key == "west" else b"west", raw)
+
+    def test_active_transport_loss_never_commits_and_releases_pool(self):
+        # Repeated loss of the authenticated controller after Accepted must
+        # retire its worker, release the model reservation and leave the
+        # independently retained history digest unchanged.
+        self.settle(self.start("saved", "--pool-mib=96"))
+        trusted = self.pins["saved"]
+        for cycle in range(3):
+            lost = self.start("saved", "--pool-mib=96", kind="drop")
+            self.submit(lost, "x" * 850)
+            reply = self.receive(lost, "disconnected")
+            self.assertNotEqual(reply["exit_code"], 0)
+            self.assertEqual(reply["durable"], trusted)
+            self.assertIsNone(reply["receipt"])
+            self.idle()
+            # A different controller must be able to load immediately after
+            # the previous worker and its kernel-held reservation retire.
+            self.settle(self.start("other", "--pool-mib=96"))
+            self.idle()
+        self.settle(self.start("saved", "--pool-mib=96"))
+        self.assertNotEqual(self.pins["saved"], trusted)
 
     def test_duplicate_receipt_cancel_and_recover(self):
         self.settle(self.start("saved"))
