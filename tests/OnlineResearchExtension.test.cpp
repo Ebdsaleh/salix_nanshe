@@ -81,7 +81,9 @@ int main() {
                    saw_online = q.allow_online;
                    for (int i = 0; i < 500 && q.question == "wait" && !cancelled.load(); ++i)
                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                   return ext::registry_result(cancelled.load() ? 2 : 0, "x", "stub");
+                   auto reply = ext::registry_result(cancelled.load() ? 2 : 0, "x", "stub");
+                   if (reply.exit_code == 0) reply.text = "[1] stub\n";
+                   return reply;
                }, &stop), "registers") && ok;
     reg::set_extension_enabled(state, ext::kId, false);
     ok = check(reg::invoke_extension(ask).status == "refused" && calls == 0, "disabled never runs") && ok;

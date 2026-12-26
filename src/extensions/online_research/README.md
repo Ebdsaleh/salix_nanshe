@@ -56,20 +56,47 @@ Payload fields: `answer`, `answer_kind` (`extracts`/`none`; never a model answer
 `sources[]` (`n,title,url,retrieved,sha256,injection_warning,passage`), `queries`,
 `failures`, `synthesis{prompt,allowed_citations,untrusted_input}`, `synthetic`.
 
+## Composite questions (multi-source)
+Comparisons ("compare A and B", "A vs B") and questions with two or three distinct parts are
+investigated with several searches; everything else behaves as before. `mode=single|multi|auto`
+(`--mode`) overrides. Same op, same switches, same process or C++ call.
+
+Bounds: at most 4 searches and 6 sources, then at most ONE follow-up (2 searches, 2 sources)
+for a missing need or a disagreement; duplicates removed by address and content hash; no new
+work after 70% of `deadline_ms`, so partial evidence is returned (`time_limited`).
+
+JSON payload `nanshe.online-research/2` adds: `subjects`, `queries`, `follow_up
+{performed,reason,queries}`, `findings[{need,status,quotes[{source,quote}]}]` (status
+`keyword-covered` or `missing`), `conflicts[{topic,claims[{source,value,quote}]}]`, `gaps`,
+`duplicates`, `time_limited`; `sources[]` and `synthesis` keep their `/1` shape.
+
+**What the rules can and cannot do.** Decomposition, coverage and disagreement detection are
+English keyword rules. `keyword-covered` means a passage mentions the need, not that it
+answers it. Disagreements are detected only for latest version, first release year and
+removed/still-supported identifiers; silence is not agreement. A citation says where text
+came from, not that it is true. No trained model was used to judge synthesis quality.
+
+## Core's short result and the detail reference
+The text payload stays at most 768 bytes, and is now also sized so that question + text fits
+Core's 1024-byte input (`text_bytes` 128..768 overrides). It leads with a disagreement and
+`Not found:` lines. In process, `response.detail` ends with `detail_ref=N`:
+```cpp
+req.op = "detail"; req.args = {{"ref", "N"}};        // full JSON, no new network
+```
+The last 4 results are kept in memory and readable only with the same `state_dir`. A separate
+process cannot use it; ask for `format=json` there. Core does not call `detail` today.
+
 ## What Core does today
-`integration/nsh2_sdp1/Routing.cpp` already calls `ask` with `question` and `online=1`. It
-needs, in Core's lane: a call to `register_online_research(live_runner())` in the resident
-process, linking `nanshe_ext_online_research_live`, and `ScopedStopCheck` around
-`dispatchRoute`. A `held` result reaches the user as a plain refusal there.
+`integration/nsh2_sdp1` registers `live_runner()` and calls `ask` with `question`, `online=1`
+and a 12 s deadline. It selects research only for words such as latest, current, web or news,
+so "Compare SDL2 and SDL3" alone stays in chat; "Compare the latest SDL2 and SDL3" researches.
 
 ## What a fuller host does
 1. Route: decide itself, or `route` for explicit current/latest/web questions.
-2. `ask` with the USER's message (never model-written text) and the user's authorisation.
-3. On `ok`: run `synthesis.prompt` (default <= 1024 bytes, one resident submit) in its own
-   inference, with no tools and no further extension calls; buffer the reply.
-4. `check` the reply. If citations are invalid, show `answer` (the extracts) instead.
-   A valid citation shows where to look; it does not verify the claim.
-5. Keep the excerpts out of trusted history; record the user's question and the shown answer.
+2. `ask` with the USER's message and the user's authorisation.
+3. On `ok`: fetch `detail`, run `synthesis.prompt` in its own inference with no tools; buffer it.
+4. `check` the reply. If citations are invalid, show the evidence instead.
+5. Keep excerpts out of trusted history.
 
 ## Limits
 - Registry calls and registration from one thread (the registry is not thread safe).

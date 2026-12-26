@@ -1,6 +1,8 @@
 #include <extensions/online_research/OnlineResearch.h>
 #include <research/GroundedPrompt.h>
 #include <research/HtmlText.h>
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <istream>
 namespace nanshe::online_research_extension {
@@ -37,10 +39,26 @@ std::string number_array(const std::vector<unsigned>& v) {
     for (std::size_t i = 0; i < v.size(); ++i) out += (i ? "," : "") + std::to_string(v[i]);
     return out + "]";
 }
+// Keeps model control sequences and control bytes out of text Core quotes to its model.
+std::string inert(const std::string& in) {
+    std::string o;
+    for (std::size_t i = 0; i < in.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(in[i]);
+        o.push_back(c < 32 || c == 127 ? ' ' : static_cast<char>(c));
+        if (c == '<' && i + 1 < in.size() && in[i + 1] != ' ') o.push_back(' ');
+    }
+    return o;
+}
+std::string source_json(const research::Citation& c) {
+    return "{\"n\":" + std::to_string(c.number) + ",\"title\":" + json_string(c.title) +
+           ",\"url\":" + json_string(c.url) + ",\"retrieved\":" + json_string(c.fetched_utc) + ",\"sha256\":" + json_string(c.digest_hex) +
+           ",\"injection_warning\":" + (c.injection_warning ? "true" : "false") + ",\"passage\":" + json_string(c.passage) + "}";
+}
 const char* status_of(int exit_code) { return exit_code == 0 ? "ok" : (exit_code == 2 ? "held" : "error"); }
 // The envelope mirrors ExtensionResult {ok, status, detail, exit_code}.
-std::string envelope(int exit_code, const std::string& outcome, const std::string& detail) {
-    return std::string("{\"contract\":\"nanshe.extensions/1\",\"payload\":\"") + kPayloadContract + "\",\"extension\":\"" + kId +
+std::string envelope(int exit_code, const std::string& outcome, const std::string& detail,
+                     const char* payload = kPayloadContract) {
+    return std::string("{\"contract\":\"nanshe.extensions/1\",\"payload\":\"") + payload + "\",\"extension\":\"" + kId +
            "\",\"ok\":" + (exit_code == 0 ? "true" : "false") + ",\"status\":\"" + status_of(exit_code) +
            "\",\"exit_code\":" + std::to_string(exit_code) + ",\"outcome\":" + json_string(outcome) + ",\"detail\":" + json_string(detail);
 }
@@ -76,6 +94,7 @@ bool parse_request(const std::vector<std::string>& args, std::istream& in, Reque
     else if (op == "route") out.op = Operation::Route;
     else if (op == "research") out.op = Operation::Research;
     else if (op == "check") out.op = Operation::Check;
+    else if (op == "detail") out.op = Operation::Detail;
     else { why = "unknown operation"; return false; }
     bool have_question = false, have_answer = false, over = false;
     for (; i < args.size(); ++i) {
@@ -101,10 +120,17 @@ bool parse_request(const std::vector<std::string>& args, std::istream& in, Reque
                 part.clear();
             }
         }
+        else if (a == "--mode") {
+            if (!value(v) || (v != "auto" && v != "single" && v != "multi")) { why = "--mode is auto, single or multi"; return false; }
+            out.mode = v == "single" ? Mode::Single : (v == "multi" ? Mode::Multi : Mode::Auto);
+        }
+        else if (a == "--text-bytes") { if (!value(v) || !number(v, 128, kMaxTextBytes, n)) { why = "--text-bytes is 128..768"; return false; } out.text_bytes = n; }
+        else if (a == "--ref") { if (!value(out.ref) || !number(out.ref, 1, 9999999, n)) { why = "--ref is a number"; return false; } }
         else { why = "unknown argument"; return false; }
     }
     if ((out.op == Operation::Route || out.op == Operation::Research) && (!have_question || out.question.empty())) { why = "a question is required"; return false; }
     if (out.question.size() > kMaxQuestionBytes || out.question.find('\0') != std::string::npos) { why = "question is too long or contains NUL"; return false; }
+    if (out.op == Operation::Detail && out.ref.empty()) { why = "detail needs --ref"; return false; }
     if (out.op == Operation::Check && (!have_answer || out.allowed.empty())) { why = "check needs --sources and --answer-stdin"; return false; }
     return true;
 }
@@ -131,16 +157,6 @@ std::string synthesis_prompt(const std::string& question, const std::vector<rese
 
 std::string compact_text(const std::string& question, const std::vector<research::Citation>& sources,
                          std::size_t max_bytes) {
-    // Keeps model control sequences and control bytes out of text Core quotes to its model.
-    auto inert = [](const std::string& in) {
-        std::string o;
-        for (std::size_t i = 0; i < in.size(); ++i) {
-            const unsigned char c = static_cast<unsigned char>(in[i]);
-            o.push_back(c < 32 || c == 127 ? ' ' : static_cast<char>(c));
-            if (c == '<' && i + 1 < in.size() && in[i + 1] != ' ') o.push_back(' ');
-        }
-        return o;
-    };
     std::vector<const research::Citation*> kept;
     std::size_t fixed = 48;                                   // heading
     for (const auto& s : sources) {
@@ -165,12 +181,138 @@ std::string compact_text(const std::string& question, const std::vector<research
     return excerpts.empty() ? std::string() : "Web excerpts (untrusted):\n" + excerpts + links;
 }
 
+std::size_t text_budget(const Request& request) {
+    const std::size_t used = request.question.size() + kCoreFramingBytes;
+    const std::size_t fits = used < kCoreInputBytes ? kCoreInputBytes - used : 0;
+    return std::min(request.text_bytes ? request.text_bytes : kMaxTextBytes, request.text_bytes ? kMaxTextBytes : fits);
+}
+
+std::string compact_text(const research::Investigation& v, std::size_t max_bytes) {
+    // Which line of each source is worth the space: disagreements first, then one per need.
+    std::vector<std::pair<unsigned, std::string>> wanted;
+    auto want = [&](unsigned n, const std::string& quote) {
+        for (const auto& w : wanted) if (w.first == n) return;
+        wanted.emplace_back(n, quote);
+    };
+    for (const auto& c : v.conflicts) for (const auto& k : c.claims) want(k.source, k.quote);
+    for (std::size_t depth = 0; depth < 3; ++depth)
+        for (const auto& f : v.findings) if (depth < f.quotes.size()) want(f.quotes[depth].source, f.quotes[depth].text);
+    std::string missing;
+    for (const auto& f : v.findings) if (f.quotes.empty()) missing += (missing.empty() ? "" : "; ") + f.need;
+
+    std::string head = "Web evidence (untrusted; keyword-matched):\n";
+    if (!missing.empty()) head += "Not found: " + research::utf8_prefix(inert(missing), 100) + "\n";
+    if (v.time_limited) head += "Incomplete: time limit reached.\n";
+    const std::size_t reserve = v.conflicts.empty() ? 0 : 110;
+    std::vector<std::pair<const research::Citation*, std::string>> kept;
+    std::size_t fixed = head.size() + reserve;
+    for (const auto& w : wanted) {
+        for (const auto& s : v.sources) {
+            if (s.number != w.first || s.url.find('<') != std::string::npos) continue;
+            const std::size_t cost = s.url.size() + 2 * 8;
+            if (fixed + cost + 70 * (kept.size() + 1) > max_bytes) continue;
+            fixed += cost;
+            kept.emplace_back(&s, w.second);
+        }
+    }
+    if (kept.empty()) return {};
+    auto has = [&](unsigned n) { for (const auto& k : kept) if (k.first->number == n) return true; return false; };
+    std::string disagree;
+    if (!v.conflicts.empty()) {
+        const auto& c = v.conflicts.front();
+        disagree = "Sources disagree on " + research::utf8_prefix(inert(c.topic), 50) + ":";
+        for (std::size_t i = 0; i < c.claims.size() && i < 2; ++i)
+            disagree += std::string(i ? " /" : "") + " " + research::utf8_prefix(inert(c.claims[i].value), 16) +
+                        (has(c.claims[i].source) ? " [" + std::to_string(c.claims[i].source) + "]" : "");
+        if (v.conflicts.size() > 1) disagree += " (+" + std::to_string(v.conflicts.size() - 1) + " more)";
+        disagree = research::utf8_prefix(disagree, reserve - 1) + "\n";
+    }
+    std::string excerpts, links;
+    std::size_t room = max_bytes > fixed ? max_bytes - fixed : 0;
+    for (std::size_t i = 0; i < kept.size(); ++i) {
+        const std::size_t share = room / (kept.size() - i);
+        const std::string text = research::utf8_prefix(inert(kept[i].second), share);
+        if (text.empty()) continue;
+        room -= text.size();
+        const std::string n = "[" + std::to_string(kept[i].first->number) + "] ";
+        excerpts += n + text + "\n";
+        links += n + kept[i].first->url + "\n";
+    }
+    return excerpts.empty() ? std::string() : head + disagree + excerpts + links;
+}
+
+namespace {
+Response investigate(const Request& request, research::ResearchSession& session, const std::atomic<bool>& cancelled,
+                     const research::ProgressFn& progress, const std::string& tail) {
+    // Stop starting new work at 70% of the deadline, so that what was read is still returned.
+    const auto soft_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(request.deadline_ms * 7 / 10);
+    const research::Investigation v = research::run_investigation(session, request.question, request.allow_online,
+                                                                  cancelled, progress, soft_end);
+    int rc = 2;
+    std::string detail = v.explanation;
+    if (v.status == AutoStatus::Extracts) rc = 0;
+    else if (v.status == AutoStatus::SearchFailed) rc = 1;
+    else if (v.status == AutoStatus::Cancelled) detail = "cancelled or deadline reached; no evidence returned";
+    else if (v.status == AutoStatus::Offline) detail = "online access was not authorised for this invocation; nothing was sent";
+
+    std::vector<std::string> gaps;
+    for (const auto& f : v.findings) if (f.quotes.empty()) gaps.push_back(f.need);
+    std::string json = envelope(rc, research::auto_status_name(v.status), detail, kMultiPayloadContract) +
+                       ",\"network_authorised\":" + (request.allow_online ? "true" : "false") + ",\"mode\":\"multi\"";
+    std::string findings = "[", conflicts = "[", sources = "[", answer;
+    for (std::size_t i = 0; i < v.findings.size(); ++i) {
+        const auto& f = v.findings[i];
+        findings += std::string(i ? "," : "") + "{\"need\":" + json_string(f.need) + ",\"status\":\"" +
+                    (f.quotes.empty() ? "missing" : "keyword-covered") + "\",\"quotes\":[";
+        if (!f.quotes.empty()) answer += f.need + ":\n";
+        for (std::size_t k = 0; k < f.quotes.size(); ++k) {
+            findings += std::string(k ? "," : "") + "{\"source\":" + std::to_string(f.quotes[k].source) +
+                        ",\"quote\":" + json_string(f.quotes[k].text) + "}";
+            answer += "[" + std::to_string(f.quotes[k].source) + "] " + f.quotes[k].text + "\n";
+        }
+        findings += "]}";
+    }
+    for (std::size_t i = 0; i < v.conflicts.size(); ++i) {
+        const auto& c = v.conflicts[i];
+        conflicts += std::string(i ? "," : "") + "{\"topic\":" + json_string(c.topic) + ",\"claims\":[";
+        for (std::size_t k = 0; k < c.claims.size(); ++k)
+            conflicts += std::string(k ? "," : "") + "{\"source\":" + std::to_string(c.claims[k].source) +
+                         ",\"value\":" + json_string(c.claims[k].value) + ",\"quote\":" + json_string(c.claims[k].quote) + "}";
+        conflicts += "]}";
+    }
+    for (std::size_t i = 0; i < v.sources.size(); ++i) sources += (i ? "," : "") + source_json(v.sources[i]);
+
+    // Bounded prompt for Core's own inference: what was found, what disagrees, what is absent.
+    std::vector<unsigned> allowed;
+    std::string prompt;
+    if (rc == 0) {
+        std::string body;
+        for (const auto& c : v.conflicts) body += "DISAGREEMENT " + c.topic + ": report both sides.\n";
+        for (const auto& g : gaps) body += "NO EVIDENCE for " + g + ": say so.\n";
+        std::vector<research::Citation> quoted = v.sources;
+        const std::string head = research::utf8_prefix(inert(body), request.prompt_bytes / 4);
+        prompt = synthesis_prompt(request.question, quoted, request.prompt_bytes - head.size(), allowed);
+        if (!prompt.empty()) prompt += head;
+    }
+    json += ",\"answer_kind\":\"" + std::string(answer.empty() ? "none" : "evidence") + "\",\"answer\":" + json_string(answer) +
+            ",\"subjects\":" + string_array(v.plan.subjects) + ",\"queries\":" + string_array(v.queries) +
+            ",\"follow_up\":{\"performed\":" + (v.follow_up_queries.empty() ? "false" : "true") +
+            ",\"reason\":" + json_string(v.follow_up_reason) + ",\"queries\":" + string_array(v.follow_up_queries) + "}" +
+            ",\"duplicates\":" + std::to_string(v.duplicates) + ",\"time_limited\":" + (v.time_limited ? "true" : "false") +
+            ",\"findings\":" + findings + "],\"conflicts\":" + conflicts + "],\"gaps\":" + string_array(gaps) +
+            ",\"failures\":" + string_array(v.failures) + ",\"sources\":" + sources + "]" +
+            ",\"synthesis\":{\"untrusted_input\":true,\"prompt\":" + json_string(prompt) +
+            ",\"allowed_citations\":" + number_array(allowed) + "}";
+    return {rc, json + tail, rc == 0 ? compact_text(v, text_budget(request)) : std::string()};
+}
+} // namespace
+
 Response handle(const Request& request, research::ResearchSession& session, const std::atomic<bool>& cancelled,
                 const research::ProgressFn& progress, bool synthetic) {
     const std::string tail = std::string(",\"synthetic\":") + (synthetic ? "true" : "false") + "}";
     if (request.op == Operation::Describe)
         return {0, envelope(0, "describe", kDescription) + ",\"name\":" + json_string(kName) +
-                       ",\"available\":true,\"availability\":\"available\",\"online_default\":false,\"operations\":[\"describe\",\"route\",\"research\",\"check\"]" + tail};
+                       ",\"available\":true,\"availability\":\"available\",\"online_default\":false,\"operations\":[\"describe\",\"route\",\"research\",\"check\",\"detail\"]" + tail};
     if (request.op == Operation::Route) {
         const auto d = research::route_question(request.question);
         return {0, envelope(0, "route", d.reason) + ",\"research\":" + (d.research ? "true" : "false") +
@@ -186,6 +328,10 @@ Response handle(const Request& request, research::ResearchSession& session, cons
     if (research::looks_like_secret(request.question))
         return {2, envelope(2, "refused-sensitive", "the question looks like it contains a credential; nothing was sent") +
                        ",\"network_authorised\":" + (request.allow_online ? "true" : "false") + tail};
+
+    if (request.mode == Mode::Multi ||
+        (request.mode == Mode::Auto && research::plan_investigation(request.question).composite))
+        return investigate(request, session, cancelled, progress, tail);
 
     research::AutoResult r;
     if (!request.allow_online) r.status = AutoStatus::Offline;
@@ -214,11 +360,9 @@ Response handle(const Request& request, research::ResearchSession& session, cons
                        ",\"queries\":" + string_array(r.queries) + ",\"failures\":" + string_array(r.failures) + ",\"sources\":[";
     for (std::size_t i = 0; i < r.sources.size(); ++i) {
         const auto& c = r.sources[i];
-        json += std::string(i ? "," : "") + "{\"n\":" + std::to_string(c.number) + ",\"title\":" + json_string(c.title) +
-                ",\"url\":" + json_string(c.url) + ",\"retrieved\":" + json_string(c.fetched_utc) + ",\"sha256\":" + json_string(c.digest_hex) +
-                ",\"injection_warning\":" + (c.injection_warning ? "true" : "false") + ",\"passage\":" + json_string(c.passage) + "}";
+        json += (i ? "," : "") + source_json(c);
     }
     json += "],\"synthesis\":{\"untrusted_input\":true,\"prompt\":" + json_string(prompt) + ",\"allowed_citations\":" + number_array(allowed) + "}";
-    return {rc, json + tail, rc == 0 ? compact_text(request.question, r.sources) : std::string()};
+    return {rc, json + tail, rc == 0 ? compact_text(request.question, r.sources, text_budget(request)) : std::string()};
 }
 } // namespace nanshe::online_research_extension

@@ -30,7 +30,7 @@ def show(title, args, text, result, log):
     print(f"\n=== {title}\n$ online_research -- {' '.join(args)}" + (f"   <<< {text!r}" if text else ""))
     if log:
         print(log.rstrip())
-    print(json.dumps(result, indent=1)[:2200])
+    print(json.dumps(result, indent=1)[:int(__import__("os").environ.get("DEMO_CHARS", "2200"))])
 
 
 def main(binary):
@@ -93,6 +93,38 @@ def main(binary):
 
     r, _ = step("recovery: next invocation is unaffected", research, question)
     assert r["ok"]
+    # Composite questions use several searches and sources (payload nanshe.online-research/2).
+    composite = ("Compare SDL2 and SDL3, explain their important API differences, and identify "
+                 "which changes could affect an existing SDL2 game.")
+    r, log = step("composite: offline sends nothing", ["research", "--query-stdin"], composite)
+    assert r["outcome"] == "offline" and "dns_lookups=0 connections=0" in log
+    r, _ = step("composite: investigate", research, composite)
+    assert r["payload"] == "nanshe.online-research/2" and r["ok"] and len(r["queries"]) == 4
+    assert len(r["sources"]) == 4 and len({s["url"] for s in r["sources"]}) == 4 and r["duplicates"] >= 1
+    assert all(s["sha256"] and s["retrieved"] and s["url"].startswith("https://") for s in r["sources"])
+    assert {c["topic"] for c in r["conflicts"]} == {"latest version of SDL3", "status in SDL3 of SDL_FixtureCopy()"}
+    assert r["follow_up"]["performed"] and len(r["follow_up"]["queries"]) <= 2 and r["gaps"] == []
+    r, _ = step("composite: follow-up fills a gap", research,
+                "Compare SDL2 and SDL3 and identify migration impact for an existing game.")
+    assert r["follow_up"]["reason"] == "missing: migration impact" and r["gaps"] == []
+    r, _ = step("composite: missing evidence is stated", research, "Compare SDL2 and SDL3 performance.")
+    assert r["ok"] and r["gaps"] == ["performance"]
+    r, _ = step("composite: nothing found", research, "Compare ZorpLib and FlubLib licensing.")
+    assert not r["ok"] and r["sources"] == []
+    if sys.platform != "win32":
+        process = subprocess.Popen([binary, "--state", STATE, "--", *research], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        process.stdin.write(b"Compare SDL2 and SDL3 performance slowly.")
+        process.stdin.close()
+        assert b"searching" in process.stderr.readline()
+        started = time.monotonic()
+        process.send_signal(signal.SIGINT)
+        r = json.loads(process.stdout.read())
+        process.wait(timeout=10)
+        show("composite: cancel in flight", research, "... performance slowly.", r, "")
+        assert (process.returncode, r["outcome"], r["sources"]) == (2, "cancelled", [])
+        assert time.monotonic() - started < 3
+
     r, _ = step("invalid request", ["research", "--allow-online"])
     assert (r["status"], r["outcome"]) == ("error", "invalid-request")
     r, _ = step("credential-like text is not sent", research, "my password is hunter2, latest news?")

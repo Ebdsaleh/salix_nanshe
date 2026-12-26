@@ -1,8 +1,10 @@
 #include <extensions/online_research/Registration.h>
 #include <chrono>
 #include <csignal>
+#include <deque>
 #include <iostream>
 #include <future>
+#include <mutex>
 #include <sstream>
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -30,6 +32,30 @@ Response run(const Request& request, const Runner& runner, const std::atomic<boo
     }
     return work.get();
 }
+
+// The last few full results, so an in-process host can fetch detail without searching again.
+// Bounded, memory only, and readable only with the same state directory.
+struct Stored { unsigned long ref; std::string state_dir, json; int exit_code; };
+class Details {
+public:
+    unsigned long put(const std::string& state_dir, const Response& r) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (items_.size() == 4) items_.pop_front();
+        items_.push_back({++next_, state_dir, r.json, r.exit_code});
+        return next_;
+    }
+    bool get(const std::string& state_dir, const std::string& ref, Response& out) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& s : items_)
+            if (std::to_string(s.ref) == ref && s.state_dir == state_dir) { out = {s.exit_code, s.json, {}}; return true; }
+        return false;
+    }
+private:
+    std::mutex mutex_;
+    std::deque<Stored> items_;
+    unsigned long next_ = 0;
+};
+Details& details() { static Details d; return d; }
 
 extensions::ExtensionResponse to_extension(const Response& r, const std::string& status, const std::string& detail) {
     extensions::ExtensionResponse out;
@@ -71,7 +97,8 @@ bool parse_typed(const extensions::ExtensionRequest& in, Request& out, std::stri
             if (value == "1") args.push_back("--allow-online");
             else if (value != "0") { why = "online is 0 or 1"; return false; }
         }
-        else if (key == "provider" || key == "lang" || key == "sources") { args.push_back("--" + key); args.push_back(value); }
+        else if (key == "provider" || key == "lang" || key == "sources" || key == "mode" || key == "ref") { args.push_back("--" + key); args.push_back(value); }
+        else if (key == "text_bytes") { args.push_back("--text-bytes"); args.push_back(value); }
         else if (key == "prompt_bytes") { args.push_back("--prompt-bytes"); args.push_back(value); }
         else if (key == "deadline_ms") { args.push_back("--deadline-ms"); args.push_back(value); }
         else if (key == "answer") { args.push_back("--answer-stdin"); stdin_text = value; }
@@ -96,13 +123,27 @@ bool register_online_research(Runner runner, const std::atomic<bool>* cancel, re
             Request typed;
             std::string why;
             if (!parse_typed(request, typed, why)) return to_extension(invalid_request(why), "error", why);
+            if (typed.op == Operation::Detail) {
+                Response stored;
+                if (!details().get(request.state_dir, typed.ref, stored))
+                    return to_extension(registry_result(2, "held", "no such stored result"), "held", "no such stored result");
+                const char* kept = stored.exit_code == 0 ? "ok" : (stored.exit_code == 2 ? "held" : "error");
+                return to_extension(stored, kept, "stored result");
+            }
             const Response r = run(typed, runner, cancel, progress);
             const char* status = r.exit_code == 0 ? "ok" : (r.exit_code == 2 ? "held" : "error");
             auto out = to_extension(r, status, "see payload.outcome");
             const auto format = request.args.find("format");
             if (typed.op == Operation::Research && (format == request.args.end() || format->second == "text")) {
                 out.payload = r.text;
-                out.detail = r.exit_code == 0 ? "cited excerpts" : "no evidence; ask with format=json for the reason";
+                const std::string ref = "detail_ref=" + std::to_string(details().put(request.state_dir, r));
+                out.detail = (r.exit_code == 0 ? "cited excerpts; " : "no evidence; ") + ref;
+                if (r.exit_code == 0 && r.text.empty()) {   // nothing fits beside this question
+                    out.ok = false;
+                    out.status = "held";
+                    out.exit_code = 2;
+                    out.detail = "evidence does not fit the text budget; " + ref;
+                }
             }
             return out;
         });
@@ -135,7 +176,8 @@ int run_process(int argc, char** argv, Runner runner) {
     extensions::ExtensionRequest typed;
     typed.id = kId;
     typed.op = request.op == Operation::Research ? "ask" : request.op == Operation::Route ? "route"
-             : request.op == Operation::Check ? "check" : "describe";
+             : request.op == Operation::Check ? "check" : request.op == Operation::Detail ? "detail" : "describe";
+    if (request.op == Operation::Detail) typed.args["ref"] = request.ref;
     typed.state_dir = state;
     typed.args["format"] = "json";
     if (!request.question.empty()) typed.args["question"] = request.question;
@@ -145,6 +187,8 @@ int run_process(int argc, char** argv, Runner runner) {
         typed.args["lang"] = request.lang;
         typed.args["prompt_bytes"] = std::to_string(request.prompt_bytes);
         typed.args["deadline_ms"] = std::to_string(request.deadline_ms);
+        typed.args["mode"] = request.mode == Mode::Single ? "single" : request.mode == Mode::Multi ? "multi" : "auto";
+        if (request.text_bytes) typed.args["text_bytes"] = std::to_string(request.text_bytes);
     }
     if (request.op == Operation::Check) {
         typed.args["answer"] = request.answer;
