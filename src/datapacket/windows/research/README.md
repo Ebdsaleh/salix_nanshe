@@ -95,6 +95,19 @@ nanshe_extension_adapter disable --state %TEMP%\nanshe-ext-m02 --id local_notes
 nanshe_extension_adapter status --state %TEMP%\nanshe-ext-m02
 ```
 
+## M03 local file tools
+
+`local_files` is a read-only built-in on the same `nanshe.extensions/1` registry. It lists, inspects, reads and searches files inside an explicitly authorised `--root`. Paths are canonicalised and confined. Traversal, file size and match counts are bounded. The extension does not execute files, invoke a shell, write source or scan arbitrary filesystem locations. File contents remain untrusted data.
+
+```bat
+nanshe_extension_adapter files-demo --state %TEMP%\nanshe-ext-m03 --workspace %TEMP%\nanshe-ext-m03-work
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m03 --id local_files --op list --root %TEMP%\nanshe-ext-m03-work
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m03 --id local_files --op read --root %TEMP%\nanshe-ext-m03-work --path src\widget.cpp --start 1 --end 20
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m03 --id local_files --op search --root %TEMP%\nanshe-ext-m03-work --query WillowInspect
+nanshe_extension_adapter disable --state %TEMP%\nanshe-ext-m03 --id local_files
+nanshe_extension_adapter enable --state %TEMP%\nanshe-ext-m03 --id local_files
+```
+
 ## PDFium real worker (opt-in)
 
 `PdfiumExtract` is the real text adapter. It stays unlinked unless `NANSHE_ENABLE_PDFIUM=ON` and `NANSHE_PDFIUM_ROOT` points at the verified isolated pin. Runtime extraction also requires `NANSHE_WIN_RESEARCH_PDF_EXTRACT=1`. Default builds fail closed. Isolated test-only linking against the verified Windows x64 PDFium DLL is authorised. Production PDF intake stays off. See `PdfiumDependency.md`.

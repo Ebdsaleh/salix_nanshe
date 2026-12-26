@@ -7,6 +7,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace nanshe::win_research {
@@ -62,6 +63,7 @@ const wchar_t* arg_value(int argc, wchar_t** argv, const wchar_t* name) {
 struct EnableState {
     bool pdf_workspace = true;
     bool local_notes = true;
+    std::vector<std::pair<std::string, int>> extras;
 };
 
 bool load_state(const std::wstring& state_dir, EnableState& state) {
@@ -75,7 +77,8 @@ bool load_state(const std::wstring& state_dir, EnableState& state) {
     int enabled = 1;
     while (in >> id >> enabled) {
         if (id == kPdfId) state.pdf_workspace = enabled != 0;
-        if (id == kNotesId) state.local_notes = enabled != 0;
+        else if (id == kNotesId) state.local_notes = enabled != 0;
+        else state.extras.push_back({id, enabled != 0 ? 1 : 0});
     }
     return true;
 }
@@ -86,6 +89,7 @@ bool persist_state(const std::wstring& state_dir, const EnableState& state) {
     out << "NSEXT1\n"
         << kPdfId << " " << (state.pdf_workspace ? 1 : 0) << "\n"
         << kNotesId << " " << (state.local_notes ? 1 : 0) << "\n";
+    for (const auto& extra : state.extras) out << extra.first << " " << extra.second << "\n";
     return write_text(join_path(state_dir, L"extensions.txt"), out.str());
 }
 

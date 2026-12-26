@@ -11,6 +11,7 @@ Trusted built-in identifiers:
 | `pdf_workspace` | Grok | yes | available only when PDFium is compiled and `NANSHE_WIN_RESEARCH_PDF_EXTRACT=1` |
 | `local_notes` | Grok | yes | always available |
 | `online_research` | Claudia, after registration | no | unavailable until Claudia registers a handler |
+| `local_files` | Grok | yes | always available |
 
 Unknown identifiers return `status=error` and `detail=unknown extension`.
 
@@ -23,6 +24,7 @@ NSEXT1
 pdf_workspace 1
 local_notes 1
 online_research 0
+local_files 1
 ```
 
 `1` means enabled, `0` means disabled. Missing file means the defaults above. Enable/disable persist immediately and do not load or restart an inference model. One writer at a time. Concurrent writers are not coordinated.
@@ -36,6 +38,7 @@ nanshe.extensions/1
 id=pdf_workspace available=yes enabled=yes availability=available
 id=local_notes available=yes enabled=yes availability=available
 id=online_research available=no enabled=no availability=unregistered
+id=local_files available=yes enabled=yes availability=available
 ```
 
 VCCC can treat `enabled` as the ON/OFF boolean and `available` as whether the switch is usable.
@@ -61,6 +64,15 @@ args     = key/value map
 `pdf_workspace` arguments are the existing B11 operator tokens, passed as `argv0`, `argv1`, ... or as `op` plus remaining args.
 
 `online_research` arguments are defined by Claudia after registration. Suggested keys: `question`, `online` (`0`/`1`), `workspace`.
+
+`local_files` is read-only. Required argument: `root` (authorised workspace). `workspace` is accepted as an alias for `root`. Optional `path` is relative to that root and defaults to `.`.
+
+- `list`: list files and directories under `path`, bounded traversal
+- `inspect`: `path` metadata with size, type and modification time
+- `read`: `path`, optional `start` and `end` 1-based line numbers
+- `search`: `query` against filenames and file contents; matches include `path` and `line`
+
+Payload lines use `ENTRY`, `META`, `READ`/`LINE`, `MATCH` and `SEARCH`. Out-of-workspace paths, reparse points, oversized files, credential names and binary content return `status=error`.
 
 CLI equivalent:
 
@@ -106,6 +118,8 @@ status_text(state_dir)
 ```
 
 OpenAI Core can call these from the resident request path. No NSH2 or SDP1 change is required.
+
+Core M02 currently dispatches `local_notes` and `online_research`. `local_files` uses the same `ExtensionRequest`/`ExtensionResponse` shape. Core state validation already accepts extra identifiers, so a persisted `local_files` row does not break the current Core reader. Routing `local_files` remains an OpenAI Core change and is not part of this Grok batch.
 
 ## Claudia registration seam
 

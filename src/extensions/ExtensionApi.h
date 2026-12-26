@@ -12,6 +12,7 @@ inline constexpr const char* kContract = "nanshe.extensions/1";
 inline constexpr const char* kPdfWorkspace = "pdf_workspace";
 inline constexpr const char* kLocalNotes = "local_notes";
 inline constexpr const char* kOnlineResearch = "online_research";
+inline constexpr const char* kLocalFiles = "local_files";
 
 struct ExtensionRecord {
     std::string id;

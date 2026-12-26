@@ -1,6 +1,7 @@
 #include "ExtensionApi.h"
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 
@@ -69,7 +70,8 @@ int main(int argc, char** argv) {
         fs::remove_all(state);
         return text.find("nanshe.extensions/1") == 0 &&
                        text.find("id=local_notes") != std::string::npos &&
-                       text.find("id=online_research") != std::string::npos
+                       text.find("id=online_research") != std::string::npos &&
+                       text.find("id=local_files") != std::string::npos
                    ? 0
                    : 1;
     }
@@ -110,6 +112,84 @@ int main(int argc, char** argv) {
         const auto invoked = invoke_extension(request);
         fs::remove_all(state);
         return registered && invoked.ok && invoked.payload.find("CITED") != std::string::npos ? 0 : 1;
+    }
+    if (name == "adapter_files_list" || name == "adapter_files_read" || name == "adapter_files_search" ||
+        name == "adapter_files_escape" || name == "adapter_files_disable") {
+        const auto state = make_root();
+        const auto workspace = (fs::path(state) / "work").string();
+        fs::create_directories(fs::path(workspace) / "src");
+        fs::create_directories(fs::path(workspace) / "docs");
+        {
+            std::ofstream widget(fs::path(workspace) / "src" / "widget.cpp");
+            widget << "int WillowInspect() { return 1; }\n";
+            std::ofstream util(fs::path(workspace) / "src" / "util.cpp");
+            util << "int UseWidget() { return WillowInspect(); }\n";
+            std::ofstream docs(fs::path(workspace) / "docs" / "README.md");
+            docs << "WillowInspect is documented here.\n";
+        }
+        ExtensionRequest request;
+        request.id = kLocalFiles;
+        request.state_dir = state;
+        request.args["root"] = workspace;
+        int rc = 1;
+        if (name == "adapter_files_list") {
+            request.op = "list";
+            const auto listed = invoke_extension(request);
+            rc = listed.ok && listed.payload.find("src/widget.cpp") != std::string::npos &&
+                         listed.payload.find("docs/README.md") != std::string::npos
+                     ? 0
+                     : 1;
+        } else if (name == "adapter_files_read") {
+            request.op = "read";
+            request.args["path"] = "src/widget.cpp";
+            request.args["start"] = "1";
+            request.args["end"] = "1";
+            const auto opened = invoke_extension(request);
+            ExtensionRequest inspect = request;
+            inspect.op = "inspect";
+            inspect.args.erase("start");
+            inspect.args.erase("end");
+            const auto meta = invoke_extension(inspect);
+            rc = opened.ok && opened.payload.find("LINE 1") != std::string::npos && meta.ok &&
+                         meta.payload.find("type=file") != std::string::npos &&
+                         meta.payload.find("size=") != std::string::npos
+                     ? 0
+                     : 1;
+        } else if (name == "adapter_files_search") {
+            request.op = "search";
+            request.args["query"] = "WillowInspect";
+            const auto found = invoke_extension(request);
+            rc = found.ok && found.payload.find("src/widget.cpp") != std::string::npos &&
+                         found.payload.find("src/util.cpp") != std::string::npos &&
+                         found.payload.find("line=") != std::string::npos
+                     ? 0
+                     : 1;
+        } else if (name == "adapter_files_escape") {
+            request.op = "read";
+            request.args["path"] = "../outside.txt";
+            const auto rejected = invoke_extension(request);
+            rc = !rejected.ok && rejected.detail.find("outside") != std::string::npos ? 0 : 1;
+        } else {
+            request.op = "list";
+            const auto disabled = set_extension_enabled(state, kLocalFiles, false);
+            const auto refused = invoke_extension(request);
+            const auto enabled = set_extension_enabled(state, kLocalFiles, true);
+            const auto again = invoke_extension(request);
+            rc = disabled.ok && refused.status == "refused" && enabled.ok && again.ok ? 0 : 1;
+        }
+        fs::remove_all(state);
+        return rc;
+    }
+    if (name == "adapter_files_demo") {
+        const auto state = make_root();
+        const auto workspace = (fs::path(state) / "work").string();
+        fs::create_directories(workspace);
+        char* args[] = {const_cast<char*>("nanshe_extension_adapter"), const_cast<char*>("files-demo"),
+                        const_cast<char*>("--state"), const_cast<char*>(state.c_str()),
+                        const_cast<char*>("--workspace"), const_cast<char*>(workspace.c_str())};
+        const int rc = run_extension_adapter(6, args);
+        fs::remove_all(state);
+        return rc == 0 ? 0 : 1;
     }
     if (name == "adapter_demo") {
         const auto state = make_root();
