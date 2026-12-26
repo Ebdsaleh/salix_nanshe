@@ -483,12 +483,20 @@ void Reservation::acquire(const ModelPolicy &p, const Startup &startup, Ledger &
                 std::this_thread::sleep_for(std::chrono::milliseconds(std::min<Id>(10, until - now)));
         }
     } catch (const StartupError &) {
+        // A cancelled or expired startup must release any newly acquired
+        // kernel slot before the caller handles the refusal. The model has
+        // not begun loading, so no resident weights need quarantine.
+        state.reset();
         throw;
     } catch (const std::bad_alloc &) {
+        state.reset();
         throw;
     } catch (...) {
         why = Limit::Unknown;
     }
+    // Failed acquisition owns no weights. Release its handle immediately,
+    // rather than retaining a revoked slot until the endpoint unwinds.
+    state.reset();
     startup.check();
     l.blocked(why);
     throw StartupError{why == Limit::Device    ? Start::DeviceBudget
