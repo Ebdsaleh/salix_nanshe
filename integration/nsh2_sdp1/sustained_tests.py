@@ -290,6 +290,30 @@ class Sustained(unittest.TestCase):
         self.settle(other)
         self.settle(self.start("expired"))
 
+    def test_staggered_load_crash_handoff_and_recovery(self):
+        # The holder is already loaded, while two later independent model
+        # processes wait for the same aggregate memory. Killing the holder
+        # must release the kernel-held lease without promoting its unsent turn.
+        for cycle in range(3):
+            holder = self.start("loaded", "--pool-mib=96")
+            first = self.launch("queued_first", "--pool-mib=96", "--pool-wait-ms=5000")
+            self.depth(1)
+            second = self.launch("queued_second", "--pool-mib=96", "--pool-wait-ms=5000")
+            self.depth(2)
+            holder[1].kill()
+            self.assertEqual(holder[1].wait(timeout=4), -9)
+            self.receive(first)
+            self.depth(1)
+            self.assertEqual(status("pool")["active"], 1)
+            self.settle(first)
+            self.receive(second)
+            self.depth(0)
+            self.settle(second)
+            self.idle()
+            self.assertFalse((self.root / "loaded" / (A + ".sdp")).exists())
+            self.settle(self.start("loaded", "--pool-mib=96"))
+            self.idle()
+
     def test_pressure_restart_and_isolated_receipts(self):
         for key in ("west", "east"):
             self.settle(self.start(key))
