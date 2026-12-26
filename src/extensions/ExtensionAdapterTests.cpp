@@ -1,4 +1,5 @@
 #include "ExtensionApi.h"
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -11,8 +12,9 @@ namespace fs = std::filesystem;
 namespace {
 
 std::string make_root() {
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto root = fs::temp_directory_path() /
-                      ("nanshe-ext-adapter-" + std::to_string(std::rand()));
+                      ("nanshe-ext-adapter-" + std::to_string(stamp) + "-" + std::to_string(std::rand()));
     fs::create_directories(root);
     return root.string();
 }
@@ -72,7 +74,8 @@ int main(int argc, char** argv) {
                        text.find("id=local_notes") != std::string::npos &&
                        text.find("id=online_research") != std::string::npos &&
                        text.find("id=local_files") != std::string::npos &&
-                       text.find("id=project_context") != std::string::npos
+                       text.find("id=project_context") != std::string::npos &&
+                       text.find("id=git_workspace") != std::string::npos
                    ? 0
                    : 1;
     }
@@ -251,6 +254,40 @@ int main(int argc, char** argv) {
         }
         fs::remove_all(state);
         return rc;
+    }
+    if (name == "adapter_git_demo") {
+        const auto state = make_root();
+        const auto workspace = (fs::path(state) / "work").string();
+        fs::create_directories(workspace);
+        char* args[] = {const_cast<char*>("nanshe_extension_adapter"), const_cast<char*>("git-demo"),
+                        const_cast<char*>("--state"), const_cast<char*>(state.c_str()),
+                        const_cast<char*>("--workspace"), const_cast<char*>(workspace.c_str())};
+        const int rc = run_extension_adapter(6, args);
+        fs::remove_all(state);
+        return rc == 0 ? 0 : 1;
+    }
+    if (name == "adapter_git_status" || name == "adapter_git_disable") {
+        const auto state = make_root();
+        const auto workspace = (fs::path(state) / "work").string();
+        fs::create_directories(workspace);
+        char* demo_args[] = {const_cast<char*>("nanshe_extension_adapter"), const_cast<char*>("git-demo"),
+                             const_cast<char*>("--state"), const_cast<char*>(state.c_str()),
+                             const_cast<char*>("--workspace"), const_cast<char*>(workspace.c_str())};
+        if (name == "adapter_git_status") {
+            const int demo_rc = run_extension_adapter(6, demo_args);
+            fs::remove_all(state);
+            return demo_rc == 0 ? 0 : 1;
+        }
+        ExtensionRequest request;
+        request.id = kGitWorkspace;
+        request.op = "status";
+        request.state_dir = state;
+        request.args["root"] = workspace;
+        const auto disabled = set_extension_enabled(state, kGitWorkspace, false);
+        const auto refused = invoke_extension(request);
+        const auto enabled = set_extension_enabled(state, kGitWorkspace, true);
+        fs::remove_all(state);
+        return disabled.ok && refused.status == "refused" && enabled.ok ? 0 : 1;
     }
     if (name == "adapter_context_demo") {
         const auto state = make_root();

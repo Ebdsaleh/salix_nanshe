@@ -13,6 +13,7 @@ Trusted built-in identifiers:
 | `online_research` | Claudia, after registration | no | unavailable until Claudia registers a handler |
 | `local_files` | Grok | yes | always available |
 | `project_context` | Grok | yes | always available |
+| `git_workspace` | Grok | yes | always available |
 
 Unknown identifiers return `status=error` and `detail=unknown extension`.
 
@@ -27,6 +28,7 @@ local_notes 1
 online_research 0
 local_files 1
 project_context 1
+git_workspace 1
 ```
 
 `1` means enabled, `0` means disabled. Missing file means the defaults above. Enable/disable persist immediately and do not load or restart an inference model. One writer at a time. Concurrent writers are not coordinated.
@@ -42,6 +44,7 @@ id=local_notes available=yes enabled=yes availability=available
 id=online_research available=no enabled=no availability=unregistered
 id=local_files available=yes enabled=yes availability=available
 id=project_context available=yes enabled=yes availability=available
+id=git_workspace available=yes enabled=yes availability=available
 ```
 
 VCCC can treat `enabled` as the ON/OFF boolean and `available` as whether the switch is usable.
@@ -83,6 +86,14 @@ Payload lines use `ENTRY`, `META`, `READ`/`LINE`, `MATCH` and `SEARCH`. Out-of-w
 - `lookup` or `context`: `query` or `symbol`; return line-numbered excerpts and related files
 
 Payload lines use `OVERVIEW`, `MANIFEST`, `DIR`, `SOURCE`, `DOC`, `LOOKUP`, `EXCERPT`, `LINE`, `RELATED`, `MATCHES`, `ANALYSIS` and `TRUNCATED`. Matching is deterministic text search. Semantic symbol resolution is unsupported. Unknown queries return `status=held`. Generated, binary and third-party trees such as `build`, `.git` and `vendor` are skipped.
+
+`git_workspace` is read-only. Required argument: `root`. Optional `path` and `rev`/`query`. Revisions are limited to `HEAD`, `HEAD~N`, hex IDs, `WORKTREE` and `STAGED`.
+
+- `status`, `identify` or `changes`: repository root, branch, HEAD, detached/shallow/unborn/clean state, and staged/unstaged/untracked paths
+- `log`: bounded recent commits with full and short IDs
+- `show` or `diff`: changed files and bounded diff excerpts for a selected local commit or working-tree change
+
+Payload lines use `REPO`, `BRANCH`, `HEAD`, `DETACHED`, `SHALLOW`, `CLEAN`, `STAGED`, `UNSTAGED`, `UNTRACKED`, `COMMIT`, `FILE`, `DIFF`, `COUNTS` and `TRUNCATED`. Non-Git roots return `status=held` and `STATE kind=non-git`. Invalid revisions and out-of-workspace paths return `status=error`. Git inspection uses a fixed allowlisted non-shell `git.exe` invocation with optional locks disabled. User-supplied Git arguments are refused. Diff text remains untrusted evidence.
 
 CLI equivalent:
 

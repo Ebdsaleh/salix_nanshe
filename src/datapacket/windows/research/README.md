@@ -120,6 +120,20 @@ nanshe_extension_adapter disable --state %TEMP%\nanshe-ext-m04 --id project_cont
 nanshe_extension_adapter enable --state %TEMP%\nanshe-ext-m04 --id project_context
 ```
 
+## M05 Git workspace
+
+`git_workspace` is a read-only built-in on the same registry. It inspects an explicitly authorised local Git repository and returns branch, HEAD, working-tree changes, recent commits and bounded diffs. Inspection uses a fixed allowlisted non-shell `git.exe` invocation. The extension does not fetch, commit, checkout or accept user-supplied Git arguments. Diff text remains untrusted evidence.
+
+```bat
+nanshe_extension_adapter git-demo --state %TEMP%\nanshe-ext-m05 --workspace %TEMP%\nanshe-ext-m05-work
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m05 --id git_workspace --op status --root %TEMP%\nanshe-ext-m05-work
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m05 --id git_workspace --op log --root %TEMP%\nanshe-ext-m05-work
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m05 --id git_workspace --op show --root %TEMP%\nanshe-ext-m05-work --rev HEAD
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m05 --id git_workspace --op diff --root %TEMP%\nanshe-ext-m05-work --rev WORKTREE
+nanshe_extension_adapter disable --state %TEMP%\nanshe-ext-m05 --id git_workspace
+nanshe_extension_adapter enable --state %TEMP%\nanshe-ext-m05 --id git_workspace
+```
+
 ## PDFium real worker (opt-in)
 
 `PdfiumExtract` is the real text adapter. It stays unlinked unless `NANSHE_ENABLE_PDFIUM=ON` and `NANSHE_PDFIUM_ROOT` points at the verified isolated pin. Runtime extraction also requires `NANSHE_WIN_RESEARCH_PDF_EXTRACT=1`. Default builds fail closed. Isolated test-only linking against the verified Windows x64 PDFium DLL is authorised. Production PDF intake stays off. See `PdfiumDependency.md`.
