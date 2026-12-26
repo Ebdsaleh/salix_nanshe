@@ -413,7 +413,7 @@ class Client:
         ]
         if connection is not None:
             self.proc, self.s = connection
-            self.peer = (self.proc.pid, os.getuid(), os.getgid())
+            self.peer = None if os.name == "nt" else (self.proc.pid, os.getuid(), os.getgid())
             return
         self.s, other = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         try:
@@ -550,11 +550,14 @@ class Client:
         self.supplied = True
         self.snapshot = snapshot
 
+    def saved(self):
+        return read_saved(self.path)
+
     def prompt(self, message, url=PAGE):
         self.prior_rows = []
         self.user = message.encode()
         if self.previous != "new":
-            data = self.snapshot if self.supplied else read_saved(self.path)
+            data = self.snapshot if self.supplied else self.saved()
             check(self.previous == ("supply:" if self.supplied else "") + digest(data).hex())
             self.prior_rows = snapshot_rows(data, self.key, self.fixture)
         if self.route == "page":
@@ -655,7 +658,7 @@ class Client:
         if self.outcome == 1:
             current = (self.cid, self.cancels + 1, self.final, self.user, self.body)
             self.test.pins[self.key] = verify_snapshot(
-                read_saved(self.path), self.key, self.fixture, self.prior_rows, current
+                self.saved(), self.key, self.fixture, self.prior_rows, current
             )
 
     def finish(self, code=2):

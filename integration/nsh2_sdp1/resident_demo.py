@@ -2,7 +2,8 @@
 import json
 import os
 from pathlib import Path
-import select
+import queue
+import threading
 import signal
 import subprocess
 import sys
@@ -14,6 +15,16 @@ from witness import check, digest, snapshot_rows
 EXE = Path(sys.argv[1]).resolve()
 KEY = "a" * 32
 CLI = Path(__file__).with_name("resident.py")
+
+
+def bounded_read(stream, timeout, line=False):
+    output = queue.Queue(1)
+
+    def read():
+        output.put(stream.readline() if line else os.read(stream.fileno(), 65536))
+
+    threading.Thread(target=read, daemon=True).start()
+    return output.get(timeout=timeout)
 
 
 def run(store, model, prompts, pin="new", profile="granite", allowed=0):
@@ -31,15 +42,18 @@ def stream_stop(store, model):
     child = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, bufsize=0)
     try:
-        child.stdin.write(b"stream\nagain\n/quit\n")
+        # CTest may lack a Windows console. Use the operator's first-preview
+        # Stop command there, preserving the same Cancel and CancelAck checks.
+        scripted = os.name == "nt"
+        child.stdin.write((b"/preview-stop " if scripted else b"") + b"stream\nagain\n/quit\n")
         end = time.monotonic() + 30
         pieces = [[], []]
         terminals = []
         pending = b""
         while len(terminals) < 2:
             left = end - time.monotonic()
-            check(left > 0 and select.select([child.stdout], [], [], left)[0])
-            data = os.read(child.stdout.fileno(), 65536)
+            check(left > 0)
+            data = bounded_read(child.stdout, left)
             check(data)
             lines = (pending + data).split(b"\n")
             pending = lines.pop()
@@ -47,7 +61,7 @@ def stream_stop(store, model):
                 event = json.loads(line)
                 if event["event"] == "preview":
                     pieces[len(terminals)].append(event["text"])
-                    if len(pieces[0]) == 1 and not terminals:
+                    if not scripted and len(pieces[0]) == 1 and not terminals:
                         child.send_signal(signal.SIGINT)
                 if event["event"] == "terminal":
                     terminals.append(event)
@@ -57,7 +71,9 @@ def stream_stop(store, model):
         check(len(pieces[1]) > 1 and b["text"].startswith("".join(pieces[1])))
         check(a["load_serial"] == b["load_serial"] == 1 and a["pin"] == b["pin"] == "new")
         check(not (store / (KEY + ".sdp")).exists())
-        print("PASS Ctrl+C during streaming, CancelAck, next partial turn, no commit",
+        check(pieces[0])
+        print("PASS", "first-preview Stop" if scripted else "Ctrl+C",
+              "during streaming, CancelAck, next partial turn, no commit",
               [len(x) for x in pieces], "preview events", len(b["text"]), "terminal bytes")
     finally:
         child.stdin.close()
@@ -70,8 +86,7 @@ def idle_handoff(root):
     cmd = [sys.executable, "-B", CLI, EXE, root / "idle", KEY, "granite", model, "--pool-mib", "96"]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, text=True) as idle:
-        check(select.select([idle.stdout], [], [], 15)[0])
-        check(json.loads(idle.stdout.readline())["event"] == "ready")
+        check(json.loads(bounded_read(idle.stdout, 15, line=True))["event"] == "ready")
         competing = run(root / "successor", model, "take over\n/quit\n")
         check(competing[-1]["committed"])
         check(idle.wait(timeout=10) == 0)

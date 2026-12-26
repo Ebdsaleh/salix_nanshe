@@ -306,9 +306,20 @@ void modelStartup(const std::wstring &granite, const std::wstring &qwen) {
         Child under(launch);
         refused([&] { Child busy(launch); });
         refused([&] { under.connect(now() + 10000); });
-        // The 1 MiB operator RAM ceiling is a measured pressure veto (52),
-        // not a missing aggregate pool reservation (51).
-        NSH_LOCAL_CHECK(under.retire(now() + 5000, 52).empty());
+        // Ledger::choose cannot fit the fixed scratch charge in 1 MiB.
+        // Host pressure is a separate veto and must not mask this assertion.
+        NSH_LOCAL_CHECK(under.retire(now() + 5000, 51).empty());
+        NSH_LOCAL_CHECK(under.resourceReport().find(R"("limit":"buffer_budget")") != std::string::npos);
+    }
+    {
+        auto measured = launch;
+        measured.policy.ramMiB = 0;
+        measured.policy.rssMiB = 1;
+        std::cerr << "startup phase=measured working set refusal" << std::endl;
+        Child pressure(measured);
+        refused([&] { pressure.connect(now() + 10000); });
+        NSH_LOCAL_CHECK(pressure.retire(now() + 5000, 52).empty());
+        NSH_LOCAL_CHECK(pressure.resourceReport().find(R"("limit":"rss_ceiling")") != std::string::npos);
     }
     launch.policy.ramMiB = 65;
     for (bool useQwen : {false, true}) {

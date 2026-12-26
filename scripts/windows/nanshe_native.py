@@ -29,9 +29,9 @@ from nanshe_evidence_inputs import local
 CASES = {"sdp1." + s for s in ("vectors", "golden", "pool", "compiler")}
 CASES.update(
     "sdp1.windows." + s
-    for s in ["startup", "peer", "store", "restart", "stop", "negative", "loss", "crash", "research"]
+    for s in ["resident", "startup", "peer", "store", "restart", "stop", "negative", "loss", "crash", "research"]
 )
-TARGETS = ("nanshe-packet", "packet_vectors", "packet_pool", "packet_witness")
+TARGETS = ("nanshe-packet", "packet_vectors", "packet_pool", "packet_witness", "packet_resident")
 CONFIG = {
     "CMAKE_BUILD_TYPE": "Debug",
     "NANSHE_ENABLE_LLAMA": "ON",
@@ -129,7 +129,7 @@ def inspect_config(build, record):
 
 def inventory(build, record):
     for target in TARGETS:
-        p = build / (target + ".exe")
+        p = build / (target + (".dll" if target == "packet_resident" else ".exe"))
         require(p.is_file() and local(p), "missing or unsafe expected executable")
         with p.open("rb") as f:
             header = f.read(64)
@@ -232,7 +232,7 @@ def campaign(r, work):
     g.begin("test-integrity", "verify all required CTest cases and JUnit outcomes")
     require("ctest.xml" in r.files, "missing or oversized JUnit")
     validate_xml(r.files["ctest.xml"])
-    r.rows["Native compile / CTest"] = f"PASS {len(CASES)}/{len(CASES)} including synthetic CPU startup"
+    r.rows["Native compile / CTest"] = f"PASS {len(CASES)}/{len(CASES)} including synthetic CPU startup and resident chat"
 
 
 class Native(Report):

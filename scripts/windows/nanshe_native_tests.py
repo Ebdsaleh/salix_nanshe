@@ -56,7 +56,7 @@ def simulate(self,stage,*args,**opts):
         if scenario=="timeout":
             return real(self,stage,sys.executable,"-c","import time;time.sleep(4)",timeout=.1)
         for name in TARGETS:
-            f=Path(args[2])/(name+".exe")
+            f=Path(args[2])/(name+(".dll" if name=="packet_resident" else ".exe"))
             f.write_bytes(b"MZ"+b"\0"*58+(64).to_bytes(4,"little")+b"PE\0\0"+(b"XX" if scenario=="wrong-arch" else b"\x64\x86"))
     if stage=="discovery":
         self.begin(stage,"ctest discovery")
@@ -171,7 +171,7 @@ class NativeLauncher(unittest.TestCase):
         old = {p: p.read_bytes() for p in self.dest.iterdir()}
         out = self.run_case("success", 0, direct=True)
         self.assertIn("NOT_RUN", out)
-        self.assertIn("PASS 13/13", out)
+        self.assertIn("PASS 14/14", out)
         self.assertEqual(len(list(self.dest.iterdir())), 4)
         for p, data in old.items():
             self.assertEqual(p.read_bytes(), data)

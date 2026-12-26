@@ -19,7 +19,8 @@ std::wstring leaf(const std::string &name) {
     return wide(name);
 }
 } // namespace
-Store::Store(const std::string &path, bool create) {
+Store::Store(const std::string &path, bool create) : Store(path, create, false) {}
+Store::Store(const std::string &path, bool create, bool reader) {
     auto p = wide(path);
     NSH_LOCAL_CHECK(p.size() > 3 && p.size() <= 210 && p.substr(1, 2) == L":\\" &&
                     ((p[0] >= L'A' && p[0] <= L'Z') || (p[0] >= L'a' && p[0] <= L'z')) &&
@@ -47,6 +48,8 @@ Store::Store(const std::string &path, bool create) {
             break;
         start = end + 1;
     }
+    if (reader)
+        return; // Snapshot reader still pins every component and verifies owner ACLs.
     lock = Handle(CreateFileW((directory + L".turn.lock").c_str(), DELETE | GENERIC_READ, 0, sec.attributes(),
                               CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     NSH_LOCAL_CHECK(bool(lock));

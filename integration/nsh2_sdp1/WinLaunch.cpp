@@ -76,7 +76,7 @@ Handle launchOne(const std::wstring &exe, std::wstring command, HANDLE inherited
     Handle thread(pi.hThread);
     return Handle(pi.hProcess);
 }
-Child::Child(const Options &o) : path(fresh()), name(token()), key(o.key) {
+Child::Child(const Options &o) : path(o.residentPath.empty() ? fresh() : o.residentPath), name(token()), key(o.key) {
     NSH_LOCAL_CHECK(std::filesystem::path(o.executable).is_absolute() && key.size() == 32 &&
                     key.find_first_not_of("0123456789abcdef") == key.npos && key != std::string(32, '0') &&
                     (o.pin == "new" ||
@@ -87,12 +87,14 @@ Child::Child(const Options &o) : path(fresh()), name(token()), key(o.key) {
                      (research && (o.model.empty() ? o.network == "scripted" : o.network == "online"))));
     NSH_LOCAL_CHECK(!o.supervised || !o.model.empty());
     NSH_LOCAL_CHECK(!o.report || o.supervised);
+    persistent = !o.residentPath.empty();
+    NSH_LOCAL_CHECK(!persistent || (o.supervised && !o.report && !research && !o.policy.gpuLayers));
     measure = o.report;
     const auto settings = o.policy.arguments(o.model.empty());
     auto parent = duplicate(GetCurrentProcess(), rights, true);
     HANDLE inherited = parent.get();
-    auto cmd = argument(o.executable) + L" --windows " + argument(wide(path)) + L" " + wide(key) + L" " +
-               wide(o.pin == "new" ? o.pin : "supply:" + o.pin) + L" " + argument(wide(o.route)) + L" " +
+    auto cmd = argument(o.executable) + (persistent ? L" --windows-resident " : L" --windows ") + argument(wide(path)) + L" " + wide(key) + L" " +
+               wide(persistent || o.pin == "new" ? o.pin : "supply:" + o.pin) + L" " + argument(wide(o.route)) + L" " +
                argument(wide(o.network)) +
                (o.model.empty() ? L" fixture "
                 : o.policy.qwen ? L" qwen4 "
@@ -112,7 +114,7 @@ Child::Child(const Options &o) : path(fresh()), name(token()), key(o.key) {
     bool created = false;
     try {
         {
-            Store store(path, true);
+            Store store(path, !persistent || !std::filesystem::exists(wide(path)));
             created = true;
             if (o.supervised)
                 permit = store.holdStartup();
@@ -122,7 +124,7 @@ Child::Child(const Options &o) : path(fresh()), name(token()), key(o.key) {
         child = launchOne(o.executable, std::move(cmd), inherited);
     } catch (...) {
         permit = Handle{};
-        if (created)
+        if (created && !persistent)
             RemoveDirectoryW(wide(path).c_str());
         throw;
     }
@@ -138,6 +140,11 @@ void Child::collect(const Store &store) noexcept {
 }
 Child::~Child() {
     disconnect();
+    if (persistent) {
+        if (!retired && child)
+            WaitForSingleObject(child.get(), 1000);
+        return;
+    }
     // The VCCC client can abandon a turn before retire(), e.g. a journal
     // refusal. Close both ends first, then give the cooperative child a bounded
     // chance to exit. A timeout or unexpected exit never confirms a receipt.

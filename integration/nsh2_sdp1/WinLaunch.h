@@ -16,6 +16,7 @@ struct Options {
     ModelPolicy policy{};
     bool supervised = false;
     bool report = false;
+    std::string residentPath; // Local operator only. Never delete persistent history.
 };
 struct ModelSlot;
 class Child {
@@ -24,7 +25,7 @@ class Child {
     std::unique_ptr<ModelSlot> slot;
     Id startupLimit = 0;
     std::unique_ptr<Link> channel;
-    bool retired = false, measure = false;
+    bool retired = false, measure = false, persistent = false;
     std::string metrics;
     void collect(const Store &store) noexcept;
 

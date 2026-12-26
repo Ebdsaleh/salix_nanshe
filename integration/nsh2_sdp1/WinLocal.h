@@ -64,7 +64,7 @@ class Link {
     mutable Handle tx;
     DWORD pid;
     using Transfer = pipe::Transfer<PipeOperation>;
-    mutable std::unique_ptr<Transfer> input;
+    mutable std::unique_ptr<Transfer> input, preview;
     void arm(DWORD capacity) const;
     void alive() const;
 
@@ -77,6 +77,10 @@ class Link {
         return pid;
     }
     bool ready(int timeout) const;
+    Handle copyPeer() const;
+    void notify(const Bytes &, bool optional = false) const;
+    void bootstrap() const { raw(Bytes{0}, now() + 5000); }
+    Bytes record(Id limit) const { return message(limit, 1); }
     void raw(const Bytes &, Id limit) const;
     Bytes message(Id limit,
                   DWORD capacity) const; // empty only for positive directional close
@@ -89,9 +93,13 @@ class Store {
     std::vector<Handle> pinned;
     std::wstring directory;
     Handle lock;
+    Store(const std::string &, bool create, bool reader);
 
   public:
     explicit Store(const std::string &path, bool create = false);
+    static Bytes snapshot(const std::string &path, const std::string &name) {
+        return Store(path, false, true).load(name);
+    }
     void publishReport(const std::string &data) const;
     std::string takeReport() const;
     Handle holdStartup() const;

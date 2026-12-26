@@ -349,7 +349,6 @@ void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, 
         throw;
     }
 }
-#ifndef _WIN32
 // Private operator supervision. Each inherited channel runs an unchanged,
 // single-use Profile 1 transcript. Preview packets never enter that transcript.
 void session(const Link &control, std::unique_ptr<Worker> &worker, History &history, Turn &turn,
@@ -362,6 +361,10 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
         while (!control.ready(50)) {
             if (now() >= idle || Reservation::waiting()) {
                 control.notify(Bytes{'Y'});
+#ifdef _WIN32
+                // Keep the pinned process alive until the controller has consumed Yield.
+                require(control.record(now() + 5000) == Bytes{'Q'});
+#endif
                 return;
             }
             const auto sample = observe(now());
@@ -371,7 +374,14 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
         if (command == Bytes{'Q'})
             break;
         require(command == Bytes{'N'} && turn.reservation.valid());
+#ifdef _WIN32
+        (void)fd;
+        const auto name = win::token();
+        control.notify(Bytes(name.begin(), name.end()));
+        Link channel(control.copyPeer(), name, true, now() + 5000);
+#else
         Link channel(fd);
+#endif
         history.nextTurn();
         turn.correlation = 0;
         turn.preview = [&control, &turn, last = std::size_t{0}](std::string_view prefix) mutable {
@@ -394,11 +404,13 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
         put(done, current.load_serial, 8);
         put(done, current.unload_count, 8);
         control.notify(done);
+#ifdef _WIN32
+        require(control.record(now() + 5000) == Bytes{'R'});
+#endif
         if (!turn.reservation.valid())
             break;
     }
 }
-#endif
 } // namespace
 
 int launch(int argc, char **argv) {
@@ -465,7 +477,11 @@ int launch(int argc, char **argv) {
     // No options supplied by packet content. One explicit launch per user
     // gesture.
 #ifdef _WIN32
-    require(argc >= 10 && argc <= 26 && std::string(argv[1]) == "--windows");
+    const bool resident = argc >= 11 && std::string(argv[1]) == "--windows-resident";
+    require(argc >= 10 && argc <= 26 && (resident || std::string(argv[1]) == "--windows"));
+    std::vector<int> channels;
+    if (resident)
+        channels.resize(16);
     auto parent = win::launcher(argv[9]);
     constexpr int modelIndex = 10;
 #else
@@ -516,10 +532,9 @@ int launch(int argc, char **argv) {
         ++first;
     }
     turn.policy = options(backend, std::vector<std::string>(argv + first, argv + argc));
-#ifndef _WIN32
     if (resident)
-        require(supervised && !turn.ledger.report && !turn.policy.gpuLayers);
-#endif
+        require(supervised && !turn.ledger.report && !turn.policy.gpuLayers &&
+                route == "chat" && network == "offline");
     turn.online = network == "online";
     turn.scriptedWeb = network == "scripted";
     require(network == "offline" || (turn.mode != Mode::Chat &&
@@ -591,11 +606,12 @@ int launch(int argc, char **argv) {
     link.bootstrap();
 #endif
     try {
-#ifndef _WIN32
-        if (resident)
-            session(link, worker, history, turn, argv[3], channels);
-        else
+        if (resident) {
+#ifdef _WIN32
+            link.bootstrap();
 #endif
+            session(link, worker, history, turn, argv[3], channels);
+        } else
             serve(link, worker, history, turn, argv[3]);
     } catch (...) {
         retire();

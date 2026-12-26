@@ -141,6 +141,29 @@ struct PipeOperation {
     }
 };
 Link::~Link() = default;
+Handle Link::copyPeer() const {
+    alive();
+    HANDLE h = nullptr;
+    NSH_LOCAL_CHECK(DuplicateHandle(GetCurrentProcess(), peer.get(), GetCurrentProcess(), &h,
+                                    0, FALSE, DUPLICATE_SAME_ACCESS));
+    return Handle(h);
+}
+// Never stall the worker behind an operator rendering provisional output.
+// Only the worker touches preview until its future is joined. Drain before Done.
+void Link::notify(const Bytes &data, bool optional) const {
+    alive();
+    NSH_LOCAL_CHECK(tx && !data.empty() && data.size() <= maxMessage);
+    if (preview) {
+        if (optional && !preview->poll(0))
+            return;
+        preview->finish(optional ? 0 : 5000);
+        preview.reset();
+    }
+    if (optional)
+        preview = std::make_unique<Transfer>(pipe::Action::Write, tx.get(), peer.get(), data);
+    else
+        raw(data, now() + 5000);
+}
 Link::Link(Handle process, const std::string &name, bool endpoint, Id limit, const std::atomic<bool> *stop)
     : peer(std::move(process)), pid(GetProcessId(peer.get())) {
     authenticate(peer.get(), pid);
