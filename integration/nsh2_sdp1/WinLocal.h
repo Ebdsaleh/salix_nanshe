@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include "PipeTransfer.h"
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -96,6 +97,7 @@ class Store {
     Handle holdStartup() const;
     bool startupHeld() const;
     Bytes load(const std::string &name) const;
-    void publish(const std::string &name, Id id, const Bytes &bytes) const;
+    void publish(const std::string &name, Id id, const Bytes &bytes,
+                 const std::function<bool()> &authorize) const;
 };
 } // namespace interop::win

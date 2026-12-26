@@ -199,6 +199,52 @@ class Sustained(unittest.TestCase):
         self.submit(job)
         return self.verify(job)
 
+    def test_two_slot_waves_with_cancellation_and_replay(self):
+        cap = "--pool-mib=180"
+        wait = "--pool-wait-ms=5000"
+        for key in ("active", "survivor", "first", "next"):
+            self.settle(self.start(key, cap))
+        for wave in range(3):
+            previous = self.pins.copy()
+            active = self.start("active", cap, kind="cancel")
+            survivor = self.start("survivor", cap)
+            stopped = self.launch("stopped", cap, wait)
+            self.depth(1)
+            first = self.launch("first", cap, wait, kind="duplicate" if wave == 1 else "complete")
+            self.depth(2)
+            following = self.launch("next", cap, wait)
+            self.depth(3)
+            marker = self.root / "stopped" / "stop"
+            marker.touch()
+            self.assertEqual(self.receive(stopped, "load_cancelled")["code"], 54)
+            marker.unlink()
+            self.depth(2)
+            self.submit(active, "x" * 850)
+            self.verify(active, 5)
+            one = self.receive(first)
+            self.depth(1)
+            pool = status("pool")
+            self.assertEqual(pool["active"], 2)
+            self.assertLessEqual(pool["ram_reserved_bytes"], 180 * MIB)
+            self.assertFalse(select.select([following[1].stdout], [], [], 0)[0])
+            self.submit(first)
+            self.verify(first, duplicate=wave == 1)
+            two = self.receive(following)
+            self.depth(0)
+            self.submit(survivor)
+            self.submit(following)
+            self.verify(survivor)
+            self.verify(following)
+            self.idle()
+            for key, pin in previous.items():
+                self.assertEqual(self.pins[key] == pin, key == "active" or (key == "first" and wave == 1))
+            print("WAVE", json.dumps(dict(wave=wave, pool=pool, grants=["first", "next"],
+                                          wait_ms=[one["wait_ms"], two["wait_ms"]],
+                                          retired=status("pool")["active"])))
+        self.settle(self.start("active", cap))
+        self.settle(self.start("stopped", cap))
+        self.idle()
+
     def test_fifo_and_multiple_rotations(self):
         for turn in range(3):
             holder = self.start("holder", "--pool-mib=96")

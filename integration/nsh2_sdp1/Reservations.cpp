@@ -201,17 +201,17 @@ class Registry {
 };
 struct Transaction {
     Registry &reg;
-    explicit Transaction(Registry &r, const Startup *startup = nullptr) : reg(r) {
+    explicit Transaction(Registry &r, const Startup *startup = nullptr, Id until = UINT64_MAX) : reg(r) {
         for (int n = 0; n < 50; ++n) {
             // Do not spend the whole 100 ms contention window after a
             // controller has cancelled or its absolute load deadline expired.
             if (startup)
                 startup->check();
-            if (reg.lock(0)) {
-                if (startup)
-                    startup->check();
+            if (clockMs() >= until)
+                break;
+            // Check again in the caller, after the guard is fully constructed.
+            if (reg.lock(0))
                 return;
-            }
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
         if (startup)
@@ -281,6 +281,28 @@ struct Queue {
         file.data(slot, mine, true);
         return true;
     }
+    // Register before probing the backend. A slow first device probe must not
+    // let fast followers acquire its place. Never sleep or probe under lock.
+    bool awaitHead(Registry &active, const Startup &startup, Id until) {
+        for (;;) {
+            startup.check();
+            {
+                Transaction guard(active, &startup, until);
+                startup.check();
+                const auto now = clockMs();
+                if (now >= until)
+                    return false;
+                const auto line = inspect(now);
+                if (!slot && !enqueue(line, now, until))
+                    return false;
+                if (!line.first || line.first == slot)
+                    return true;
+            }
+            const auto now = clockMs();
+            if (now < until)
+                std::this_thread::sleep_for(std::chrono::milliseconds(std::min<Id>(5, until - now)));
+        }
+    }
     void leave() {
         if (slot)
             file.lock(slot, false);
@@ -314,6 +336,17 @@ void adapt(Ledger &l, const ModelPolicy &p, const Totals &others) {
 } // namespace
 
 struct Reservation::State {
+    // A fork inherits the open file description, never authority to use it.
+    // Check before locking: unlocking a shared OFD could unlock the parent.
+    static Id process() noexcept {
+#ifdef _WIN32
+        return GetCurrentProcessId();
+#else
+        return static_cast<Id>(getpid());
+#endif
+    }
+    const Id creator = process();
+    bool local() const noexcept { return creator == process(); }
     Registry reg;
     unsigned slot = 0;
     bool revoked = false;
@@ -351,14 +384,27 @@ struct Reservation::State {
             return Limit::Unknown;
         if (!slot && l.context)
             adapt(l, p, totals);
+        // Shrink the pre-load KV plan against the selected PCI bucket, even
+        // when RAM is plentiful. Never migrate a layer to another backend.
+        if (!slot && device && l.context && l.cost.layers) {
+            Id ceiling = totals.gpuCap;
+            cap(ceiling, Id(p.poolVramMiB) * mib);
+            if (ceiling) {
+                const Id room = ceiling > totals.gpu ? ceiling - totals.gpu : 0;
+                const Id stride = l.cost.kv / l.context;
+                require(stride && stride * l.context == l.cost.kv);
+                while (l.context > 256 && l.projectedDevice(p) > room) {
+                    l.context -= 256;
+                    l.cost.kv = stride * l.context;
+                    l.warning = l.reduced = true;
+                    l.tokens = l.tokenLimit(p.tokens);
+                }
+            }
+        }
         if (device && !l.deviceRoom(p, device->available, device->total, true))
             return Limit::Device;
         Entry row;
-#ifdef _WIN32
-        row.owner = GetCurrentProcessId();
-#else
-        row.owner = static_cast<Id>(getpid());
-#endif
+        row.owner = creator;
         row.owner |= Id(l.deviceKey) << 32;
         row.birth = slot ? mine.birth : now;
         row.expiry = now + p.leaseMs;
@@ -422,7 +468,7 @@ Reservation::Reservation() = default;
 Reservation::~Reservation() = default;
 void Reservation::acquire(const ModelPolicy &p, const Startup &startup, Ledger &l,
                           const std::function<DeviceSample()> &probe) {
-    require(!state);
+    require(!state && !retired);
     p.validate(false);
     const Id until = std::min(startup.deadline, clockMs() + p.poolWaitMs);
     Limit why = Limit::Buffers;
@@ -438,13 +484,21 @@ void Reservation::acquire(const ModelPolicy &p, const Startup &startup, Ledger &
             throw StartupError{Start::Reservation};
         }
     }
+    if (p.poolVramMiB && l.context && l.cost.layers) {
+        auto minimum = l;
+        minimum.cost.kv = l.cost.kv / l.context * 256;
+        if (minimum.projectedDevice(p) > Id(p.poolVramMiB) * mib) {
+            l.blocked(Limit::Device);
+            throw StartupError{Start::DeviceBudget};
+        }
+    }
     try {
         state = std::make_unique<State>();
         state->revoked = true;
         Queue queue;
         for (;;) {
             startup.check();
-            if (queue.slot && clockMs() >= until)
+            if (p.poolWaitMs && !queue.awaitHead(state->reg, startup, until))
                 break;
             DeviceSample device;
             if (p.gpuLayers) {
@@ -457,7 +511,7 @@ void Reservation::acquire(const ModelPolicy &p, const Startup &startup, Ledger &
             const auto usage = observe(clockMs());
             startup.check();
             {
-                Transaction guard(state->reg, &startup);
+                Transaction guard(state->reg, &startup, queue.slot ? until : UINT64_MAX);
                 startup.check();
                 const Id now = clockMs();
                 if (queue.slot && now >= until)
@@ -475,6 +529,11 @@ void Reservation::acquire(const ModelPolicy &p, const Startup &startup, Ledger &
                         // A grant can race an external startup stop or deadline.
                         // Never enter model allocation with a cancelled grant.
                         startup.check();
+                        const auto granted = clockMs();
+                        if ((queue.slot && granted >= until) || granted >= state->mine.expiry) {
+                            why = Limit::Buffers;
+                            break;
+                        }
                         queue.leave();
                         l = trial;
                         state->revoked = false;
@@ -485,7 +544,7 @@ void Reservation::acquire(const ModelPolicy &p, const Startup &startup, Ledger &
                         break;
                     }
                 }
-                if (!queue.slot && (!p.poolWaitMs || !queue.enqueue(line, now, until)))
+                if (!queue.slot)
                     break;
             }
             const auto now = clockMs();
@@ -516,9 +575,11 @@ void Reservation::acquire(const ModelPolicy &p, const Startup &startup, Ledger &
 }
 Limit Reservation::sample(const ModelPolicy &p, const HostUse &u, Ledger &l) {
     try {
+        if (retired)
+            return Limit::Buffers;
         if (!state)
             state = std::make_unique<State>();
-        if (state->revoked)
+        if (!state->local() || state->revoked)
             return Limit::Buffers;
         state->revoked = true;
         Transaction guard(state->reg);
@@ -536,7 +597,7 @@ Limit Reservation::sample(const ModelPolicy &p, const HostUse &u, Ledger &l) {
     }
 }
 void Reservation::withdraw(const HostUse &usage, const Buffers &buffers) noexcept {
-    if (!state || !state->slot)
+    if (!state || !state->local() || !state->slot)
         return;
     state->revoked = true;
     try {
@@ -553,13 +614,25 @@ void Reservation::withdraw(const HostUse &usage, const Buffers &buffers) noexcep
 }
 bool Reservation::valid() noexcept {
     try {
-        if (!state || state->revoked)
+        if (!state || !state->local() || state->revoked)
             return false;
         Transaction guard(state->reg);
         return state->matches(clockMs());
     } catch (...) {
         return false;
     }
+}
+bool Reservation::consumeReceipt() noexcept {
+    // Called only by the connection owner after worker retirement and EOF.
+    // Retain the kernel charge through model destruction, even on failure.
+    const bool live = valid();
+    if (state)
+        state->revoked = true;
+    return live;
+}
+void Reservation::retire() noexcept {
+    retired = true;
+    state.reset(); // Close our own handle. Never clear a row by PID or slot number.
 }
 std::string Reservation::contention() {
     Registry reg;

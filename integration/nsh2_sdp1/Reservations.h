@@ -14,6 +14,7 @@ struct DeviceSample {
 class Reservation {
     struct State;
     std::unique_ptr<State> state;
+    bool retired = false;
 
   public:
     Reservation();
@@ -26,6 +27,9 @@ class Reservation {
     // Local governor veto: record observed debt without renewing a grant.
     void withdraw(const HostUse &, const Buffers &) noexcept;
     bool valid() noexcept;
+    bool consumeReceipt() noexcept;
+    // Connection owner only, after joining the worker and unloading the model.
+    void retire() noexcept;
     static std::string snapshot();
     static std::string contention();
 };

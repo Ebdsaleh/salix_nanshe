@@ -274,7 +274,9 @@ void serve(const Link &link, Worker &worker, History &history, Turn &turn, const
         require(!(final[36] & 8));
         if (final[0] == static_cast<unsigned>(core::TurnOutcome::Completed)) {
             require(turn.fixture || turn.reservation.valid());
-            history.commit(id, user, answer, final, input);
+            history.commit(id, user, answer, final, input, [&]() noexcept {
+                return (turn.fixture || turn.reservation.consumeReceipt()) && now() < d.receipt;
+            });
         }
     } catch (...) {
         link.abandon();
@@ -426,6 +428,13 @@ int launch(int argc, char **argv) {
             std::fputs("resource report unavailable\n", stderr);
         }
     };
+    // Snapshot reporting can block on a slow controller. Release the charge
+    // after positive join and engine destruction, before writing diagnostics.
+    auto retire = [&] {
+        worker.reset();
+        turn.reservation.retire();
+        report();
+    };
     const auto fault = attempt([&] {
         auto engine = makeEngine(turn, history);
         if (!turn.fixture)
@@ -442,8 +451,7 @@ int launch(int argc, char **argv) {
                      turn.policy.gpuLayers ? "cuda" : "cpu", reason(fault));
         if (fault == Start::Allocation)
             turn.ledger.blocked(Limit::Allocation);
-        worker.reset();
-        report();
+        retire();
         return supervised ? static_cast<int>(fault) : 2;
     }
     turn.startup.cancelled = {};
@@ -455,12 +463,10 @@ int launch(int argc, char **argv) {
     try {
         serve(link, *worker, history, turn, argv[3]);
     } catch (...) {
-        worker.reset();
-        report();
+        retire();
         throw;
     }
-    worker.reset();
-    report();
+    retire();
     return 0;
 }
 } // namespace interop

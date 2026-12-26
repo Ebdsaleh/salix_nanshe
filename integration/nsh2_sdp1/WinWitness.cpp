@@ -368,15 +368,18 @@ void peer() {
     // includes rights explicitly forbidden on this channel.
     refused([&] { Security(false).verify(h.get()); });
     for (DWORD access : {DWORD(GENERIC_WRITE), DWORD(FILE_CREATE_PIPE_INSTANCE)}) {
-        Handle denied(
-            CreateFileW(name.c_str(), access, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+        HANDLE raw = CreateFileW(name.c_str(), access, 0, nullptr, OPEN_EXISTING,
+                                 FILE_FLAG_OVERLAPPED, nullptr);
+        const DWORD status = raw == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+        Handle denied(raw);
         // Capture the outcome before Handle destruction or any diagnostic
         // call changes the thread-local last-error value. A successful open
         // is a security failure even when GetLastError() happens to be zero.
-        const DWORD status = denied ? ERROR_SUCCESS : GetLastError();
-        if (denied)
-            fail(__FILE__, __LINE__, ERROR_INVALID_ACCESS);
-        NSH_LOCAL_CHECK(status == ERROR_ACCESS_DENIED);
+        if (denied || status != ERROR_ACCESS_DENIED) {
+            std::cerr << "pipe ACL requested=" << access << " opened=" << bool(denied)
+                      << " status=" << status << '\n';
+            fail(__FILE__, __LINE__, denied ? ERROR_INVALID_ACCESS : status);
+        }
     }
     // A second server instance and a pre-existing receiver name both fail closed.
     Handle clash(CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
@@ -410,8 +413,11 @@ void storage() {
         refused([&] { s.load(first + ".sdp:stream"); });
         refused([&] { Store bad(path + "\\.."); });
         NSH_LOCAL_CHECK(s.load(file).empty());
-        s.publish(file, 1, Bytes{1, 2});
-        s.publish(file, 2, Bytes{3, 4});
+        const auto allow = [] { return true; };
+        s.publish(file, 1, Bytes{1, 2}, allow);
+        refused([&] { s.publish(file, 2, Bytes{3, 4}, [] { return false; }); });
+        NSH_LOCAL_CHECK(s.load(file) == (Bytes{1, 2}));
+        s.publish(file, 2, Bytes{3, 4}, allow);
         NSH_LOCAL_CHECK(s.load(file) == Bytes({3, 4}));
         NSH_LOCAL_CHECK(CreateHardLinkW(alias.c_str(), full.c_str(), nullptr) != 0);
         refused([&] { s.load(file); });
@@ -452,29 +458,28 @@ void crash(const std::wstring &self) {
                        std::to_wstring(reinterpret_cast<uintptr_t>(gate.get()));
     Handle controller = launchOne(self, std::move(cmd), gate.get());
     DWORD status = 0;
-    NSH_LOCAL_CHECK(AssignProcessToJobObject(job.get(), controller.get()) && SetEvent(gate.get()) &&
+    BOOL member = FALSE;
+    NSH_LOCAL_CHECK(AssignProcessToJobObject(job.get(), controller.get()) &&
+                    IsProcessInJob(controller.get(), job.get(), &member) && member &&
+                    SetEvent(gate.get()) &&
                     WaitForSingleObject(controller.get(), 20000) == WAIT_OBJECT_0 &&
                     GetExitCodeProcess(controller.get(), &status) && status == 71);
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info{};
-    auto limit = now() + 12000;
-    do {
-        NSH_LOCAL_CHECK(now() < limit &&
-                        QueryInformationJobObject(job.get(), JobObjectBasicAccountingInformation, &info,
-                                                  sizeof info, nullptr));
-        if (info.ActiveProcesses)
-            Sleep(5);
-    } while (info.ActiveProcesses);
-    // Job accounting is eventually consistent. Wait for both child exits
-    // and their accounting records, not just ActiveProcesses reaching zero.
-    const auto accountedUntil = now() + 3000;
-    while (info.TotalProcesses < 2 && now() < accountedUntil) {
+    // Both invariants must hold in ONE sample. A second accounting poll
+    // can reveal a child that was still absent from the initial snapshot.
+    const auto limit = now() + 15000;
+    for (;;) {
+        NSH_LOCAL_CHECK(QueryInformationJobObject(job.get(), JobObjectBasicAccountingInformation,
+                                                  &info, sizeof info, nullptr));
+        if (info.TotalProcesses == 2 && info.ActiveProcesses == 0)
+            break;
+        if (info.TotalProcesses > 2 || now() >= limit) {
+            std::cerr << "crash job total=" << info.TotalProcesses << " active=" << info.ActiveProcesses
+                      << " terminated=" << info.TotalTerminatedProcesses << '\n';
+            fail(__FILE__, __LINE__, info.TotalProcesses > 2 ? ERROR_INVALID_DATA : ERROR_TIMEOUT);
+        }
         Sleep(5);
-        const BOOL ok = QueryInformationJobObject(job.get(), JobObjectBasicAccountingInformation,
-                                                  &info, sizeof info, nullptr);
-        NSH_LOCAL_CHECK(ok != 0);
     }
-    if (info.TotalProcesses != 2)
-        fail(__FILE__, __LINE__, ERROR_INVALID_DATA);
     unsigned count = 0;
     for (auto &entry : fs::directory_iterator(root)) {
         NSH_LOCAL_CHECK(++count == 1 && entry.path().filename().wstring().find(L"Nanshe-") == 0);

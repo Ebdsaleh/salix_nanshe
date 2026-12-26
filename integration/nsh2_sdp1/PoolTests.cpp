@@ -3,6 +3,10 @@
 #include <future>
 #include <iostream>
 #include <thread>
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 using namespace interop;
 // Preserve the exact failing predicate in developer and native CTest output.
 #define CHECK_POOL(expr)                                                                                     \
@@ -36,11 +40,54 @@ int main() {
     l.vramBefore = 2048 * mb;
     l.vramTotal = 4096 * mb;
     l.deviceEstimate = 66 * mb;
+    // Real reservation path, injected PCI sample (no claim of CUDA execution).
+    {
+        auto policy = p;
+        policy.poolMiB = 512;
+        policy.poolVramMiB = 136;
+        Ledger first, second;
+        first.context = first.requested = 2048;
+        first.cost = {mb, 4 * mb, 2048, 2};
+        second = first;
+        Reservation a, b;
+        const auto probe = [&] { return DeviceSample{2048 * mb, 4096 * mb, pciKey("0000:01:00.0")}; };
+        a.acquire(policy, Startup{UINT64_MAX, {}}, first, probe);
+        b.acquire(policy, Startup{UINT64_MAX, {}}, second, probe);
+        CHECK_POOL(first.context == 2048 && second.context == 1024 && second.reduced);
+        CHECK_POOL(*first.deviceEstimate + *second.deviceEstimate == 136 * mb);
+        CHECK_POOL(a.valid() && b.valid());
+        a.retire();
+        CHECK_POOL(!a.valid() && b.valid() && a.sample(policy, u, first) == Limit::Buffers);
+        auto impossible = policy;
+        impossible.poolVramMiB = 65;
+        Reservation no;
+        const auto refused = attempt([&] {
+            no.acquire(impossible, Startup{UINT64_MAX, {}}, first, []() -> DeviceSample {
+                throw std::runtime_error("impossible demand reached device probe");
+            });
+        });
+        CHECK_POOL(refused == Start::DeviceBudget && !no.valid());
+        std::cout << "PASS PCI headroom 2048 -> 1024, impossible device demand skipped before queue" << std::endl;
+    }
     auto snapshot = Reservation::snapshot();
     CHECK_POOL(snapshot.find("\"active\":0,") != std::string::npos);
     {
         Reservation a, b;
         CHECK_POOL(a.sample(p, u, l) == Limit::None && a.valid());
+#ifndef _WIN32
+        const auto pid = fork();
+        CHECK_POOL(pid >= 0);
+        if (!pid) {
+            if (a.valid() || a.sample(p, u, l) != Limit::Buffers || a.consumeReceipt())
+                _exit(1);
+            a.withdraw(u, {});
+            a.retire();
+            _exit(0);
+        }
+        int status = 0;
+        CHECK_POOL(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+        CHECK_POOL(a.valid());
+#endif
         CHECK_POOL(b.sample(p, u, l) == Limit::Device && !b.valid());
         l.buffers.device = true;
         l.buffers.device_total = 101 * mb;
@@ -112,6 +159,8 @@ int main() {
         Reservation overflow;
         CHECK_POOL(overflow.sample(cpu, u, host) == Limit::Buffers);
         u.rss = 104 * mb;
+        CHECK_POOL(holders[1]->consumeReceipt() && !holders[1]->consumeReceipt());
+        CHECK_POOL(holders[1]->sample(cpu, u, host) == Limit::Buffers);
         holders[0]->withdraw(u, {});
         CHECK_POOL(!holders[0]->valid() && holders[0]->sample(cpu, u, host) == Limit::Buffers);
         CHECK_POOL(Reservation::snapshot().find(

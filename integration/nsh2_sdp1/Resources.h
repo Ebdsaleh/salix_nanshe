@@ -31,6 +31,7 @@ struct Ledger {
     bool blocked(Limit why) noexcept;
     bool update(const ModelPolicy &, const HostUse &, Id now);
     void choose(const ModelPolicy &, const HostUse &, const Footprint &, Id now);
+    Id projectedDevice(const ModelPolicy &) const;
     bool deviceRoom(const ModelPolicy &, Id available, Id total, bool allocating);
     bool account(const ModelPolicy &, const Buffers &);
     unsigned tokenLimit(unsigned ceiling) const noexcept;

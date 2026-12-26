@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include "Wire.h"
 #include <core/ConversationHistory.h>
 #include <deque>
@@ -47,6 +48,7 @@ class History {
     bool supplied() const { return !pending.empty(); }
     void receive(const Frame &, Id);
     core::ConversationHistory context() const;
-    void commit(Id id, const std::string &user, const std::string &answer, const Bytes &final, unsigned ack);
+    void commit(Id id, const std::string &user, const std::string &answer, const Bytes &final, unsigned ack,
+                const std::function<bool()> &authorize);
 };
 } // namespace interop

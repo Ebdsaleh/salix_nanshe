@@ -133,7 +133,7 @@ core::ConversationHistory History::context() const {
     return c;
 }
 void History::commit(Id id, const std::string &user, const std::string &answer, const Bytes &final,
-                     unsigned ack) {
+                     unsigned ack, const std::function<bool()> &authorize) {
     for (const auto &r : rows)
         require(r.id != id);
     rows.push_back({id, user, answer, final, ack});
@@ -164,13 +164,14 @@ void History::commit(Id id, const std::string &user, const std::string &answer, 
     Bytes bytes;
     require(dp::encode_packet(p, bytes) && bytes.size() <= maxFile);
 #ifdef _WIN32
-    dir.publish(name, id, bytes);
+    dir.publish(name, id, bytes, authorize);
 #else
     const auto tmp = name + "." + std::to_string(id);
     Fd file(openat(dir.value, tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
     require(file.value >= 0);
     if (::write(file.value, bytes.data(), bytes.size()) != static_cast<ssize_t>(bytes.size()) ||
-        fsync(file.value) || renameat(dir.value, tmp.c_str(), dir.value, name.c_str())) {
+        fsync(file.value) || !authorize() ||
+        renameat(dir.value, tmp.c_str(), dir.value, name.c_str())) {
         unlinkat(dir.value, tmp.c_str(), 0);
         require(false);
     }

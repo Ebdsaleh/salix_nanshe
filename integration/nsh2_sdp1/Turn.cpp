@@ -91,6 +91,8 @@ class CheckLoad final : public LoadObserver {
                     throw StartupError{Start::Pressure};
                 }
                 turn.admit(usage);
+                // Renewal may have waited on a competing controller.
+                turn.startup.check();
             }
             return true;
         } catch (StartupError e) {
@@ -139,6 +141,7 @@ class Engine final : public IEngine, public ITypedEngine {
         auto sample = observe(clock.now_ms());
         ledger.choose(turn.policy, sample, footprint, clock.now_ms());
         turn.reservation.acquire(turn.policy, turn.startup, ledger, selectedDevice);
+        turn.startup.check();
         const auto profile =
             turn.policy.qwen ? ConversationModelProfile::Qwen4 : ConversationModelProfile::Granite33;
         auto pending = std::make_unique<GraniteConversationEngine>(
@@ -166,6 +169,8 @@ class Engine final : public IEngine, public ITypedEngine {
         demand(std::filesystem::file_size(file) == footprint.bytes &&
                    std::filesystem::last_write_time(file) == modified,
                Start::Changed);
+        turn.startup.check();
+        demand(turn.reservation.valid(), Start::Reservation);
         model = std::move(pending);
         return true;
 #else

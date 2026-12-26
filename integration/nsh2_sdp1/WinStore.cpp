@@ -121,7 +121,8 @@ Bytes Store::load(const std::string &name) const {
                     n == b.size());
     return b;
 }
-void Store::publish(const std::string &name, Id id, const Bytes &bytes) const {
+void Store::publish(const std::string &name, Id id, const Bytes &bytes,
+                    const std::function<bool()> &authorize) const {
     NSH_LOCAL_CHECK(id && !bytes.empty() && bytes.size() <= 72 * 1024);
     auto path = directory + leaf(name);
     auto tmp = path + L"." + wide(token());
@@ -135,6 +136,7 @@ void Store::publish(const std::string &name, Id id, const Bytes &bytes) const {
         NSH_LOCAL_CHECK(WriteFile(file.get(), bytes.data(), static_cast<DWORD>(bytes.size()), &n, nullptr) &&
                         n == bytes.size() && FlushFileBuffers(file.get()));
         file = Handle{};
+        NSH_LOCAL_CHECK(authorize());
         NSH_LOCAL_CHECK(
             MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0);
     } catch (...) {

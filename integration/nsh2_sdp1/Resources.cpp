@@ -181,6 +181,15 @@ void Ledger::choose(const ModelPolicy &p, const HostUse &u, const Footprint &f, 
     threads = decision.threads;
     tokens = tokenLimit(p.tokens);
 }
+Id Ledger::projectedDevice(const ModelPolicy &p) const {
+    require(cost.layers && p.gpuLayers);
+    // Proportional layer estimate only. Check actual device buffers again at publication.
+    const auto layers = std::min(p.gpuLayers, cost.layers);
+    const auto bytes = cost.reservation() - Footprint::scratch;
+    return bytes / cost.layers * layers +
+           (bytes % cost.layers * Id(layers) + cost.layers - 1) / cost.layers + Footprint::scratch;
+}
+
 bool Ledger::deviceRoom(const ModelPolicy &p, Id available, Id total, bool allocating) {
     if (limit != Limit::None)
         return false;
@@ -200,12 +209,7 @@ bool Ledger::deviceRoom(const ModelPolicy &p, Id available, Id total, bool alloc
         return false;
     }
     if (allocating) {
-        // Proportional layer estimate only. Check actual device buffers again at publication.
-        const auto layers = std::min(p.gpuLayers, cost.layers);
-        const auto bytes = cost.reservation() - Footprint::scratch;
-        const auto projected = bytes / cost.layers * layers +
-                               (bytes % cost.layers * Id(layers) + cost.layers - 1) / cost.layers +
-                               Footprint::scratch;
+        const auto projected = projectedDevice(p);
         deviceEstimate = projected;
         if (projected > available - keep || (p.vramMiB && projected > p.vramMiB * mib)) {
             blocked(Limit::Device);
