@@ -138,6 +138,26 @@ int main() {
         std::cout << "PASS slot saturation, withdrawn debt held to retirement and queued reacquisition\n";
     }
     CHECK_POOL(Reservation::snapshot() == snapshot);
+    {
+        // Cancelled startup cannot acquire a kernel slot or become a waiter,
+        // even if the pool is otherwise empty.
+        ModelPolicy waiting;
+        waiting.poolMiB = 192;
+        waiting.poolWaitMs = 5000;
+        Ledger trial;
+        trial.initial = 10 * mb;
+        trial.context = 2048;
+        trial.requested = 2048;
+        trial.cost = l.cost;
+        Reservation cancelled;
+        const auto outcome = attempt([&] {
+            cancelled.acquire(waiting, Startup{UINT64_MAX, [] { return true; }}, trial, {});
+        });
+        CHECK_POOL(outcome == Start::Cancelled && !cancelled.valid());
+        CHECK_POOL(Reservation::snapshot() == snapshot);
+        CHECK_POOL(Reservation::contention().find("\\"waiting\\":0,") != std::string::npos);
+        std::cout << "PASS cancelled admission owns no lease or waiter" << std::endl;
+    }
     std::cout << "PASS kernel-backed lease slots, policy roundtrip, synthetic RAM and device competition and "
                  "recovery\n";
 }
