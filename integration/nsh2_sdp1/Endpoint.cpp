@@ -230,6 +230,14 @@ void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, 
         link.read(d.receipt, true);
         return;
     }
+    // Capture contention before publishing Accepted. A queued worker may not
+    // run until a faster peer has retired. Latch warnings for this generation
+    // and let the existing typed pressure path report a revoked reservation.
+    if (!turn.fixture) {
+        const auto sample = observe(now());
+        if (!turn.ledger.update(turn.policy, sample, now()))
+            turn.renew(sample);
+    }
     Worker::SubmitOptions opts;
     opts.adaptive = true;
     opts.token_ceiling = turn.policy.tokens;

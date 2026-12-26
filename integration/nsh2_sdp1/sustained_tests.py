@@ -41,7 +41,7 @@ def controller():
     client = Client(
         peer,
         expected=pin,
-        model=root / ("repeat.gguf" if kind in ("cancel", "partial", "crash") else "fixture.gguf"),
+        model=root / ("repeat.gguf" if kind in ("cancel", "partial", "pressure_lead", "crash") else "fixture.gguf"),
         settings=["--threads=1", "--tokens=128", *sys.argv[6:]],
         supervised=True,
         report=True,
@@ -58,6 +58,8 @@ def controller():
         if not line:
             return
         client.prompt(line.strip())
+        if kind == "pressure_lead":
+            send(state="accepted", ticket=client.ticket)
         if kind == "crash":
             # Hold the controller after a verified Accepted and before any Ack.
             send(state="accepted", ticket=client.ticket)
@@ -548,12 +550,15 @@ class Sustained(unittest.TestCase):
         for key in ("west", "east"):
             self.settle(self.start(key))
         for cycle in range(4):
-            first = self.start("west", "--pool-mib=180", kind="partial")
+            first = self.start("west", "--pool-mib=180", kind="pressure_lead")
             second = self.start("east", "--pool-mib=180", kind="partial")
             pair = status("pool")
             self.assertEqual(pair["active"], 2)
             self.assertLessEqual(pair["ram_reserved_bytes"], 180 * MIB)
             self.submit(first)
+            # Ensure west observed the shared cap while east still holds its
+            # reservation. Writing to two stdin pipes is not an admission barrier.
+            self.assertGreater(self.receive(first, "accepted")["ticket"], 0)
             self.submit(second)
             reports = [self.verify(job, 2) for job in (first, second)]
             data = [r["measured"] for r in reports]
