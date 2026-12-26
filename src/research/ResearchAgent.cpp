@@ -65,23 +65,6 @@ std::string lead(std::string norm) {
     }
     return norm;
 }
-bool looks_secret(const std::string& question) {
-    const std::string l = lower(question);
-    static const char* const marks[] = {"password:", "password=", "password is", "passwd", "api key", "api_key",
-                                        "apikey", "secret:", "secret=", "token:", "token=", "private key"};
-    for (const char* m : marks) if (l.find(m) != std::string::npos) return true;
-    for (const auto& w : words(question)) {
-        if (w.size() < 28) continue;
-        bool digit = false, alpha = false, plain = true;
-        for (const unsigned char c : w) {
-            digit = digit || (c >= '0' && c <= '9');
-            alpha = alpha || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-            plain = plain && c != '.';
-        }
-        if (digit && alpha && plain) return true;
-    }
-    return false;
-}
 bool stop_word(const std::string& w) {
     static const std::set<std::string> stop = {
         "a", "an", "the", "is", "are", "was", "were", "be", "been", "of", "in", "on", "at", "to", "for", "and", "or",
@@ -185,6 +168,23 @@ std::vector<std::string> https_urls(const std::string& question) {
     return out;
 }
 
+bool looks_like_secret(const std::string& question) {
+    const std::string l = lower(question);
+    static const char* const marks[] = {"password:", "password=", "password is", "passwd", "api key", "api_key",
+                                        "apikey", "secret:", "secret=", "token:", "token=", "private key"};
+    for (const char* m : marks) if (l.find(m) != std::string::npos) return true;
+    for (const auto& w : words(question)) {
+        if (w.size() < 28) continue;
+        bool digit = false, alpha = false, plain = true;
+        for (const unsigned char c : w) {
+            digit = digit || (c >= '0' && c <= '9');
+            alpha = alpha || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+            plain = plain && c != '.';
+        }
+        if (digit && alpha && plain) return true;
+    }
+    return false;
+}
 RouteDecision route_question(const std::string& question) {
     RouteDecision d;
     const std::string norm = normalised(question);
@@ -193,7 +193,7 @@ RouteDecision route_question(const std::string& question) {
         d.reason = "long text or code is never sent to a search provider automatically";
         return d;
     }
-    if (looks_secret(question)) { d.reason = "it looks like it contains a credential; nothing is sent to a search provider"; return d; }
+    if (looks_like_secret(question)) { d.reason = "it looks like it contains a credential; nothing is sent to a search provider"; return d; }
     if (!https_urls(question).empty()) { d.research = true; d.reason = "it includes an https address"; return d; }
 
     static const char* const explicit_anywhere[] = {

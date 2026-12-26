@@ -23,6 +23,8 @@ bool parse_model_route(const std::string& reply);
 // Keyword queries (most specific first). Only these words leave the machine, never the raw text.
 std::vector<std::string> search_queries(const std::string& question);
 std::vector<std::string> https_urls(const std::string& question);
+// True when the text looks like it carries a password, key or token: never sent to a provider.
+bool looks_like_secret(const std::string& question);
 
 // ---- one research turn -----------------------------------------------------------------
 enum class AutoStatus {

@@ -1008,6 +1008,31 @@ if(NANSHE_ENABLE_NET)
         set_tests_properties("nanshe.research.auto.${scenario}" PROPERTIES TIMEOUT 60)
     endforeach()
 
+    if(NANSHE_EXT_ONLINE_RESEARCH)
+    # "online_research" extension: request contract, and the invocation example Core can copy.
+    add_executable(nanshe_online_research_extension_test OnlineResearchExtension.test.cpp)
+    target_link_libraries(nanshe_online_research_extension_test PRIVATE nanshe_ext_online_research_core)
+    add_executable(nanshe-ext-online-research-fixture OnlineResearchExtensionFixture.cpp
+        ${PROJECT_SOURCE_DIR}/src/cli/LiveReadingPort.cpp)
+    target_link_libraries(nanshe-ext-online-research-fixture PRIVATE
+        nanshe_ext_online_research_core nanshe_net Threads::Threads)
+    foreach(_t nanshe_online_research_extension_test nanshe-ext-online-research-fixture)
+        if(MSVC)
+            target_compile_options(${_t} PRIVATE /W4 /WX /utf-8)
+        else()
+            target_compile_options(${_t} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        endif()
+    endforeach()
+    add_test(NAME nanshe.extension.online_research.contract COMMAND nanshe_online_research_extension_test)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME nanshe.extension.online_research.invocation
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/integration/online_research/invoke_example.py"
+                    $<TARGET_FILE:nanshe-ext-online-research-fixture>)
+        set_tests_properties(nanshe.extension.online_research.invocation PROPERTIES TIMEOUT 120)
+    endif()
+    endif()
+
     if(NOT WIN32)
         # REAL OpenSSL transport against an in-process loopback TLS server with runtime certs.
         add_executable(nanshe_net_transport_test NetTransport.test.cpp)

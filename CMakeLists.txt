@@ -420,6 +420,39 @@ if(WIN32)
 endif()
 
 include(CTest)
+# "online_research" extension for nanshe.extensions/1. On Windows the registry links the
+# Windows research library, so these targets exist when this tree is built as a
+# subdirectory of src/datapacket/windows/research (which defines nanshe_extensions).
+if(NANSHE_ENABLE_NET AND (NOT WIN32 OR
+        CMAKE_SOURCE_DIR STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/src/datapacket/windows/research"))
+    set(NANSHE_EXT_ONLINE_RESEARCH ON)
+    if(NOT WIN32)
+        add_library(nanshe_extensions STATIC src/extensions/ExtensionApi.cpp)
+        target_include_directories(nanshe_extensions PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_compile_features(nanshe_extensions PUBLIC cxx_std_17)
+    endif()
+    add_library(nanshe_ext_online_research_core STATIC
+        src/extensions/online_research/OnlineResearch.cpp
+        src/extensions/online_research/Registration.cpp)
+    target_include_directories(nanshe_ext_online_research_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_features(nanshe_ext_online_research_core PUBLIC cxx_std_17)
+    target_link_libraries(nanshe_ext_online_research_core PUBLIC
+        nanshe_research nanshe_extensions Threads::Threads)
+    add_library(nanshe_ext_online_research_live STATIC
+        src/extensions/online_research/LiveRunner.cpp
+        src/cli/LiveReadingPort.cpp)
+    target_link_libraries(nanshe_ext_online_research_live PUBLIC nanshe_ext_online_research_core nanshe_net)
+    add_executable(nanshe-ext-online-research src/extensions/online_research/OnlineResearchMain.cpp)
+    target_link_libraries(nanshe-ext-online-research PRIVATE nanshe_ext_online_research_live)
+    foreach(_t nanshe_ext_online_research_core nanshe_ext_online_research_live nanshe-ext-online-research)
+        if(MSVC)
+            target_compile_options(${_t} PRIVATE /W4 /WX /utf-8)
+        else()
+            target_compile_options(${_t} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        endif()
+    endforeach()
+endif()
+
 if(BUILD_TESTING)
     add_subdirectory(tests)
 endif()
