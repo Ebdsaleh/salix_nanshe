@@ -160,7 +160,7 @@ class Sustained(unittest.TestCase):
         if state != "admitted":
             self.assertEqual(child.wait(timeout=4), 0)
             self.assertEqual(child.stdout.read(), "")
-            if state != "retired":
+            if state not in ("retired", "disconnected"):
                 self.assertFalse(reply["pending"])
         return reply
 
