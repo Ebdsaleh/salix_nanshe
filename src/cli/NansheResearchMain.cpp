@@ -2,10 +2,13 @@
 // online research (M01). Reuses the existing GraniteConversationEngine (Granite 3.3 / Qwen4,
 // CPU or bounded CUDA layers) - no second inference engine, router or agent.
 //
-// Default OFFLINE. Network activity happens only after `/online on` (or --online) AND an
-// explicit /search, /open or /read command. Retrieved text is untrusted data: it is shown,
+// Default OFFLINE. Network activity happens only after `/online on` (or --online), and then
+// for an explicit /search, /open or /read command, or for an ordinary question that the
+// transparent routing rules mark as needing current or sourced information (disable that
+// with /auto off or --no-auto-research). Retrieved text is untrusted data: it is shown,
 // summarised and cited, never executed, and it grants no tool, file or command authority.
 #include <cli/LiveReadingPort.h>
+#include <cli/ResearchTurn.h>
 #include <net/LiveFetcher.h>
 #include <research/GroundedPrompt.h>
 #include <research/HtmlText.h>
@@ -116,6 +119,8 @@ struct Options {
     std::string model, profile = "granite", provider = "wikipedia", lang = "en", evidence, ca_file;
     int gpu_layers = 0;
     bool online = false, evidence_answers = false;
+    bool auto_research = true, model_route = false;
+    std::string ask;                           // one-shot: answer one question, then exit
     bool legacy_budget = false, show_plan = false, require_known_memory = false;
     std::uint64_t max_answer_bytes = 65536;
     std::uint32_t thread_ceiling = 4;
@@ -165,6 +170,9 @@ void usage() {
         "                       [--source [cxx:|md:|text:]PATH]... [--source-root DIR]\n"
         "                       [--staged-max-calls 2..6] [--staged-deadline-ms N] [--staged-ask QUESTION]\n"
         "                       [--manifest FILE]... [--consignment FOLDER]...\n"
+        "                       [--ask QUESTION] [--no-auto-research] [--model-route]\n"
+        "Just ask: with online access ON, a question that needs current or sourced information is\n"
+        "searched, read and answered with citations automatically.\n"
         "Answers are planned automatically per turn (bounded adaptive budget, same-turn\n"
         "continuation, typed stop reasons). --legacy-budget restores the fixed 128-token turn.\n"
         "Starts OFFLINE unless --online is given. Brave needs NANSHE_BRAVE_API_KEY or\n"
@@ -173,7 +181,9 @@ void usage() {
 void help() {
     std::cout <<
         "[Nanshe] commands:\n"
-        "  <text>                 chat with the local model (works offline)\n"
+        "  <text>                 just ask: current/sourced questions are researched when online;\n"
+        "                         everything else is answered by the local model (works offline)\n"
+        "  /auto on|off           automatic research for ordinary questions (default on)\n"
         "  /status                mode, provider, model and source count\n"
         "  /online on|off         allow or forbid network activity (default off)\n"
         "  /provider NAME [LANG]  wikipedia (keyless) or brave (token required)\n"
@@ -235,6 +245,9 @@ int main(int argc, char** argv) {
         else if (a == "--ca-file") need(o.ca_file);
         else if (a == "--evidence-answers") o.evidence_answers = true;
         else if (a == "--online") o.online = true;
+        else if (a == "--ask") need(o.ask);
+        else if (a == "--no-auto-research") o.auto_research = false;
+        else if (a == "--model-route") o.model_route = true;
         else if (a == "--gpu-layers") { std::string v; need(v); o.gpu_layers = std::atoi(v.c_str()); }
         else if (a == "--legacy-budget") o.legacy_budget = true;
         else if (a == "--show-plan") o.show_plan = true;
@@ -475,7 +488,65 @@ int main(int argc, char** argv) {
         journal.write("exit", "");
         return rc;
     }
-    std::cout << "[Nanshe] research CLI ready. Mode: " << (gate.online() ? "ONLINE" : "OFFLINE") << ". Type /help.\n";
+    // ordinary local conversation (offline-capable)
+    auto chat = [&](const std::string& line) -> bool {
+        TurnReport rep;
+        const auto t0 = now_ms();
+        const bool ok = infer(line, nanshe::core::classify_intent(line), rep);
+        const auto ms = now_ms() - t0;
+        const std::string& answer = rep.answer;
+        const std::string& error = rep.error;
+        std::string fields = "\"ok\":" + std::string(ok ? "true" : "false") + ",\"prompt_bytes\":" + std::to_string(line.size()) + ",\"latency_ms\":" + std::to_string(ms) +
+                             ",\"answer_bytes\":" + std::to_string(answer.size()) + ",\"online\":" + (gate.online() ? "true" : "false");
+        if (!ok) fields += ",\"error\":\"" + json_escape(error) + "\"";
+        fields += typed_json(rep.result);
+        if (journal.answers()) fields += ",\"prompt\":\"" + json_escape(line) + "\",\"answer\":\"" + json_escape(answer) + "\"";
+        journal.write("chat", fields);
+        if (!ok) { std::cout << "[Nanshe] " << error << "\n"; if (engine_loaded()) report_status(rep); return false; }
+        std::cout << "[Nanshe] (" << ms << " ms, local model, offline knowledge only) " << answer << "\n";
+        report_status(rep);
+        return true;
+    };
+    // An ordinary question: research it when the routing rules say so, else chat.
+    auto converse = [&](const std::string& line) -> bool {
+        if (!o.auto_research) return chat(line);
+        nanshe::cli::ResearchTurnContext ctx;
+        ctx.session = &session;
+        ctx.out = &std::cout;
+        ctx.online = gate.online();
+        ctx.model_route = o.model_route;
+#if NANSHE_RESEARCH_WITH_MODEL
+        ctx.worker = worker.get();
+        ctx.pressure = &pressure;
+#endif
+        nanshe::research::AutoResult result;
+        std::string reason;
+        const auto t0 = now_ms();
+        if (!nanshe::cli::try_research_turn(ctx, line, g_cancel, result, reason)) return chat(line);
+        const std::vector<std::uint8_t> qb(line.begin(), line.end());
+        std::string fields = "\"question_sha256\":\"" + sha_hex(qb) + "\",\"route\":\"" + json_escape(reason) + "\",\"status\":\"" +
+                             nanshe::research::auto_status_name(result.status) + "\",\"model_used\":" + (result.model_used ? "true" : "false") +
+                             ",\"searches\":" + std::to_string(result.queries.size()) + ",\"elapsed_ms\":" + std::to_string(now_ms() - t0);
+        for (const auto& c : result.sources) fields += ",\"source\":{\"n\":" + std::to_string(c.number) + ",\"url\":\"" + json_escape(c.url) + "\",\"sha256\":\"" + c.digest_hex + "\"}";
+        for (const auto& f : result.failures) fields += ",\"failure\":\"" + json_escape(f) + "\"";
+        if (journal.answers()) {
+            for (const auto& q : result.queries) fields += ",\"query\":\"" + json_escape(q) + "\"";
+            fields += ",\"question\":\"" + json_escape(line) + "\",\"answer\":\"" + json_escape(result.answer) + "\"";
+        }
+        journal.write("auto_research", fields);
+        return result.status == nanshe::research::AutoStatus::Answered || result.status == nanshe::research::AutoStatus::Extracts;
+    };
+    if (!o.ask.empty()) {
+        g_cancel.store(false);
+        const bool ok = converse(o.ask);
+#if NANSHE_RESEARCH_WITH_MODEL
+        if (worker) worker->stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+#endif
+        journal.write("exit", "");
+        return ok ? 0 : 3;
+    }
+    std::cout << "[Nanshe] research CLI ready. Mode: " << (gate.online() ? "ONLINE" : "OFFLINE")
+              << ", automatic research " << (o.auto_research ? "on" : "off") << ". Ask a question, or type /help.\n";
 
     std::string line;
     while (true) {
@@ -492,11 +563,13 @@ int main(int argc, char** argv) {
             std::cout << "[Nanshe] mode=" << (gate.online() ? "ONLINE" : "OFFLINE") << " provider=" << session.provider()->display_name()
                       << " (" << (conf ? "ready" : "NOT configured: " + why) << ") model=" << model_label
                       << " budget=" << (o.legacy_budget ? "legacy-128" : "adaptive") << " max_answer_bytes=" << o.max_answer_bytes
-                      << " sources=" << session.sources().size() << "\n";
+                      << " sources=" << session.sources().size() << " auto_research=" << (o.auto_research ? "on" : "off") << "\n";
             continue;
         }
-        if (line == "/online on") { gate.enable(); journal.write("online", "\"on\":true"); std::cout << "[Nanshe] ONLINE: HTTPS retrieval allowed for explicit /search, /open and /read only.\n"; continue; }
+        if (line == "/online on") { gate.enable(); journal.write("online", "\"on\":true"); std::cout << "[Nanshe] ONLINE: HTTPS retrieval allowed for /search, /open, /read and for questions that need current information"
+                                                                            << (o.auto_research ? "" : " (automatic research is off)") << ". Search keywords go to the provider.\n"; continue; }
         if (line == "/online off") { gate.disable(); journal.write("online", "\"on\":false"); std::cout << "[Nanshe] OFFLINE: no DNS or network activity.\n"; continue; }
+        if (line == "/auto on" || line == "/auto off") { o.auto_research = line == "/auto on"; std::cout << "[Nanshe] automatic research " << (o.auto_research ? "on" : "off") << "\n"; continue; }
         if (line.rfind("/provider ", 0) == 0) {
             std::istringstream ss(line.substr(10));
             std::string id, lang = "en";
@@ -625,22 +698,7 @@ int main(int argc, char** argv) {
             continue;
         }
         if (line[0] == '/') { std::cout << "[Nanshe] unknown command; /help\n"; continue; }
-        // ordinary local conversation (offline-capable)
-        TurnReport rep;
-        const auto t0 = now_ms();
-        const bool ok = infer(line, nanshe::core::classify_intent(line), rep);
-        const auto ms = now_ms() - t0;
-        const std::string& answer = rep.answer;
-        const std::string& error = rep.error;
-        std::string fields = "\"ok\":" + std::string(ok ? "true" : "false") + ",\"prompt_bytes\":" + std::to_string(line.size()) + ",\"latency_ms\":" + std::to_string(ms) +
-                             ",\"answer_bytes\":" + std::to_string(answer.size()) + ",\"online\":" + (gate.online() ? "true" : "false");
-        if (!ok) fields += ",\"error\":\"" + json_escape(error) + "\"";
-        fields += typed_json(rep.result);
-        if (journal.answers()) fields += ",\"prompt\":\"" + json_escape(line) + "\",\"answer\":\"" + json_escape(answer) + "\"";
-        journal.write("chat", fields);
-        if (!ok) { std::cout << "[Nanshe] " << error << "\n"; if (engine_loaded()) report_status(rep); continue; }
-        std::cout << "[Nanshe] (" << ms << " ms, local model, offline knowledge only) " << answer << "\n";
-        report_status(rep);
+        (void)converse(line);
     }
 #if NANSHE_RESEARCH_WITH_MODEL
     if (worker) worker->stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);

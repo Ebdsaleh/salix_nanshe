@@ -106,7 +106,8 @@ nanshe-research [--model MODEL.gguf] [--profile granite|qwen] [--gpu-layers N]
 
 | Command | Effect |
 |---|---|
-| plain text | Local multi-turn chat with the existing engine. Works offline. |
+| plain text | Just ask. Current or sourced questions are researched when online (see below); everything else is local chat and works offline. |
+| `/auto on\|off` | Automatic research for ordinary questions (default on). |
 | `/status` | Shows mode, provider readiness, model and source count. |
 | `/online on\|off` | Opens or closes the network gate. Default is off: no DNS, no sockets. |
 | `/search Q` | Provider search. Results are untrusted; each URL is shown. |
@@ -139,6 +140,51 @@ chat-tools `/web TOPIC` (Windows, `NANSHE_ENABLE_NET=ON` only) uses `cli::TopicL
 call runs the same lane, with the gate open only for that explicit command, and returns the
 same ≤ 700-byte `LIVE WEB SOURCE` evidence block. The default chat-tools build keeps its
 original fixed-Wikipedia path unchanged.
+
+## Ask naturally (automatic research, functional M01)
+
+```
+nanshe-research --model MODEL.gguf --online
+nanshe[online]> Nanshe, what's the latest SDL release, and what changed?
+```
+
+One-shot: `nanshe-research --online --ask "QUESTION"` (exit 0 with a sourced or chat answer,
+3 otherwise). Without `--model` the reply is the most relevant cited passages.
+
+Online access is still **OFF by default**. With it off, a question that needs current
+information is refused with an explanation and nothing is sent. Turning it on allows typed
+questions to trigger searches. Only extracted keywords (or an https address you typed) are
+sent; the keywords are shown first.
+
+| Decision | Rule |
+|---|---|
+| Research | An https address; an explicit request ("search the web", "look up ...", "with sources"); or a question containing a freshness cue (latest, current, today, news, release date, price of, weather, a year from 2025 on, ...). |
+| Local chat | Coding and how-to requests, questions about your own code or this conversation, small talk, text over 400 bytes or with code fences, anything that looks like a credential, and everything with no cue. |
+
+These are keyword rules, not detection of what the model does not know. `--model-route` also
+asks the model SEARCH or LOCAL about questions with no cue. `--no-auto-research` or
+`/auto off` restores plain chat.
+
+Flow: keyword search (a second, shorter query if nothing relevant) -> up to 3 pages through
+the existing DataPacket lane -> relevant passages -> one stateless stage turn (fixed trusted
+instruction; question and untrusted excerpts as data) -> answer with `[n]` citations and a
+source list (title, URL, retrieval time, SHA-256). Only the question and a cited answer enter
+conversation history. Ctrl+C cancels at any step.
+
+An answer that cites no source, or a number that was not supplied, is withheld and the source
+passages are shown instead. A valid citation does **not** prove the claim: answers are not
+fact-verified. No usable sources means no answer, with the reason.
+
+The default provider is Wikipedia (encyclopaedic, often thin on "what changed"). Brave
+(`--provider brave`, private token) searches the wider web.
+
+Windows needs `-DNANSHE_ENABLE_NET=ON` (never yet built with MSVC):
+
+```
+cmake -S . -B ..\nanshe-research-m01 -DNANSHE_ENABLE_NET=ON -DNANSHE_ENABLE_LLAMA=ON
+cmake --build ..\nanshe-research-m01 --config Release --target nanshe-research nanshe_research_agent_test
+ctest --test-dir ..\nanshe-research-m01 -C Release -R research.auto
+```
 
 ## Validation status at this relay
 

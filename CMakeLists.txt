@@ -215,7 +215,8 @@ add_library(nanshe_research STATIC
     src/research/HtmlText.cpp
     src/research/SearchProvider.cpp
     src/research/GroundedPrompt.cpp
-    src/research/ResearchSession.cpp)
+    src/research/ResearchSession.cpp
+    src/research/ResearchAgent.cpp)
 target_include_directories(nanshe_research PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_features(nanshe_research PUBLIC cxx_std_17)
 target_link_libraries(nanshe_research PUBLIC salix_datapacket)
@@ -648,7 +649,8 @@ endif()
 if(NANSHE_ENABLE_NET)
     add_executable(nanshe-research
         src/cli/NansheResearchMain.cpp
-        src/cli/LiveReadingPort.cpp)
+        src/cli/LiveReadingPort.cpp
+        src/cli/ResearchTurn.cpp)
     target_link_libraries(nanshe-research PRIVATE nanshe_research nanshe_net nanshe_adaptive nanshe_bicp nanshe_consignment nanshe_operator_sources nanshe_operator_session)
     if(NANSHE_ENABLE_LLAMA)
         target_sources(nanshe-research PRIVATE src/engine/llama/GraniteConversationEngine.cpp)

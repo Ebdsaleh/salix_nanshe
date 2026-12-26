@@ -988,6 +988,26 @@ if(NANSHE_ENABLE_NET)
             COMMAND nanshe_research_lane_test "${scenario}")
     endforeach()
 
+    # Automatic natural-language research: controller + operator glue, real worker, scripted net.
+    add_executable(nanshe_research_agent_test ResearchAgent.test.cpp
+        ${PROJECT_SOURCE_DIR}/src/cli/LiveReadingPort.cpp
+        ${PROJECT_SOURCE_DIR}/src/cli/ResearchTurn.cpp)
+    target_link_libraries(nanshe_research_agent_test PRIVATE nanshe_research nanshe_net nanshe_core nanshe_adaptive)
+    if(MSVC)
+        target_compile_options(nanshe_research_agent_test PRIVATE /W4 /WX /utf-8)
+    else()
+        target_compile_options(nanshe_research_agent_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    foreach(scenario IN ITEMS
+        route_rules queries_and_citations online_answer_with_citations offline_no_network
+        no_usable_evidence unsupported_model_answer_is_withheld no_model_returns_cited_extracts
+        cancel_during_read_and_generation injection_page_stays_data direct_https_address
+        model_assisted_route demo three_large_sources_fit_one_stage_call)
+        add_test(NAME "nanshe.research.auto.${scenario}"
+            COMMAND nanshe_research_agent_test "${scenario}")
+        set_tests_properties("nanshe.research.auto.${scenario}" PROPERTIES TIMEOUT 60)
+    endforeach()
+
     if(NOT WIN32)
         # REAL OpenSSL transport against an in-process loopback TLS server with runtime certs.
         add_executable(nanshe_net_transport_test NetTransport.test.cpp)
@@ -1040,6 +1060,24 @@ if(NANSHE_ENABLE_NET AND NANSHE_ENABLE_LLAMA AND NOT WIN32)
                 "-DNANSHE_WORK:PATH=${CMAKE_CURRENT_BINARY_DIR}"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/SyntheticBicpCli.cmake")
         set_tests_properties(nanshe.bicp.synthetic_granite_real_llama_cli PROPERTIES TIMEOUT 300 LABELS "bicp")
+        # Automatic research: its stage prompt on the real llama.cpp path (synthetic weights).
+        add_executable(nanshe_research_agent_llama_test ResearchAgent.test.cpp
+            ${PROJECT_SOURCE_DIR}/src/cli/LiveReadingPort.cpp
+            ${PROJECT_SOURCE_DIR}/src/cli/ResearchTurn.cpp
+            ${PROJECT_SOURCE_DIR}/src/engine/llama/GraniteConversationEngine.cpp)
+        target_link_libraries(nanshe_research_agent_llama_test PRIVATE
+            nanshe_research nanshe_net nanshe_llama_engine nanshe_core nanshe_adaptive nanshe_gpu_policy)
+        target_compile_definitions(nanshe_research_agent_llama_test PRIVATE NANSHE_AGENT_REAL_ENGINE=1)
+        target_compile_options(nanshe_research_agent_llama_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        add_test(NAME nanshe.research.auto.synthetic_granite_real_llama
+            COMMAND "${CMAKE_COMMAND}"
+                "-DNANSHE_TEST:FILEPATH=$<TARGET_FILE:nanshe_research_agent_llama_test>"
+                "-DNANSHE_PYTHON:FILEPATH=${Python3_EXECUTABLE}"
+                "-DNANSHE_VENDOR:PATH=${PROJECT_SOURCE_DIR}/vendor/llama-cpp"
+                "-DNANSHE_GENERATOR:FILEPATH=${CMAKE_CURRENT_SOURCE_DIR}/tools/make_synthetic_granite_gguf.py"
+                "-DNANSHE_WORK:PATH=${CMAKE_CURRENT_BINARY_DIR}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/SyntheticResearchAgent.cmake")
+        set_tests_properties(nanshe.research.auto.synthetic_granite_real_llama PROPERTIES TIMEOUT 300)
     endif()
 endif()
 
