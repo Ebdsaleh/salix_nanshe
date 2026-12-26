@@ -41,7 +41,7 @@ def controller():
     client = Client(
         peer,
         expected=pin,
-        model=root / ("repeat.gguf" if kind in ("cancel", "partial") else "fixture.gguf"),
+        model=root / ("repeat.gguf" if kind in ("cancel", "partial", "crash") else "fixture.gguf"),
         settings=["--threads=1", "--tokens=128", *sys.argv[6:]],
         supervised=True,
         report=True,
@@ -58,6 +58,11 @@ def controller():
         if not line:
             return
         client.prompt(line.strip())
+        if kind == "crash":
+            # Hold the controller after a verified Accepted and before any Ack.
+            send(state="accepted", ticket=client.ticket)
+            sys.stdin.readline()
+            return
         if kind == "drop":
             # Controller loss after Accepted: no positive End/Ack, therefore
             # no durable pair, even if the model finishes its decode.
@@ -157,7 +162,7 @@ class Sustained(unittest.TestCase):
         self.assertTrue(raw, (name, child.poll()))
         reply = json.loads(raw)
         self.assertEqual(reply["state"], state, (name, reply))
-        if state != "admitted":
+        if state not in ("admitted", "accepted"):
             self.assertEqual(child.wait(timeout=4), 0)
             self.assertEqual(child.stdout.read(), "")
             if state not in ("retired", "disconnected"):
@@ -322,6 +327,7 @@ class Sustained(unittest.TestCase):
         self.assertEqual(status("pool")["active"], 1)
         self.settle(successor)
         self.idle()
+        (self.root / "head" / "stop").unlink()  # New controller, fresh Stop signal.
         self.settle(self.start("head", "--pool-mib=96"))
         self.idle()
 
@@ -346,6 +352,12 @@ class Sustained(unittest.TestCase):
         # processes wait for the same aggregate memory. Killing the holder
         # must release the kernel-held lease without promoting its unsent turn.
         for cycle in range(3):
+            saved = self.root / "loaded" / (A + ".sdp")
+            prior = self.pins.get("loaded", "new")
+            if cycle:
+                self.assertEqual(hashlib.sha256(saved.read_bytes()).hexdigest(), prior)
+            else:
+                self.assertFalse(saved.exists())
             holder = self.start("loaded", "--pool-mib=96")
             first = self.launch("queued_first", "--pool-mib=96", "--pool-wait-ms=5000")
             self.depth(1)
@@ -361,7 +373,9 @@ class Sustained(unittest.TestCase):
             self.depth(0)
             self.settle(second)
             self.idle()
-            self.assertFalse((self.root / "loaded" / (A + ".sdp")).exists())
+            # Earlier successful restarts committed history. Only that pin may survive.
+            after = hashlib.sha256(saved.read_bytes()).hexdigest() if saved.exists() else "new"
+            self.assertEqual(after, prior)
             self.settle(self.start("loaded", "--pool-mib=96"))
             self.idle()
 
@@ -387,6 +401,7 @@ class Sustained(unittest.TestCase):
         self.idle()
         self.assertFalse((self.root / "cancelled" / (A + ".sdp")).exists())
         self.assertFalse((self.root / "holder" / (A + ".sdp")).exists())
+        (self.root / "cancelled" / "stop").unlink()  # New controller, fresh Stop signal.
         self.settle(self.start("cancelled", "--pool-mib=96"))
         self.settle(self.start("holder", "--pool-mib=96"))
         self.idle()
@@ -398,17 +413,19 @@ class Sustained(unittest.TestCase):
         # timeout or by treating the old Final as a receipt.
         self.settle(self.start("primary", "--pool-mib=96"))
         trusted = self.pins["primary"]
-        active = self.start("primary", "--pool-mib=96", kind="partial")
+        active = self.start("primary", "--pool-mib=96", kind="crash")
         waiting = self.launch("secondary", "--pool-mib=96", "--pool-wait-ms=5000")
         self.depth(1)
         self.submit(active, "x" * 850)
+        self.assertGreater(self.receive(active, "accepted")["ticket"], 0)
         active[1].kill()
-        active[1].wait(timeout=4)
+        self.assertEqual(active[1].wait(timeout=4), -9)
         self.receive(waiting)
         self.depth(0)
         self.settle(waiting)
         self.idle()
-        self.assertEqual(self.pins["primary"], trusted)
+        saved = self.root / "primary" / (A + ".sdp")
+        self.assertEqual(hashlib.sha256(saved.read_bytes()).hexdigest(), trusted)
         self.settle(self.start("primary", "--pool-mib=96"))
         self.assertNotEqual(self.pins["primary"], trusted)
         self.idle()
