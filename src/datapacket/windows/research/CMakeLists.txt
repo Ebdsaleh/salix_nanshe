@@ -41,7 +41,8 @@ add_library(nanshe_windows_research STATIC
     PdfBatch.cpp
     PdfJournal.cpp
     PdfUntrusted.cpp
-    PdfOperator.cpp)
+    PdfOperator.cpp
+    ExtensionHost.cpp)
 target_include_directories(nanshe_windows_research PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${NANSHE_ROOT}/src")
@@ -230,6 +231,75 @@ add_test(NAME "nanshe.win_research.pdfium_operator_help"
 add_test(NAME "nanshe.win_research.pdfium_operator_held"
          COMMAND nanshe_windows_pdf_operator_tests operator_held)
 
+add_executable(nanshe_windows_extension_host ExtensionHostMain.cpp)
+target_include_directories(nanshe_windows_extension_host PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${NANSHE_ROOT}/src")
+target_link_libraries(nanshe_windows_extension_host PRIVATE nanshe_windows_research)
+add_dependencies(nanshe_windows_extension_host nanshe_windows_pdf_worker nanshe_windows_pdf_operator)
+if(MSVC)
+    target_compile_options(nanshe_windows_extension_host PRIVATE /W4 /WX /utf-8)
+    target_compile_definitions(nanshe_windows_extension_host PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+endif()
+add_custom_command(TARGET nanshe_windows_extension_host POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:nanshe_windows_pdf_worker>"
+        "$<TARGET_FILE_DIR:nanshe_windows_extension_host>/nanshe_windows_pdf_worker.exe")
+if(NANSHE_ENABLE_PDFIUM AND EXISTS "${NANSHE_PDFIUM_ROOT}/icudtl.dat")
+    add_custom_command(TARGET nanshe_windows_extension_host POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${NANSHE_PDFIUM_ROOT}/icudtl.dat"
+            "$<TARGET_FILE_DIR:nanshe_windows_extension_host>/icudtl.dat")
+endif()
+if(NANSHE_ENABLE_PDFIUM AND EXISTS "${NANSHE_PDFIUM_ROOT}/bin/pdfium.dll")
+    add_custom_command(TARGET nanshe_windows_extension_host POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${NANSHE_PDFIUM_ROOT}/bin"
+            "$<TARGET_FILE_DIR:nanshe_windows_extension_host>")
+endif()
+
+add_executable(nanshe_windows_extension_tests ExtensionTests.cpp)
+target_include_directories(nanshe_windows_extension_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${NANSHE_ROOT}/src")
+target_compile_definitions(nanshe_windows_extension_tests PRIVATE
+    "NANSHE_WIN_RESEARCH_FIXTURES=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures\""
+    WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(nanshe_windows_extension_tests PRIVATE nanshe_windows_research)
+add_dependencies(nanshe_windows_extension_tests nanshe_windows_pdf_worker nanshe_windows_pdf_operator
+                 nanshe_windows_extension_host)
+if(MSVC)
+    target_compile_options(nanshe_windows_extension_tests PRIVATE /W4 /WX /utf-8)
+endif()
+add_custom_command(TARGET nanshe_windows_extension_tests POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:nanshe_windows_pdf_worker>"
+        "$<TARGET_FILE_DIR:nanshe_windows_extension_tests>/nanshe_windows_pdf_worker.exe")
+if(NANSHE_ENABLE_PDFIUM AND EXISTS "${NANSHE_PDFIUM_ROOT}/icudtl.dat")
+    add_custom_command(TARGET nanshe_windows_extension_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${NANSHE_PDFIUM_ROOT}/icudtl.dat"
+            "$<TARGET_FILE_DIR:nanshe_windows_extension_tests>/icudtl.dat")
+endif()
+if(NANSHE_ENABLE_PDFIUM AND EXISTS "${NANSHE_PDFIUM_ROOT}/bin/pdfium.dll")
+    add_custom_command(TARGET nanshe_windows_extension_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${NANSHE_PDFIUM_ROOT}/bin"
+            "$<TARGET_FILE_DIR:nanshe_windows_extension_tests>")
+endif()
+
+set(_ext_closed_cases
+    ext_help
+    ext_list
+    ext_notes_roundtrip
+    ext_disable_refuse
+    ext_status
+    ext_pdf_held)
+foreach(_case IN LISTS _ext_closed_cases)
+    add_test(NAME "nanshe.win_research.pdfium_${_case}"
+             COMMAND nanshe_windows_extension_tests "${_case}")
+endforeach()
+
 add_executable(nanshe_windows_real_pdf_tests RealPdfTests.cpp)
 target_include_directories(nanshe_windows_real_pdf_tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -384,5 +454,9 @@ if(NANSHE_ENABLE_PDFIUM)
     add_test(NAME "nanshe.win_research.pdfium_real_operator_demo"
              COMMAND nanshe_windows_pdf_operator_tests real_operator_demo)
     set_tests_properties("nanshe.win_research.pdfium_real_operator_demo" PROPERTIES
+        ENVIRONMENT "NANSHE_WIN_RESEARCH_PDF_EXTRACT=1")
+    add_test(NAME "nanshe.win_research.pdfium_real_ext_demo"
+             COMMAND nanshe_windows_extension_tests real_ext_demo)
+    set_tests_properties("nanshe.win_research.pdfium_real_ext_demo" PROPERTIES
         ENVIRONMENT "NANSHE_WIN_RESEARCH_PDF_EXTRACT=1")
 endif()

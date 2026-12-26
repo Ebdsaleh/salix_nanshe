@@ -68,6 +68,22 @@ nanshe_windows_pdf_operator provenance --workspace %TEMP%\nanshe-pdf-b11 --doc 1
 nanshe_windows_pdf_operator resume --workspace %TEMP%\nanshe-pdf-b11
 ```
 
+## M01 extension framework (development/test)
+
+`nanshe_windows_extension_host` is a trusted built-in registry. It lists, inspects, enables, disables and invokes installed extensions. Disabled extensions are refused. Enabled-state changes persist in `--state` and do not load or restart an inference model. The registry contains `pdf_workspace`, which reuses the B11 operator, and `local_notes`, a local add/list/search notebook. `status` prints `nanshe.extensions/1` for a future VCCC ON/OFF switch. No downloaded plugins and no network listener. Production PDF intake remains HELD.
+
+```bat
+set NANSHE_WIN_RESEARCH_PDF_EXTRACT=1
+nanshe_windows_extension_host demo --state %TEMP%\nanshe-ext-m01 --workspace %TEMP%\nanshe-ext-m01-work --fixtures src\datapacket\windows\research\tests\fixtures
+nanshe_windows_extension_host list --state %TEMP%\nanshe-ext-m01
+nanshe_windows_extension_host invoke --state %TEMP%\nanshe-ext-m01 --id pdf_workspace -- demo --workspace %TEMP%\nanshe-ext-m01-pdf --fixtures src\datapacket\windows\research\tests\fixtures
+nanshe_windows_extension_host invoke --state %TEMP%\nanshe-ext-m01 --id local_notes -- add --workspace %TEMP%\nanshe-ext-m01-notes --text "Willow research note"
+nanshe_windows_extension_host disable --state %TEMP%\nanshe-ext-m01 --id local_notes
+nanshe_windows_extension_host invoke --state %TEMP%\nanshe-ext-m01 --id local_notes -- list --workspace %TEMP%\nanshe-ext-m01-notes
+nanshe_windows_extension_host enable --state %TEMP%\nanshe-ext-m01 --id local_notes
+nanshe_windows_extension_host status --state %TEMP%\nanshe-ext-m01
+```
+
 ## PDFium real worker (opt-in)
 
 `PdfiumExtract` is the real text adapter. It stays unlinked unless `NANSHE_ENABLE_PDFIUM=ON` and `NANSHE_PDFIUM_ROOT` points at the verified isolated pin. Runtime extraction also requires `NANSHE_WIN_RESEARCH_PDF_EXTRACT=1`. Default builds fail closed. Isolated test-only linking against the verified Windows x64 PDFium DLL is authorised. Production PDF intake stays off. See `PdfiumDependency.md`.
