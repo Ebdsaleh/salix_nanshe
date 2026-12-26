@@ -77,6 +77,8 @@ class Request(Client):
                 ready = select.select([self.s, self.owner.control], [], [], min(.025, self.s.gettimeout()))[0]
                 body = self.s in ready
                 preview = self.ticket and self.owner.control in ready
+            if self.ticket and not hasattr(self, "outcome"):
+                self.owner.poll_control(self)
             if self.owner.stop and self.ticket and not self.cancels and not hasattr(self, "outcome"):
                 self.cancel()
             if preview:
@@ -93,7 +95,7 @@ class Request(Client):
         if self.owner.stop_on_preview:
             self.owner.stop_on_preview = False
             self.owner.stop = True
-        emit("preview", ticket=self.ticket, text=delta)
+        self.owner.event("preview", ticket=self.ticket, text=delta)
 
     def finish(self, code=0):
         check(code == 0)
@@ -198,6 +200,42 @@ class Session:
         emit("idle_timeout")
         return None
 
+    display_terminal = INTERACTIVE
+
+    def event(self, name, **values):
+        emit(name, **values)
+
+    def poll_control(self, request):
+        pass
+
+    def negotiated(self, request):
+        pass
+
+    def settling(self, request):
+        pass
+
+    def exchange(self, channel, prompt):
+        request = Request(self, channel)
+        self.command(b"N")
+        request.start()
+        self.negotiated(request)
+        request.prompt(prompt)
+        if request.ticket:
+            self.event("accepted", ticket=request.ticket, correlation=request.cid)
+            request.result()
+        if request.outcome == 1:
+            check(request.body.startswith(request.preview))
+        self.settling(request)
+        request.ack()
+        if request.outcome == 1:
+            check(request.body.startswith(request.preview))
+        if self.display_terminal and request.body.startswith(request.preview):
+            print(display(request.body[len(request.preview):].decode()), end="")
+        self.event("terminal", ticket=request.ticket, outcome=request.outcome, stop=request.final[1],
+             cancel_acks=getattr(request, "acks", []), text=request.body.decode(),
+             committed=request.outcome == 1, pin=self.peer.pins[self.key], load_serial=self.serial,
+             unloads=0)
+
     def run(self):
         check(self.notice(125) == b"\0")
         emit("ready", pid=self.proc.pid, key=self.key, backend="cpu", turns=16)
@@ -213,24 +251,7 @@ class Session:
             self.stop_on_preview = line.startswith("/preview-stop ")
             prompt = line[8:] if self.stop else line[14:] if self.stop_on_preview else line
             check(0 < len(prompt.encode()) <= 1024)
-            request = Request(self, channel)
-            self.command(b"N")
-            request.start()
-            request.prompt(prompt)
-            if request.ticket:
-                emit("accepted", ticket=request.ticket, correlation=request.cid)
-                request.result()
-            if request.outcome == 1:
-                check(request.body.startswith(request.preview))
-            request.ack()
-            if request.outcome == 1:
-                check(request.body.startswith(request.preview))
-            if INTERACTIVE and request.body.startswith(request.preview):
-                print(display(request.body[len(request.preview):].decode()), end="")
-            emit("terminal", ticket=request.ticket, outcome=request.outcome, stop=request.final[1],
-                 cancel_acks=getattr(request, "acks", []), text=request.body.decode(),
-                 committed=request.outcome == 1, pin=self.peer.pins[self.key], load_serial=self.serial,
-                 unloads=0)
+            self.exchange(channel, prompt)
         else:
             return
         self.command(b"Q")
@@ -244,7 +265,7 @@ class Session:
         return self.proc.wait(timeout=12)
 
 
-def main():
+def arguments():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("endpoint", type=Path)
     p.add_argument("store", type=Path)
@@ -261,7 +282,11 @@ def main():
     check(args.pool_mib is None or args.pool_mib > 0)
     if os.name != "nt":
         args.store.mkdir(mode=0o700, exist_ok=True)
-    session = Session(args)
+    return args
+
+
+def main():
+    session = Session(arguments())
     signal.signal(signal.SIGINT, lambda *_: setattr(session, "stop", True))
     if os.name == "nt":
         signal.signal(signal.SIGBREAK, lambda *_: setattr(session, "stop", True))

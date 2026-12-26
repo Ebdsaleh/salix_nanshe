@@ -76,3 +76,5 @@ The canonical Windows evidence workflow includes the DLL identity and the
 new resident test alongside all 13 previous tests. Native acceptance requires
 all 14 cases, verified evidence and postflight source identity. Existing
 Windows failures and deployment holds remain open.
+
+For a private application client with request-scoped Stop and staged receipts, see [Resident client v1](ResidentClient.md).

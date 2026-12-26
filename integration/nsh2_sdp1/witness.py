@@ -148,6 +148,14 @@ def read_saved(path):
         return data
 
 
+def safe_literal(value):
+    # Mirror Granite33TextChat.cpp before submitting or restoring text.
+    return not any(marker in value for marker in (
+        b"<|", b"<fim_", b"<gh_", b"<issue_", b"<commit_", b"<jupyter_",
+        b"<filename", b"<empty_output", b"<reponame",
+    ))
+
+
 def snapshot_rows(data, key, fixture):
 
     check(126 <= len(data) <= 72 * 1024)
@@ -170,22 +178,7 @@ def snapshot_rows(data, key, fixture):
         (size,) = struct.unpack("<I", take(4))
         check(74 < size <= 74 + cap)
         value = codec.decode(cid, take(size), cap)
-        check(
-            not any(
-                s in value
-                for s in (
-                    b"<|",
-                    b"<fim_",
-                    b"<gh_",
-                    b"<issue_",
-                    b"<commit_",
-                    b"<jupyter_",
-                    b"<filename",
-                    b"<empty_output",
-                    b"<reponame",
-                )
-            )
-        )
+        check(safe_literal(value))
         return value
 
     for _ in range(data[125]):
@@ -520,13 +513,20 @@ class Client:
         data = self.record()
         return None if data is None else unpack(data)
 
+    def required_frame(self):
+        # Directional EOF is valid only after Final. Surface earlier loss as
+        # a protocol failure so the controller can retire and reconnect.
+        frame_data = self.receive()
+        check(frame_data is not None)
+        return frame_data
+
     def start(self, cap=16384, prompt_cap=1024):
         self.connect()
         self.cap = cap
         offer = struct.pack("<III", cap, prompt_cap, 0x30)
         self.send(frame(1, 1, 0, offer))
         check(self.receive() == (2, 1, 0, offer))
-        k, r, n, session = self.receive()
+        k, r, n, session = self.required_frame()
         check((k, r, n, len(session)) == (8, 1, 1, 48))
         self.nonce = session[16:32]
         worker, pid, reserved = struct.unpack_from("<QII", session, 32)
@@ -568,7 +568,7 @@ class Client:
         self.send(self.request)
         sent = time.monotonic()
         self.deadline = sent + 5
-        k, r, n, accepted = self.receive()
+        k, r, n, accepted = self.required_frame()
         self.deadline = sent + 250
         if (k, r, n) == (5, 2, 0):
             check(
@@ -604,7 +604,7 @@ class Client:
                         warned = True
                     if select.select([self.s], [], [], 0.05)[0]:
                         break
-            k, r, n, payload = self.receive()
+            k, r, n, payload = self.required_frame()
             check((r, n) == (2, seq))
             seq += 1
             if k == 10:

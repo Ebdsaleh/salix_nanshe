@@ -14,7 +14,7 @@ def string(value):
     return struct.pack("<Q", len(raw)) + raw
 
 
-def write(path, arch, context=2048, *, repeat=False):
+def write(path, arch, context=2048, *, repeat=False, invalid_output=False):
     # Standard GPT-2 mapping of byte values to reversible unicode symbols.
     visible = set(range(33, 127)) | set(range(161, 173)) | set(range(174, 256))
     other = iter(range(256, 512))
@@ -93,7 +93,8 @@ def write(path, arch, context=2048, *, repeat=False):
 
     embed = tensor("token_embd.weight", len(tokens))
     output = tensor("output.weight", len(tokens))
-    chosen = ord("Z")
+    # Exercise the real invalid-output terminal via a non-text control byte.
+    chosen = 1 if invalid_output else ord("Z")
     for i in range(len(tokens)):
         struct.pack_into("<f", weights, embed + 4 * (i * d + int(i == chosen and not repeat)), 1)
     struct.pack_into("<f", weights, output + 4 * chosen * d, 1)
