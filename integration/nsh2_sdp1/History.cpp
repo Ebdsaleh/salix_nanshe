@@ -154,6 +154,10 @@ core::ConversationHistory History::context() const {
     }
     return c;
 }
+void History::nextTurn() {
+    require(!supplied() && (!attempted || published) && current() == baseline);
+    attempted = published = false;
+}
 void History::commit(Id id, const std::string &user, const std::string &answer, const Bytes &final,
                      unsigned ack, const std::function<bool()> &authorize, Id deadline) {
     require(!attempted && !supplied());
@@ -236,5 +240,7 @@ void History::publish(Id id, const std::string &user, const std::string &answer,
     // over another state or return a positive receipt in that case.
     require(!fsync(dir.value) && current() == bytes);
 #endif
+    baseline.swap(bytes);
+    published = true;
 }
 } // namespace interop

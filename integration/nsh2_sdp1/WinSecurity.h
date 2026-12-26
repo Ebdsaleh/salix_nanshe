@@ -38,7 +38,11 @@ class Security {
         NSH_LOCAL_CHECK(ConvertSidToStringSidW(owner.sid(), &str) != 0);
         Local freeStr(str);
         const std::wstring sid(str);
-        const auto sddl = L"O:" + sid + L"D:P(A;;" + (pipe ? L"0x00100083" : L"FA") + L";;;" + sid + L")";
+        // Pipe instance creation aliases FILE_APPEND_DATA. Deny it explicitly
+        // on both ends, without changing the exact client data rights.
+        const auto deny = pipe ? L"(D;;0x00000004;;;" + sid + L")" : std::wstring{};
+        const auto sddl = L"O:" + sid + L"D:P" + deny + L"(A;;" +
+                          (pipe ? L"0x00100083" : L"FA") + L";;;" + sid + L")";
         NSH_LOCAL_CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(
                             sddl.c_str(), SDDL_REVISION_1, &sa.lpSecurityDescriptor, nullptr) != 0);
         descriptor.reset(sa.lpSecurityDescriptor);
@@ -59,8 +63,16 @@ class Security {
         void *ace = nullptr;
         if (!(who && IsValidSid(who) && EqualSid(who, owner.sid()) &&
               GetSecurityDescriptorControl(sd, &flags, &rev) && (flags & SE_DACL_PROTECTED) && acl &&
-              IsValidAcl(acl) && acl->AceCount == 1 && GetAce(acl, 0, &ace)))
+              IsValidAcl(acl) && acl->AceCount == (expected == accessMask ? 2 : 1) && GetAce(acl, 0, &ace)))
             fail(__FILE__, __LINE__, ERROR_INVALID_SECURITY_DESCR);
+        if (expected == accessMask) {
+            auto *denied = static_cast<ACCESS_DENIED_ACE *>(ace);
+            if (denied->Header.AceType != ACCESS_DENIED_ACE_TYPE || denied->Header.AceFlags ||
+                denied->Header.AceSize != offsetof(ACCESS_DENIED_ACE, SidStart) + GetLengthSid(owner.sid()) ||
+                denied->Mask != FILE_CREATE_PIPE_INSTANCE || !IsValidSid(&denied->SidStart) ||
+                !EqualSid(&denied->SidStart, owner.sid()) || !GetAce(acl, 1, &ace))
+                fail(__FILE__, __LINE__, ERROR_INVALID_ACL);
+        }
         auto *allowed = static_cast<ACCESS_ALLOWED_ACE *>(ace);
         if (!(allowed->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && !allowed->Header.AceFlags &&
               allowed->Header.AceSize == offsetof(ACCESS_ALLOWED_ACE, SidStart) + GetLengthSid(owner.sid()) &&

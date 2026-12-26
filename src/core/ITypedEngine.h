@@ -19,6 +19,7 @@ struct TypedTurnOptions {
     const std::atomic<bool>* cancel = nullptr;
     const std::function<bool()>* pressure = nullptr;
     std::uint32_t max_total_tokens = 0;          // stage/parent ceiling on generated tokens, 0 = none
+    const std::function<void(std::string_view)>* preview = nullptr;
 };
 // Identity of the loaded model (NANSHE-INTERRUPTIBLE-INFERENCE-M01). `load_serial` increases
 // on every successful load and `unload_count` on every unload of a loaded model, so a caller

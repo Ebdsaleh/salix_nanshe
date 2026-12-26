@@ -30,6 +30,8 @@ bool GenerationTurn::commit(StopReason& stop) {
     }
     body_.append(staging_, 0, take);
     current_slice_.append(staging_, 0, take);
+    // Provisional, complete UTF-8 only. Never a terminal result or a receipt.
+    if (take && preview_ && *preview_) (*preview_)(body_);
     last_slice_bytes_ += take;
     std::size_t done = 0;
     while (done < staged_ends_.size() && staged_ends_[done] <= take) ++done;

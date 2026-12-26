@@ -132,6 +132,8 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_test(NAME sdp1.sustained COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/sustained_tests.py"
             "$<TARGET_FILE:nanshe-packet>")
         set_tests_properties(sdp1.sustained PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
+        add_test(NAME sdp1.resident COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/resident_demo.py" "$<TARGET_FILE:nanshe-packet>")
+        set_tests_properties(sdp1.resident PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
     endif()
     add_test(NAME sdp1.service COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/service_tests.py"
         "$<TARGET_FILE:nanshe-packet>" ${service_options})

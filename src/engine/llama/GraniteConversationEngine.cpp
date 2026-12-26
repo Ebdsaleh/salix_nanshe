@@ -151,6 +151,7 @@ nanshe::core::GenerationResult GraniteConversationEngine::generate_stage(
     request.intent = typed.intent;
     request.cancel = typed.cancel;
     request.pressure = typed.pressure;
+    request.preview = typed.preview;
     const SteadyMonoClock clock;
     const PlannerPolicy policy{};
     request.planner = [&](std::uint32_t prompt, std::uint32_t runtime, std::uint32_t train) {

@@ -302,6 +302,7 @@ void modelStartup(const std::wstring &granite, const std::wstring &qwen) {
     launch.policy.threads = 1;
     launch.policy.ramMiB = 1;
     {
+        std::cerr << "startup phase=low-budget refusal" << std::endl;
         Child under(launch);
         refused([&] { Child busy(launch); });
         refused([&] { under.connect(now() + 10000); });
@@ -314,6 +315,7 @@ void modelStartup(const std::wstring &granite, const std::wstring &qwen) {
         launch.model = useQwen ? qwen : granite;
         launch.policy.qwen = useQwen;
         {
+            std::cerr << "startup phase=stop" << std::endl;
             Child cancelled(launch);
             std::atomic<bool> stop{true};
             refused([&] { cancelled.connect(now() + 10000, &stop); });
@@ -322,6 +324,8 @@ void modelStartup(const std::wstring &granite, const std::wstring &qwen) {
             NSH_LOCAL_CHECK(GetExitCodeProcess(cancelled.process(), &code) && (code == 54 || code == 2));
             NSH_LOCAL_CHECK(cancelled.retire(now() + 5000, code).empty());
         }
+        std::cerr << "startup profile=" << (useQwen ? "qwen4" : "granite")
+                  << " phase=first ram_mib=" << launch.policy.ramMiB << std::endl;
         Exchange one(launch);
         one.prompt("hello");
         one.terminal(1, 1);
@@ -329,6 +333,7 @@ void modelStartup(const std::wstring &granite, const std::wstring &qwen) {
         NSH_LOCAL_CHECK(one.process.resourceReport().find("nanshe.resources/1") != std::string::npos);
         NSH_LOCAL_CHECK(one.body == "Z" && !saved.empty());
         launch.pin = pin(saved);
+        std::cerr << "startup phase=resume" << std::endl;
         Exchange two(launch);
         two.context(saved);
         two.prompt("again");
@@ -492,6 +497,17 @@ void crash(const std::wstring &self) {
         if (info.TotalProcesses > 2 || now() >= limit) {
             std::cerr << "crash job total=" << info.TotalProcesses << " active=" << info.ActiveProcesses
                       << " terminated=" << info.TotalTerminatedProcesses << '\n';
+            // Only numeric membership, never process names or command lines.
+            alignas(JOBOBJECT_BASIC_PROCESS_ID_LIST) BYTE storage[sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) +
+                                                                 15 * sizeof(ULONG_PTR)]{};
+            auto *members = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST *>(storage);
+            if (QueryInformationJobObject(job.get(), JobObjectBasicProcessIdList, members,
+                                          static_cast<DWORD>(sizeof storage), nullptr)) {
+                std::cerr << "controller PID=" << GetProcessId(controller.get()) << " job PIDs";
+                for (DWORD i = 0; i < members->NumberOfProcessIdsInList && i < 16; ++i)
+                    std::cerr << ' ' << members->ProcessIdList[i];
+                std::cerr << std::endl;
+            }
             fail(__FILE__, __LINE__, info.TotalProcesses > 2 ? ERROR_INVALID_DATA : ERROR_TIMEOUT);
         }
         Sleep(5);

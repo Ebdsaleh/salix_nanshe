@@ -660,6 +660,13 @@ bool Reservation::valid() noexcept {
         return false;
     }
 }
+bool Reservation::acknowledge(Id ticket) noexcept {
+    // Exactly one sequential worker owns this lease until final shutdown.
+    if (!ticket || ticket <= acknowledged || !valid())
+        return false;
+    acknowledged = ticket;
+    return true;
+}
 Id Reservation::retireForReceipt(Id turn) noexcept {
     // The single connection owner has joined the worker and destroyed its model.
     // No successor can renew or revoke this turn by reusing its old slot.
@@ -686,6 +693,12 @@ void Reservation::retire() noexcept {
     receiptTurn = receiptOwner = receiptExpiry = 0;
     retired = true;
     state.reset(); // Close our own handle. Never clear a row by PID or slot number.
+}
+bool Reservation::waiting() {
+    Registry reg;
+    Queue queue;
+    Transaction guard(reg);
+    return queue.inspect(clockMs()).depth != 0;
 }
 std::string Reservation::contention() {
     Registry reg;

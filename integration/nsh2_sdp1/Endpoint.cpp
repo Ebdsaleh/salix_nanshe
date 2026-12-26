@@ -3,6 +3,8 @@
 #include "Turn.h"
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
+#include <algorithm>
 #include <core/GenerationTurn.h>
 #include <cstdio>
 #include <cstring>
@@ -45,7 +47,7 @@ class Link {
     }
 
   public:
-    Link() {
+    explicit Link(int fd = STDIN_FILENO) : socketFd(fd) {
         alive();
         int type = 0;
         socklen_t len = sizeof(type);
@@ -94,7 +96,7 @@ class Link {
             require(poll(&p, 1, 5) >= 0);
         }
     }
-    Frame read(Id limit, bool end = false, bool context = false) const {
+    Bytes record(Id limit, bool end = false, bool context = false) const {
         while (!ready(5))
             check(limit);
         check(limit);
@@ -123,7 +125,27 @@ class Link {
         std::memcpy(&cred, CMSG_DATA(c), sizeof(cred));
         require(cred.pid == parent && cred.uid == getuid() && cred.gid == getgid());
         b.resize(static_cast<std::size_t>(n));
-        return unpack(b);
+        return b;
+    }
+    Frame read(Id limit, bool end = false, bool context = false) const {
+        auto b = record(limit, end, context);
+        return end ? Frame{} : unpack(b);
+    }
+    void notify(const Bytes &data, bool optional = false) const {
+        const auto until = now() + 5000;
+        for (;;) {
+            auto n = send(socketFd.value, data.data(), data.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (n == static_cast<ssize_t>(data.size()))
+                return;
+            require(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+            if (optional)
+                return;
+            check(until);
+            alive();
+            pollfd p{socketFd.value, POLLOUT, 0};
+            require(poll(&p, 1, 5) >= 0);
+        }
+
     }
     void finish() const { require(!shutdown(socketFd.value, SHUT_WR)); }
     void abandon() const { shutdown(socketFd.value, SHUT_RDWR); }
@@ -162,7 +184,7 @@ class Monitor {
     }
 };
 void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, Turn &turn,
-           const std::string &conversation) {
+           const std::string &conversation, bool warm = false) {
     auto d = p1::TurnDeadlines::at_connect(now());
     auto hello = link.read(d.hello);
     const auto limits = negotiate(hello);
@@ -195,8 +217,10 @@ void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, 
     if (admission.diagnostic) {
         // No ticket was submitted. A refused peer cannot retain the pool
         // slot by delaying its terminal acknowledgement.
-        worker.reset();
-        turn.reservation.retire();
+        if (!warm) {
+            worker.reset();
+            turn.reservation.retire();
+        }
         link.write(Final, 2, 0, refusal(admission.diagnostic), d.accepted);
         d.final_written(now());
         link.finish();
@@ -213,6 +237,7 @@ void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, 
     opts.client_max_body_bytes = limits.body;
     if (turn.mode != Mode::Chat)
         opts.intent = core::TaskIntent::Research;
+    turn.correlation = id;
     const auto t = worker->submit(user, opts);
     require(t.id && t.instance == worker->instance() && t.result.valid());
     std::optional<Monitor> monitor;
@@ -253,10 +278,13 @@ void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, 
         // The shared result remains owned by t after destruction of the worker.
         require(monitor->retirement(d.settlement));
         monitor.reset();
-        worker.reset();
+        if (!warm)
+            worker.reset();
         const bool completed = final[0] == static_cast<unsigned>(core::TurnOutcome::Completed);
         Id expires = UINT64_MAX;
-        if (completed && !turn.fixture && !(final[36] & 8))
+        if (warm) {
+            require(worker->model_residency().loaded);
+        } else if (completed && !turn.fixture && !(final[36] & 8))
             expires = turn.reservation.retireForReceipt(id);
         else
             turn.reservation.retire();
@@ -289,6 +317,8 @@ void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, 
         require(!(final[36] & 8));
         if (completed) {
             history.commit(id, user, answer, final, input, [&]() noexcept {
+                if (warm)
+                    return turn.reservation.acknowledge(t.id) && now() < d.receipt;
                 return (turn.fixture || turn.reservation.consumeReceipt(id)) && now() < d.receipt;
             }, std::min(expires, d.receipt));
         }
@@ -319,6 +349,56 @@ void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, 
         throw;
     }
 }
+#ifndef _WIN32
+// Private operator supervision. Each inherited channel runs an unchanged,
+// single-use Profile 1 transcript. Preview packets never enter that transcript.
+void session(const Link &control, std::unique_ptr<Worker> &worker, History &history, Turn &turn,
+             const std::string &key, const std::vector<int> &channels) {
+    const auto loaded = worker->model_residency();
+    require(loaded.loaded && loaded.reported && loaded.model);
+    const auto lifetime = now() + 600000;
+    for (int fd : channels) {
+        const auto idle = std::min(lifetime, now() + 60000);
+        while (!control.ready(50)) {
+            if (now() >= idle || Reservation::waiting()) {
+                control.notify(Bytes{'Y'});
+                return;
+            }
+            const auto sample = observe(now());
+            require(!turn.ledger.update(turn.policy, sample, now()) && turn.renew(sample));
+        }
+        const auto command = control.record(idle);
+        if (command == Bytes{'Q'})
+            break;
+        require(command == Bytes{'N'} && turn.reservation.valid());
+        Link channel(fd);
+        history.nextTurn();
+        turn.correlation = 0;
+        turn.preview = [&control, &turn, last = std::size_t{0}](std::string_view prefix) mutable {
+            if (last >= 256 && prefix.size() < last + 32)
+                return;
+            last = prefix.size();
+            if (!prefix.empty() && prefix.size() <= maxBody && literal(std::string(prefix))) {
+                auto data = packet(turn.correlation, std::string(prefix));
+                data.insert(data.begin(), 'P');
+                control.notify(data, true);
+            }
+        };
+        channel.bootstrap();
+        serve(channel, worker, history, turn, key, true);
+        turn.preview = {};
+        const auto current = worker->model_residency();
+        require(current.loaded && current.model == loaded.model && current.load_serial == loaded.load_serial &&
+                current.unload_count == loaded.unload_count);
+        Bytes done{'D'};
+        put(done, current.load_serial, 8);
+        put(done, current.unload_count, 8);
+        control.notify(done);
+        if (!turn.reservation.valid())
+            break;
+    }
+}
+#endif
 } // namespace
 
 int launch(int argc, char **argv) {
@@ -389,7 +469,8 @@ int launch(int argc, char **argv) {
     auto parent = win::launcher(argv[9]);
     constexpr int modelIndex = 10;
 #else
-    require(argc >= 8 && argc <= 24 && std::string(argv[1]) == "--inherited");
+    const bool resident = argc >= 10 && std::string(argv[1]) == "--resident";
+    require(argc >= 8 && argc <= 24 && (resident || std::string(argv[1]) == "--inherited"));
     constexpr int modelIndex = 8;
 #endif
     Turn turn;
@@ -406,6 +487,27 @@ int launch(int argc, char **argv) {
         require(argc > first);
         turn.model = argv[first++];
     }
+#ifndef _WIN32
+    std::vector<int> channels;
+    if (resident) {
+        require(!turn.fixture && route == "chat" && network == "offline" && first < argc);
+        std::string_view list(argv[first++]);
+        while (!list.empty()) {
+            int fd = 0;
+            auto item = list.substr(0, list.find(','));
+            const auto end = item.data() + item.size();
+            auto parsed = std::from_chars(item.data(), end, fd);
+            require(parsed.ec == std::errc{} && parsed.ptr == end && fd > 2 && channels.size() < 16 &&
+                    std::find(channels.begin(), channels.end(), fd) == channels.end());
+            channels.push_back(fd);
+            if (item.size() == list.size())
+                break;
+            list.remove_prefix(item.size() + 1);
+            require(!list.empty());
+        }
+        require(!channels.empty());
+    }
+#endif
     const bool supervised = !turn.fixture && argc > first && std::string(argv[first]) == "--startup-v1";
     if (supervised)
         ++first;
@@ -414,6 +516,10 @@ int launch(int argc, char **argv) {
         ++first;
     }
     turn.policy = options(backend, std::vector<std::string>(argv + first, argv + argc));
+#ifndef _WIN32
+    if (resident)
+        require(supervised && !turn.ledger.report && !turn.policy.gpuLayers);
+#endif
     turn.online = network == "online";
     turn.scriptedWeb = network == "scripted";
     require(network == "offline" || (turn.mode != Mode::Chat &&
@@ -485,7 +591,12 @@ int launch(int argc, char **argv) {
     link.bootstrap();
 #endif
     try {
-        serve(link, worker, history, turn, argv[3]);
+#ifndef _WIN32
+        if (resident)
+            session(link, worker, history, turn, argv[3], channels);
+        else
+#endif
+            serve(link, worker, history, turn, argv[3]);
     } catch (...) {
         retire();
         throw;

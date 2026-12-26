@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace nanshe::core {
@@ -54,6 +55,7 @@ class GenerationTurn final {
 public:
     GenerationTurn(ITokenBackend& backend, const IMonoClock& clock, std::uint32_t prompt_tokens,
                    std::uint32_t context_capacity, TurnLimits limits);
+    void set_preview(const std::function<void(std::string_view)>* fn) noexcept { preview_ = fn; }
     // Runs one slice of at most `slice_tokens` accepted tokens. Returns why it stopped.
     StopReason advance(std::uint32_t slice_tokens, const std::atomic<bool>* cancel = nullptr,
                        const std::function<bool()>* pressure = nullptr);
@@ -79,6 +81,7 @@ private:
     bool pending_ = false;
     std::int32_t pending_token_ = 0;
     bool broken_ = false;                 // decode/invalid/context: no continuation
+    const std::function<void(std::string_view)>* preview_ = nullptr;
     std::string body_;
     std::string staging_;                 // incomplete UTF-8 tail (<= 3 bytes after commit)
     std::vector<std::size_t> staged_ends_;// end offsets (within staging) of staged nonempty pieces

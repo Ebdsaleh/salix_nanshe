@@ -35,7 +35,7 @@ class History {
     bool scripted;
     std::string pending;
     Bytes baseline;
-    bool attempted = false;
+    bool attempted = false, published = false;
     Bytes current() const;
     void publish(Id, const std::string &, const std::string &, const Bytes &, unsigned,
                  const std::function<bool()> &, Id);
@@ -50,6 +50,8 @@ class History {
     void resourceReport(const std::string &data) const { dir.publishReport(data); }
     bool startupHeld() const { return dir.startupHeld(); }
 #endif
+    // Only after successful publication and positive ticket retirement.
+    void nextTurn();
     bool supplied() const { return !pending.empty(); }
     void receive(const Frame &, Id);
     core::ConversationHistory context() const;

@@ -4,6 +4,8 @@
 namespace interop {
 enum class Mode : unsigned { Chat, SearchAndOpenFirst, OpenPage };
 struct Turn {
+    std::function<void(std::string_view)> preview;
+    Id correlation = 0;
     Mode mode = Mode::Chat;
     ModelPolicy policy;
     Startup startup{};

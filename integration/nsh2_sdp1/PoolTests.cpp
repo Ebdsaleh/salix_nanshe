@@ -14,7 +14,7 @@ using namespace interop;
         if (!(expr))                                                                                         \
             throw std::runtime_error("pool assertion: " #expr);                                              \
     } while (false)
-int main() {
+int main() try {
     constexpr Id mb = Id{1} << 20;
     ModelPolicy p = options("granite", {"--pool-mib=192", "--pool-vram-mib=100", "--gpu-layers=2",
                                         "--lease-ms=10000", "--pool-wait-ms=1750"});
@@ -234,4 +234,14 @@ int main() {
     }
     std::cout << "PASS kernel-backed lease slots, policy roundtrip, synthetic RAM and device competition and "
                  "recovery\n";
+    return 0;
+} catch (const std::exception &error) {
+    std::cerr << "packet_pool failed: " << error.what() << std::endl;
+    return 1;
+} catch (const StartupError &error) {
+    std::cerr << "packet_pool startup: " << reason(error.code) << std::endl;
+    return 1;
+} catch (...) {
+    std::cerr << "packet_pool unexpected failure" << std::endl;
+    return 1;
 }

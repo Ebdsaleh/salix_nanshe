@@ -34,6 +34,7 @@ namespace nanshe::engine::llama {
         // reaches it; otherwise the window with the most room wins. 0 keeps the historical
         // first-admitted-window behaviour.
         std::uint32_t desired_output_tokens = 0;
+        const std::function<void(std::string_view)>* preview = nullptr;
     };
     struct EngineTurn {
         nanshe::core::GenerationResult result;

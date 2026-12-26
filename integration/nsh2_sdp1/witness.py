@@ -373,6 +373,7 @@ class Client:
         supervised=False,
         report=False,
         stop=None,
+        connection=None,
     ):
         self.test, self.route, self.key = test, route, key
         self.path = test.root / (key + ".sdp")
@@ -410,6 +411,10 @@ class Client:
             *backend,
             *settings,
         ]
+        if connection is not None:
+            self.proc, self.s = connection
+            self.peer = (self.proc.pid, os.getuid(), os.getgid())
+            return
         self.s, other = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         try:
             for endpoint in (self.s, other):

@@ -645,6 +645,7 @@ EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnReq
     const std::uint32_t capacity = std::min<std::uint32_t>(n_ctx, plan.context_tokens == 0 ? n_ctx : plan.context_tokens);
     GenerationTurn turn(port, clock, static_cast<std::uint32_t>(count), capacity, plan.limits());
     EngineTurn out;
+    turn.set_preview(request.preview);
     out.result = run_generation_turn(turn, plan.continuation(), request.intent, backend, request.cancel, request.pressure);
     out.result.timings.prefill_ms = prefill_done - started;
     out.result.plan = describe_plan(plan);
