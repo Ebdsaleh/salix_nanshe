@@ -382,7 +382,9 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
         const auto command = control.record(idle);
         if (command == Bytes{'Q'})
             break;
-        require(command == Bytes{'N'} && turn.reservation.valid());
+        require(turn.reservation.valid() && (command == Bytes{'N'} ||
+                (command.size() == 2 && command[0] == 'N' && command[1] >= 16 && command[1] < 32)));
+        turn.permissions = command.size() == 2 ? command[1] : 0;
 #ifdef _WIN32
         (void)fd;
         const auto name = win::token();
@@ -555,6 +557,10 @@ int launch(int argc, char **argv) {
 #ifndef _WIN32
     Link link;
     turn.startup.cancelled = [&link] { return link.ready(0); };
+#endif
+    turn.extensionDir = std::string(argv[2]) + "/extensions";
+#ifdef CORE_ROUTE_FIXTURE
+    if (resident) researchFixture();
 #endif
     History history(argv[2], argv[3], argv[4], turn.fixture);
 #ifdef _WIN32

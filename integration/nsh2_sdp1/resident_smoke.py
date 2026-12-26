@@ -73,8 +73,8 @@ class Client:
         self.pid = e["pid"]
         return e
 
-    def start(self, n, prompt):
-        self.send("submit", request=n, text=prompt)
+    def start(self, n, prompt, **options):
+        self.send("submit", request=n, text=prompt, **options)
         info = self.next("negotiated")
         e = self.next("accepted")
         check(e["request"] == n and e["correlation"] == info["correlation"] and int(e["ticket"]) > 0)
@@ -124,6 +124,7 @@ class Client:
               "prefix", repr("".join(previews)[:8]),
               "bytes", len(e["text"].encode()), "CancelAck", e["cancel_acks"],
               "load", e["load_serial"], "unloads", e["unloads"], flush=True)
+        self.previews = previews
         return e, rejected
 
     def quit(self):

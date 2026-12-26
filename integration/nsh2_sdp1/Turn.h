@@ -4,6 +4,8 @@
 namespace interop {
 enum class Mode : unsigned { Chat, SearchAndOpenFirst, OpenPage };
 struct Turn {
+    unsigned permissions = 0;
+    std::string extensionDir;
     std::function<void(std::string_view)> preview;
     Id correlation = 0;
     Mode mode = Mode::Chat;
@@ -35,3 +37,11 @@ struct Turn {
 std::unique_ptr<core::IEngine> makeEngine(Turn &, const History &);
 bool ground(Turn &, const std::string &question, const std::atomic<bool> &cancel, std::string &input);
 } // namespace interop
+
+namespace interop {
+enum class Route { Chat, List, Search, Research, Inspect };
+Route plan(unsigned, const std::string &);
+bool uncertain(const std::string &);
+std::string dispatchRoute(const Turn &, Route, const std::string &, const std::atomic<bool> &);
+void researchFixture();
+}

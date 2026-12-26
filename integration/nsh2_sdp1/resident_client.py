@@ -80,6 +80,17 @@ class Connection(Session):
         self.stop_on_preview = False
         super().__init__(owner.args)
 
+    permissions = 0
+
+    def command(self, op):
+        if op != b"N" or not self.permissions:
+            return super().command(op)
+        record = op + bytes([self.permissions])
+        if self.port:
+            self.port.io(b"M", data=record)
+        else:
+            check(self.control.send(record) == len(record))
+
     def negotiated(self, request):
         self.client.phase = "admission"
         self.client.cid = str(request.cid)
@@ -245,6 +256,8 @@ class Bridge:
         op = msg.get("op")
         required = {"status": set(), "close": set(), "recover": set(),
                     "submit": {"request", "text"}, "cancel": {"request", "ticket"}}
+        if op == "submit" and "settings" in msg:
+            required["submit"].add("settings")
         if type(op) is not str or op not in required or set(msg) != required[op] | {"op", "session"}:
             return self.reject("schema")
         if op == "status":
@@ -280,6 +293,15 @@ class Bridge:
                   and all(ch in "\r\n\t" or (ord(ch) >= 32 and ord(ch) != 127) for ch in text))
         except ValueError:
             return self.reject("prompt")
+        permissions = 0
+        if "settings" in msg:
+            flags = ("local_notes", "online_research", "online", "fallback")
+            policy = msg["settings"]
+            if (type(policy) is not dict or set(policy) != set(flags)
+                    or any(type(policy[k]) is not bool for k in flags)):
+                return self.reject("settings")
+            permissions = 16 + sum(1 << i for i, k in enumerate(flags) if policy[k])
+        self.conn.permissions = permissions
         self.active = self.last = rid
         self.phase = "negotiating"
         self.conn.stop = False

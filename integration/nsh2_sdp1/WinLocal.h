@@ -80,7 +80,7 @@ class Link {
     Handle copyPeer() const;
     void notify(const Bytes &, bool optional = false) const;
     void bootstrap() const { raw(Bytes{0}, now() + 5000); }
-    Bytes record(Id limit) const { return message(limit, 1); }
+    Bytes record(Id limit) const { return message(limit, 2); }
     void raw(const Bytes &, Id limit) const;
     Bytes message(Id limit,
                   DWORD capacity) const; // empty only for positive directional close

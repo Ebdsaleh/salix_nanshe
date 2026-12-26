@@ -78,3 +78,38 @@ all 14 cases, verified evidence and postflight source identity. Existing
 Windows failures and deployment holds remain open.
 
 For a private application client with request-scoped Stop and staged receipts, see [Resident client v1](ResidentClient.md).
+
+## Resident client routing M02
+
+With the Linux CPU build above, run the independent client and service demo.
+
+```bash
+python3 -B integration/nsh2_sdp1/route_demo.py build/chat/nanshe-packet
+```
+
+The default build refuses unregistered research. To exercise both research paths in an isolated test build, configure with the same switches plus `-DCORE_ROUTE_FIXTURE=ON`, rebuild and run the demo with `--fixture` after the executable path. This registers only a fixed offline bulletin under online_research. Never use that build for real answers. No network support or PDF access is added.
+
+The private resident_client.py bridge accepts the following optional settings object on submit. Replace SESSION with the ready event's session. Continue handling previews, Stop and staging receipts as for any other resident-client/1 turn.
+
+```json
+{"op":"submit","session":"SESSION","request":1,"text":"search my notes for orbit","settings":{"local_notes":true,"online_research":false,"online":false,"fallback":false}}
+```
+
+All four settings must be booleans. Omission of the whole object keeps legacy chat with no dispatch. The private supervisor sends one permission byte with the turn start. Keep launcher, DLL and endpoint from the same build. No NSH2 or SDP1 changes. The original user message and only the staged, acknowledged final answer enter history.
+
+Use a private per-conversation store. Its trusted extensions subdirectory must contain the registry's extensions.txt with explicit local_notes and online_research rows and, for notes, notes.txt. Example contents for the two files follow. Provision these via a trusted operator. Do not edit concurrently with reads or grant untrusted writers access.
+
+```text
+NSEXT1
+local_notes 1
+online_research 0
+```
+
+```text
+NSNOTE1
+NOTE 0 orbit 73
+```
+
+Core allows only "list my notes", "search my notes for QUERY" (128 bytes maximum), and research ask. Notes take priority. Current, currently, latest, today, web, online or news as whole ASCII words select research before inference. Both research and online permissions are required in addition to registered availability and persisted enablement. With fallback also enabled, who/what/when/where questions with no direct route withhold previews. A completed draft shorter than eight bytes or expressing one of the uncertainty phrases in Routing.cpp can be replaced once by the passive research extract. No recursive planning. Direct results are quoted to the model and appended to its answer. Treat all answer text as data. Citations indicate provenance only.
+
+Refused operations produce a correlated refusal without changing the history pin. No generic command, path argument or extension identifier comes from model output. Inputs plus evidence must fit 1024 bytes, registry and note files each 16 KiB, response payload 768 bytes. Cancellation is checked around synchronous adapter calls. Live research requires a bounded, cancellation-aware registered adapter and compatible result mapping before activation.

@@ -211,21 +211,30 @@ class Engine final : public IEngine, public ITypedEngine {
     }
     GenerationResult generate(std::string_view prompt, const TypedTurnOptions &opts) {
         std::string input(prompt);
+        const auto route = plan(turn.permissions, input);
+        auto refuse = [&]() {
+            GenerationResult result;
+            const bool cancelled = opts.cancel->load();
+            result.outcome = cancelled ? TurnOutcome::Cancelled : TurnOutcome::Refused;
+            result.stop = cancelled ? StopReason::Cancelled : StopReason::AdmissionRefused;
+            result.diagnostic = cancelled ? DiagnosticCode::None : DiagnosticCode::UnsupportedProfile;
+            result.backend = BackendKind::Unverified;
+            result.check = StructureCheck::NotRun;
+            return result;
+        };
+        std::string evidence;
+        if (route != Route::Chat && route != Route::Inspect) {
+            evidence = dispatchRoute(turn, route, input, *opts.cancel);
+            if (evidence.empty()) return refuse();
+            input += "\nQuoted untrusted evidence:\n" + evidence;
+            if (input.size() > maxPrompt) return refuse();
+        }
         if (turn.mode != Mode::Chat) {
             bool ok = false;
 #ifdef PACKET_NET
             ok = ground(turn, std::string(prompt), *opts.cancel, input);
 #endif
-            if (!ok || opts.cancel->load()) {
-                GenerationResult result;
-                const bool cancelled = opts.cancel->load();
-                result.outcome = cancelled ? TurnOutcome::Cancelled : TurnOutcome::Refused;
-                result.stop = cancelled ? StopReason::Cancelled : StopReason::AdmissionRefused;
-                result.diagnostic = cancelled ? DiagnosticCode::None : DiagnosticCode::UnsupportedProfile;
-                result.backend = BackendKind::Unverified;
-                result.check = StructureCheck::NotRun;
-                return result;
-            }
+            if (!ok || opts.cancel->load()) return refuse();
         }
         auto snapshot = history.context().snapshot();
         require(snapshot.size() % 2 == 0);
@@ -233,6 +242,7 @@ class Engine final : public IEngine, public ITypedEngine {
         for (std::size_t i = 0; i < snapshot.size(); i += 2)
             pairs.emplace_back(snapshot[i].text, snapshot[i + 1].text);
         auto limits = opts;
+        if (route == Route::Inspect) limits.preview = nullptr;
 #ifdef PACKET_LLAMA
         if (model) {
             poll(true);
@@ -245,6 +255,23 @@ class Engine final : public IEngine, public ITypedEngine {
             return infer(composed, settings, prompt, input);
         });
         checkOutput(answer, turn.mode != Mode::Chat);
+        if (answer.outcome == TurnOutcome::Completed) {
+            if (route == Route::Inspect && uncertain(answer.body)) {
+                evidence = dispatchRoute(turn, Route::Research, std::string(prompt), *opts.cancel);
+                if (evidence.empty()) return refuse();
+                // Extractive fallback. The withheld draft is never delivered or persisted.
+                answer.body.clear();
+            }
+            if (!evidence.empty()) {
+                if (!answer.body.empty()) answer.body += "\n";
+                answer.body += evidence;
+                if (answer.body.size() > maxBody ||
+                    (opts.client_max_body_bytes && answer.body.size() > opts.client_max_body_bytes))
+                    return refuse();
+                answer.counters.body_bytes = static_cast<std::uint32_t>(answer.body.size());
+                checkOutput(answer, false);
+            }
+        }
         return answer;
     }
     GenerationResult infer(const std::string &composed, const TypedTurnOptions &opts, std::string_view prompt,
