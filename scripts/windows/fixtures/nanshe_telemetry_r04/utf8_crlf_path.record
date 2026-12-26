@@ -1,0 +1,1 @@
+nsh1-completion v=1 seq=34 budget=adaptive outcome=completed stop=model-eog check=lexical-passed backend=cpu delivery=frame marked=0 payload_bytes=38 payload_sha256=caa2ee675928dd5848a467adfecf7045d90fd96956b57365da704308aa2abb0a body_bytes=38 accepted=2 fences_checked=0 fences_unchecked=0 fences_unlabelled=0 fences_unclosed=0

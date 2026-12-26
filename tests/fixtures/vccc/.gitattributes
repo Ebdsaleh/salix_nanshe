@@ -1,0 +1,3 @@
+# Byte-exact interoperability fixtures: strict parsers refuse CRLF, and SDP1 digests cover
+# the exact bytes. Never convert line endings here (e.g. core.autocrlf on Windows).
+* -text

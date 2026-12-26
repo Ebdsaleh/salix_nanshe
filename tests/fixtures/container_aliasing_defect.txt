@@ -1,0 +1,5 @@
+// Fixture for the container-aliasing lint. The first statement is the ORIGINAL defect from
+// ConnectionAttestation.test.cpp (CP5-CP6): vector::assign(n, value) with `value` a reference
+// into the SAME vector, which violates the sequence-container precondition and trips the MSVC
+// Debug STL assertion "assignment value cannot be a reference into the container".
+o = good_obs(); o.hops.assign(MaxAttestedHops + 1, o.hops[0]);

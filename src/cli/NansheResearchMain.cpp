@@ -1,0 +1,709 @@
+// nanshe-research: portable operator CLI for Nanshe's local model with explicit, user-initiated
+// online research (M01). Reuses the existing GraniteConversationEngine (Granite 3.3 / Qwen4,
+// CPU or bounded CUDA layers) - no second inference engine, router or agent.
+//
+// Default OFFLINE. Network activity happens only after `/online on` (or --online), and then
+// for an explicit /search, /open or /read command, or for an ordinary question that the
+// transparent routing rules mark as needing current or sourced information (disable that
+// with /auto off or --no-auto-research). Retrieved text is untrusted data: it is shown,
+// summarised and cited, never executed, and it grants no tool, file or command authority.
+#include <cli/LiveReadingPort.h>
+#include <cli/ResearchTurn.h>
+#include <net/LiveFetcher.h>
+#include <research/GroundedPrompt.h>
+#include <research/HtmlText.h>
+#include <research/ResearchSession.h>
+#include <research/SearchProvider.h>
+#include <core/GenerationOutcome.h>
+#include <core/GenerationTurn.h>
+#include <core/InferencePlanner.h>
+#include <core/ResourceGovernor.h>
+#include <datapacket/MonotonicClock.h>
+#include <datapacket/Sha256.h>
+#include <bicp/Bicp.h>
+#include <consignment/Consignment.h>
+#include <cli/OperatorSession.h>
+#include <cli/OperatorSources.h>
+#if NANSHE_RESEARCH_WITH_MODEL
+#include <bicp/WorkerStageRunner.h>
+#include <core/InferenceWorker.h>
+#include <core/InferenceFailure.h>
+#include <engine/llama/GraniteConversationEngine.h>
+#include <engine/llama/GpuOffloadPolicy.h>
+#endif
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <functional>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <vector>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
+namespace {
+std::atomic<bool> g_cancel{false};
+#if defined(_WIN32)
+BOOL WINAPI on_ctrl(DWORD type) {
+    if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT) { g_cancel.store(true); return TRUE; }
+    return FALSE;
+}
+#else
+extern "C" void on_sigint(int) { g_cancel.store(true); }
+#endif
+
+std::uint64_t now_ms() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+std::string json_escape(const std::string& s) {
+    std::string o;
+    for (const unsigned char c : s) {
+        switch (c) {
+        case '"': o += "\\\""; break; case '\\': o += "\\\\"; break; case '\n': o += "\\n"; break; case '\r': o += "\\r"; break; case '\t': o += "\\t"; break;
+        default:
+            if (c < 0x20) { char b[8]; std::snprintf(b, sizeof b, "\\u%04x", c); o += b; } else o.push_back(static_cast<char>(c));
+        }
+    }
+    return o;
+}
+std::string sha_hex(const std::vector<std::uint8_t>& v) { return nanshe::research::hex_digest(salix::datapacket::sha256(v)); }
+
+// Evidence journal: JSON lines. Records operations, categories, timings, URLs, byte counts and
+// SHA-256 digests; never credentials. Chat prompts, search queries, questions and answers are
+// recorded as text only with --evidence-answers (otherwise only their digests/lengths).
+class Journal {
+public:
+    bool open(const std::string& dir, bool answers) {
+        answers_ = answers;
+        dir_ = dir;
+        const std::string name = dir + "/nanshe-research-" + std::to_string(std::time(nullptr)) + ".jsonl";
+        out_.open(name, std::ios::out | std::ios::app | std::ios::binary);
+        path_ = name;
+        return static_cast<bool>(out_);
+    }
+    bool enabled() const { return static_cast<bool>(out_); }
+    bool answers() const { return answers_; }
+    const std::string& path() const { return path_; }
+    const std::string& dir() const { return dir_; }
+    void write(const std::string& kind, const std::string& fields) {
+        if (!out_) return;
+        out_ << "{\"utc\":\"" << nanshe::research::utc_iso8601(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count())) << "\",\"event\":\"" << kind << "\"" << (fields.empty() ? "" : ",") << fields << "}\n";
+        out_.flush();
+    }
+private:
+    std::ofstream out_;
+    std::string path_, dir_;
+    bool answers_ = false;
+};
+
+struct Options {
+    std::string model, profile = "granite", provider = "wikipedia", lang = "en", evidence, ca_file;
+    int gpu_layers = 0;
+    bool online = false, evidence_answers = false;
+    bool auto_research = true, model_route = false;
+    std::string ask;                           // one-shot: answer one question, then exit
+    bool legacy_budget = false, show_plan = false, require_known_memory = false;
+    std::uint64_t max_answer_bytes = 65536;
+    std::uint32_t thread_ceiling = 4;
+    std::uint64_t turn_deadline_ms = 0;        // 0 = planner default per intent
+    // Staged multi-source reading (BICP): explicitly named local files under one root.
+    std::vector<std::string> sources;
+    std::string source_root;                   // default: the current directory
+    std::uint32_t staged_max_calls = 6;
+    std::uint64_t staged_deadline_ms = 180000;
+    std::string staged_ask;                    // one-shot: run one staged question, then exit
+    // Offline VCCC consignments: delivered folders (and the manifests Nanshe issued for them).
+    std::vector<std::string> consignments;
+    std::vector<std::string> manifests;
+};
+
+using nanshe::operator_sources::LocalSource;
+using nanshe::operator_sources::kLocalSourceLimit;
+using nanshe::operator_sources::kMaxStagedSources;
+using nanshe::operator_sources::read_bounded;
+using nanshe::operator_sources::admit_local_source;
+using nanshe::operator_sources::resolve_in_root;
+struct TurnReport {
+    bool ok = false;                 // useful text to show (Completed, Partial, or labelled Cancelled prefix)
+    std::string answer, error, plan;
+    nanshe::core::GenerationResult result{};
+};
+// Plain-language reason for a non-Completed outcome (shared core wording).
+std::string outcome_note(const nanshe::core::GenerationResult& r) { return nanshe::core::operator_outcome_note(r); }
+std::string typed_json(const nanshe::core::GenerationResult& r) {
+    using namespace nanshe::core;
+    const auto& c = r.counters;
+    return std::string(",\"outcome\":\"") + outcome_name(r.outcome) + "\",\"stop\":\"" + stop_reason_name(r.stop) +
+           "\",\"check\":\"" + structure_check_name(r.check) + "\",\"intent\":\"" + intent_name(r.intent) +
+           "\",\"backend\":\"" + backend_kind_name(r.backend) + "\",\"prompt_tokens\":" + std::to_string(c.prompt_tokens) +
+           ",\"sampled\":" + std::to_string(c.sampled) + ",\"accepted\":" + std::to_string(c.accepted) +
+           ",\"emitted\":" + std::to_string(c.emitted) + ",\"slices\":" + std::to_string(c.slices) +
+           ",\"body_bytes\":" + std::to_string(c.body_bytes) + ",\"continuation_declined\":\"" + stop_reason_name(r.continuation_declined) +
+           "\",\"history\":\"" + (r.history_committed ? (r.history_excerpted ? "committed-excerpt" : "committed") : "not-committed") + "\"";
+}
+void usage() {
+    std::cout <<
+        "usage: nanshe-research [--model MODEL.gguf] [--profile granite|qwen] [--gpu-layers N]\n"
+        "                       [--provider wikipedia|brave] [--lang en] [--online]\n"
+        "                       [--evidence DIR [--evidence-answers]] [--ca-file PEM]\n"
+        "                       [--legacy-budget] [--max-answer-bytes N] [--threads N]\n"
+        "                       [--require-known-memory] [--show-plan] [--turn-deadline-ms N]\n"
+        "                       [--source [cxx:|md:|text:]PATH]... [--source-root DIR]\n"
+        "                       [--staged-max-calls 2..6] [--staged-deadline-ms N] [--staged-ask QUESTION]\n"
+        "                       [--manifest FILE]... [--consignment FOLDER]...\n"
+        "                       [--ask QUESTION] [--no-auto-research] [--model-route]\n"
+        "Just ask: with online access ON, a question that needs current or sourced information is\n"
+        "searched, read and answered with citations automatically.\n"
+        "Answers are planned automatically per turn (bounded adaptive budget, same-turn\n"
+        "continuation, typed stop reasons). --legacy-budget restores the fixed 128-token turn.\n"
+        "Starts OFFLINE unless --online is given. Brave needs NANSHE_BRAVE_API_KEY or\n"
+        "NANSHE_BRAVE_API_KEY_FILE (the token is never printed or logged).\n";
+}
+void help() {
+    std::cout <<
+        "[Nanshe] commands:\n"
+        "  <text>                 just ask: current/sourced questions are researched when online;\n"
+        "                         everything else is answered by the local model (works offline)\n"
+        "  /auto on|off           automatic research for ordinary questions (default on)\n"
+        "  /status                mode, provider, model and source count\n"
+        "  /online on|off         allow or forbid network activity (default off)\n"
+        "  /provider NAME [LANG]  wikipedia (keyless) or brave (token required)\n"
+        "  /search QUERY          search the web with the provider (online only)\n"
+        "  /results               show the last search results\n"
+        "  /open N[,N,N]          fetch up to 3 selected results through DataPacket\n"
+        "  /read https://...      fetch one explicitly approved https page\n"
+        "  /sources               list fetched sources and provenance\n"
+        "  /source N              show source N provenance and the start of its text\n"
+        "  /ask QUESTION          grounded local-model answer from fetched sources\n"
+        "  /clear                 forget fetched sources\n"
+        "  /add [cxx:|md:|text:]PATH  admit one local file (under --source-root) for staged reading\n"
+        "  /files                 list admitted local files\n"
+        "  /forget                forget admitted local files\n"
+        "  /show S<n> L<a>-L<b>   exact lines from the last staged task (check a citation)\n"
+        "  /request new PURPOSE   start a VCCC research request (VCCC-RCM 1 manifest draft)\n"
+        "  /request add local|https REF MIME [MAX_BYTES] [sha256=HEX]   add one item\n"
+        "  /request propose | /request accept N   NEED lines from the last staged answer, as\n"
+        "                         untrusted proposals; only an accepted proposal joins the draft\n"
+        "  /request show | /request issue | /request list   canonical text, digest, issue\n"
+        "  /consignment import FOLDER [MANIFEST]   verify a VCCC delivery (read-only, under\n"
+        "                         --source-root) and admit its accepted text items\n"
+        "  /consignments | /consignment forget      list or stop reading admitted items\n"
+        "  /staged QUESTION       staged multi-source answer over admitted files and fetched\n"
+        "                         sources: one bounded reading call per selected segment, at most\n"
+        "                         two re-examinations, one synthesis; exact line citations\n"
+        "  /exit                  quit\n"
+        "Ctrl+C cancels a network operation, and stops model generation at the next token\n"
+        "(the partial text is shown and labelled; a blocked backend call is not pre-empted).\n";
+}
+std::vector<unsigned> parse_numbers(const std::string& s) {
+    std::vector<unsigned> out;
+    std::string cur;
+    for (std::size_t i = 0; i <= s.size(); ++i) {
+        const char c = i < s.size() ? s[i] : ',';
+        if (c >= '0' && c <= '9') { cur.push_back(c); if (cur.size() > 3) return {}; }
+        else if (c == ',' || c == ' ') { if (!cur.empty()) { out.push_back(static_cast<unsigned>(std::stoul(cur))); cur.clear(); } }
+        else return {};
+    }
+    return out;
+}
+std::string trim(std::string s) {
+    while (!s.empty() && (s.back() == '\r' || s.back() == ' ' || s.back() == '\n')) s.pop_back();
+    std::size_t i = 0; while (i < s.size() && s[i] == ' ') ++i;
+    return s.substr(i);
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    Options o;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto need = [&](std::string& dst) { if (i + 1 >= argc) { usage(); std::exit(2); } dst = argv[++i]; };
+        if (a == "--model") need(o.model);
+        else if (a == "--profile") need(o.profile);
+        else if (a == "--provider") need(o.provider);
+        else if (a == "--lang") need(o.lang);
+        else if (a == "--evidence") need(o.evidence);
+        else if (a == "--ca-file") need(o.ca_file);
+        else if (a == "--evidence-answers") o.evidence_answers = true;
+        else if (a == "--online") o.online = true;
+        else if (a == "--ask") need(o.ask);
+        else if (a == "--no-auto-research") o.auto_research = false;
+        else if (a == "--model-route") o.model_route = true;
+        else if (a == "--gpu-layers") { std::string v; need(v); o.gpu_layers = std::atoi(v.c_str()); }
+        else if (a == "--legacy-budget") o.legacy_budget = true;
+        else if (a == "--show-plan") o.show_plan = true;
+        else if (a == "--require-known-memory") o.require_known_memory = true;
+        else if (a == "--max-answer-bytes") {
+            std::string v; need(v);
+            const long long n = std::atoll(v.c_str());
+            if (n < 256 || n > 65536) { std::cerr << "--max-answer-bytes must be 256..65536\n"; return 2; }
+            o.max_answer_bytes = static_cast<std::uint64_t>(n);
+        }
+        else if (a == "--turn-deadline-ms") {
+            std::string v; need(v);
+            const long long n = std::atoll(v.c_str());
+            if (n < 100 || n > 180000) { std::cerr << "--turn-deadline-ms must be 100..180000\n"; return 2; }
+            o.turn_deadline_ms = static_cast<std::uint64_t>(n);
+        }
+        else if (a == "--threads") {
+            std::string v; need(v);
+            const int n = std::atoi(v.c_str());
+            if (n < 1 || n > 64) { std::cerr << "--threads must be 1..64\n"; return 2; }
+            o.thread_ceiling = static_cast<std::uint32_t>(n);
+        }
+        else if (a == "--source") { std::string v; need(v); o.sources.push_back(v); }
+        else if (a == "--source-root") need(o.source_root);
+        else if (a == "--consignment") { std::string v; need(v); o.consignments.push_back(v); }
+        else if (a == "--manifest") { std::string v; need(v); o.manifests.push_back(v); }
+        else if (a == "--staged-ask") need(o.staged_ask);
+        else if (a == "--staged-max-calls") {
+            std::string v; need(v);
+            const int n = std::atoi(v.c_str());
+            if (n < 2 || n > 6) { std::cerr << "--staged-max-calls must be 2..6\n"; return 2; }
+            o.staged_max_calls = static_cast<std::uint32_t>(n);
+        }
+        else if (a == "--staged-deadline-ms") {
+            std::string v; need(v);
+            const long long n = std::atoll(v.c_str());
+            if (n < 1000 || n > 900000) { std::cerr << "--staged-deadline-ms must be 1000..900000\n"; return 2; }
+            o.staged_deadline_ms = static_cast<std::uint64_t>(n);
+        }
+        else if (a == "--help" || a == "-h") { usage(); return 0; }
+        else { std::cerr << "unknown argument: " << a << "\n"; usage(); return 2; }
+    }
+#if defined(_WIN32)
+    SetConsoleCtrlHandler(on_ctrl, TRUE);
+    SetConsoleOutputCP(CP_UTF8);
+#else
+    std::signal(SIGINT, on_sigint);
+    std::signal(SIGPIPE, SIG_IGN);       // a peer reset must surface as an I/O error, not kill the process
+#endif
+    Journal journal;
+    if (!o.evidence.empty() && !journal.open(o.evidence, o.evidence_answers)) { std::cerr << "[Nanshe] cannot open evidence directory\n"; return 2; }
+
+    salix::datapacket::SteadyClock clock;
+    auto keys = nanshe::net::make_session_attestation(clock);
+    if (!keys.valid()) { std::cerr << "[Nanshe] OS random source unavailable; refusing to start\n"; return 5; }
+    salix::datapacket::NonceLedger ledger(clock, salix::datapacket::ReplayPolicy{});
+    nanshe::net::OnlineGate gate;
+    nanshe::net::LiveFetchSettings fs;
+    fs.ca_file = o.ca_file;
+    nanshe::net::LiveReadingFetcher fetcher(gate, *keys.signer, clock, fs);
+    nanshe::cli::LiveReadingPort port(gate, fetcher);
+    nanshe::research::ResearchSession session(port, *keys.verifier, ledger);
+    auto select_provider = [&](const std::string& id, const std::string& lang) -> bool {
+        if (id == "wikipedia") { session.set_provider(nanshe::research::make_wikipedia_provider(lang)); return true; }
+        if (id == "brave") {
+            std::string source;
+            std::string key = nanshe::research::load_brave_api_key(source);
+            session.set_provider(nanshe::research::make_brave_provider(key));
+            for (char& c : key) c = '\0';
+            std::cout << "[Nanshe] Brave token: " << (source.empty() ? "NOT configured" : "configured from " + source) << "\n";
+            return true;
+        }
+        return false;
+    };
+    if (!select_provider(o.provider, o.lang)) { std::cerr << "unknown provider " << o.provider << "\n"; return 2; }
+    if (o.online) gate.enable();
+
+    std::string model_label = "none";
+#if NANSHE_RESEARCH_WITH_MODEL
+    std::unique_ptr<nanshe::engine::llama::GraniteConversationEngine> engine;
+    nanshe::core::SteadyMonoClock mono;
+    nanshe::core::ResourcePolicy rpolicy;
+    rpolicy.thread_ceiling = o.thread_ceiling;
+    rpolicy.approved_gpu_layers = o.gpu_layers;
+    rpolicy.require_known_memory = o.require_known_memory;
+    if (!o.model.empty()) {
+        // Governor dry-run BEFORE any load: capacity is not permission.
+        nanshe::core::ModelFootprint footprint;
+        {
+            std::ifstream f(o.model, std::ios::binary | std::ios::ate);
+            if (f) footprint.file_bytes = static_cast<std::uint64_t>(f.tellg());
+        }
+        const auto cap = nanshe::core::sample_host(mono.now_ms());
+        const auto admission = nanshe::core::admit_model_load(cap, rpolicy, footprint, mono.now_ms());
+        std::cout << "[Nanshe] host: ram_available=" << (cap.ram_available ? std::to_string(*cap.ram_available >> 20) + " MiB" : std::string("unknown"))
+                  << " ram_total=" << (cap.ram_total ? std::to_string(*cap.ram_total >> 20) + " MiB" : std::string("unknown"))
+                  << " cpu_threads=" << (cap.cpu_threads ? std::to_string(*cap.cpu_threads) : std::string("unknown")) << " (" << cap.source << ")\n";
+        std::cout << "[Nanshe] " << nanshe::core::describe_admission(admission) << "\n";
+        journal.write("governor", "\"admit\":" + std::string(admission.admit ? "true" : "false") + ",\"threads\":" + std::to_string(admission.threads) +
+                                  ",\"gpu_layers\":" + std::to_string(admission.gpu_layers) + ",\"diagnostic\":\"" +
+                                  nanshe::core::diagnostic_name(admission.diagnostic) + "\"");
+        if (!admission.admit) { std::cerr << "[Nanshe] model load refused by the resource governor: " << admission.reason << "\n"; return 4; }
+        nanshe::engine::llama::GpuOffloadPolicy policy;
+        policy.layers = admission.gpu_layers;   // never above the approved --gpu-layers
+        if (!nanshe::engine::llama::valid_gpu_policy(policy)) { std::cerr << "[Nanshe] invalid --gpu-layers\n"; return 2; }
+        const auto profile = o.profile == "qwen" ? nanshe::engine::llama::ConversationModelProfile::Qwen4
+                                                 : nanshe::engine::llama::ConversationModelProfile::Granite33;
+        engine = std::make_unique<nanshe::engine::llama::GraniteConversationEngine>(profile, policy);
+        engine->set_thread_count(admission.threads);
+        const auto t0 = now_ms();
+        if (!engine->load_model_asset(o.model)) {
+            std::cerr << "[Nanshe] model load FAILED for " << o.model << " (profile " << o.profile << ", gpu_layers=" << o.gpu_layers
+                      << "); GPU layers are never silently moved to CPU. backend: " << engine->backend_diagnostics() << "\n";
+            journal.write("model_load", "\"ok\":false,\"profile\":\"" + o.profile + "\"");
+            return 4;
+        }
+        const auto slash = o.model.find_last_of("/\\");
+        model_label = (slash == std::string::npos ? o.model : o.model.substr(slash + 1)) + " (" + o.profile + ", gpu_layers=" + std::to_string(o.gpu_layers) + ")";
+        std::cout << "[Nanshe] model loaded in " << (now_ms() - t0) << " ms: " << model_label << "\n";
+        std::cout << "[Nanshe] backend: " << engine->backend_diagnostics() << "\n";
+        journal.write("model_load", "\"ok\":true,\"model\":\"" + json_escape(model_label) + "\",\"load_ms\":" + std::to_string(now_ms() - t0));
+    }
+    // The NSH1 inference worker owns the model from here on (the same worker the Windows pipe
+    // and chat-tools use); this CLI only submits typed adaptive requests to it.
+    std::unique_ptr<nanshe::core::InferenceWorker> worker;
+    if (engine) worker = std::make_unique<nanshe::core::InferenceWorker>(std::move(engine), 1, 1024);
+    // Cooperative memory-pressure probe for the governor, rate-limited to one host sample per 250 ms.
+    std::uint64_t pressure_checked = 0;
+    bool pressure_state = false;
+    std::function<bool()> pressure = [&]() {
+        const std::uint64_t now = mono.now_ms();
+        if (now - pressure_checked < 250) return pressure_state;
+        pressure_checked = now;
+        pressure_state = nanshe::core::memory_pressure(nanshe::core::sample_host(now), rpolicy, now);
+        return pressure_state;
+    };
+    auto infer = [&](const std::string& prompt, nanshe::core::TaskIntent intent, TurnReport& rep) -> bool {
+        using nanshe::core::TurnOutcome;
+        rep = TurnReport{};
+        if (!worker) { rep.error = "no local model loaded (start with --model MODEL.gguf)"; return false; }
+        nanshe::core::InferenceWorker::SubmitOptions opt;
+        opt.adaptive = !o.legacy_budget;
+        opt.intent = intent;                       // trusted: from the operator's text or /ask
+        opt.client_max_body_bytes = o.max_answer_bytes;
+        if (o.turn_deadline_ms) opt.client_deadline_ms = mono.now_ms() + o.turn_deadline_ms;
+        opt.pressure = &pressure;
+        const auto ticket = worker->submit(prompt, opt);
+        if (ticket.status != nanshe::core::InferenceDispatchQueue::SubmitStatus::Accepted) {
+            rep.error = "request refused at worker admission (busy or invalid)";
+            return false;
+        }
+        // Ctrl+C becomes a cooperative cancel of the ACTIVE worker job.
+        while (ticket.result.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready)
+            if (g_cancel.load()) worker->cancel_active(ticket.id);
+        const auto done = ticket.result.get();
+        if (!done.has_typed) { rep.error = "worker returned no typed result"; return false; }
+        rep.result = done.typed;
+        rep.plan = rep.result.plan;
+        const auto& r = rep.result;
+        rep.answer = r.body;
+        rep.ok = !r.body.empty() && (r.outcome == TurnOutcome::Completed || r.outcome == TurnOutcome::Partial || r.outcome == TurnOutcome::Cancelled);
+        if (!rep.ok) {
+            static const char* names[] = {"none", "invalid-input", "model-unavailable", "format-rejected (model does not match the selected profile/template)",
+                                          "context-limit", "backend-error", "empty-output", "unsafe-output", "output-too-large"};
+            const auto i = static_cast<std::size_t>(r.failure);
+            rep.error = std::string("no answer: outcome=") + nanshe::core::outcome_name(r.outcome) + " stop=" + nanshe::core::stop_reason_name(r.stop) +
+                        " failure=" + (i < sizeof names / sizeof names[0] ? names[i] : "unknown");
+            if (r.diagnostic != nanshe::core::DiagnosticCode::None) rep.error += std::string(" diagnostic=") + nanshe::core::diagnostic_name(r.diagnostic);
+        }
+        return rep.ok;
+    };
+    auto engine_loaded = [&]() { return worker != nullptr; };
+#else
+    if (!o.model.empty()) std::cout << "[Nanshe] this build has no local model engine (configure with -DNANSHE_ENABLE_LLAMA=ON); research-only mode\n";
+    auto infer = [&](const std::string&, nanshe::core::TaskIntent, TurnReport& rep) -> bool {
+        rep = TurnReport{};
+        rep.error = "this build has no local model engine (configure with -DNANSHE_ENABLE_LLAMA=ON)"; return false;
+    };
+    auto engine_loaded = []() { return false; };
+#endif
+    // Printed after every model turn: the truthful outcome, plus a plain-language label when
+    // the text shown is not a completed answer.
+    auto report_status = [&](const TurnReport& rep) {
+        using nanshe::core::TurnOutcome;
+        if (o.show_plan && !rep.plan.empty()) std::cout << "[Nanshe] " << rep.plan << "\n";
+        if (rep.result.outcome == TurnOutcome::Partial) std::cout << "[Nanshe] PARTIAL ANSWER: " << outcome_note(rep.result) << ".\n";
+        else if (rep.result.outcome == TurnOutcome::Cancelled) std::cout << "[Nanshe] CANCELLED: partial text above is not a finished answer.\n";
+        if (rep.result.history_excerpted) std::cout << "[Nanshe] note: the full answer is shown; future turns replay a bounded excerpt of it.\n";
+        if (rep.result.context_pairs_omitted) std::cout << "[Nanshe] note: " << nanshe::core::context_note(rep.result) << ".\n";
+        std::cout << "[Nanshe] status: " << nanshe::core::describe_result(rep.result) << "\n";
+    };
+    // ---- Staged reading, research requests, consignments: shared operator commands -----
+    namespace ops = nanshe::operator_session;
+    ops::OperatorConfig ocfg;
+    ocfg.source_root = o.source_root;
+    // N1 option B (developer-implemented; explicit owner option selection not established):
+    // with --evidence the request ledger persists beside the issued manifests. Its replay
+    // detection holds only while that local ledger stays intact and trustworthy.
+    ocfg.ledger_dir = journal.enabled() ? journal.dir() : std::string();
+    ocfg.staged_max_calls = o.staged_max_calls;
+    ocfg.staged_deadline_ms = o.staged_deadline_ms;
+    ocfg.max_answer_bytes = o.max_answer_bytes;
+    ocfg.show_plan = o.show_plan;
+    ocfg.model_label = model_label;
+#if !NANSHE_RESEARCH_WITH_MODEL
+    ocfg.no_model_message = "[Nanshe] this build has no local model engine (configure with -DNANSHE_ENABLE_LLAMA=ON)";
+#endif
+    ops::OperatorHooks ohooks;
+    ohooks.journal = [&](const std::string& k, const std::string& f) { journal.write(k, f); };
+    ohooks.journal_answers = journal.answers();
+    ohooks.research_sources = [&]() {
+        std::vector<ops::ResearchSnapshot> v;
+        for (const auto& rs : session.sources())
+            v.push_back({static_cast<int>(rs.number), rs.title, rs.host, rs.final_url, rs.fetched_utc, rs.digest_hex,
+                         nanshe::research::sanitize_for_model(rs.text)});
+        return v;
+    };
+#if NANSHE_RESEARCH_WITH_MODEL
+    ohooks.pressure = pressure;
+    ops::OperatorSession operator_session(ocfg, ohooks, worker.get(), std::cout, g_cancel);
+#else
+    ops::OperatorSession operator_session(ocfg, ohooks, nullptr, std::cout, g_cancel);
+#endif
+    {
+        std::string err;
+        if (!operator_session.start(err)) { std::cerr << err << "\n"; return 2; }
+    }
+    for (const auto& src : o.sources) if (!operator_session.add_local(src)) return 2;
+    for (const auto& m : o.manifests) if (!operator_session.issue_manifest_file(m)) return 2;
+    for (const auto& c : o.consignments) if (!operator_session.import_consignment(c)) return 2;
+    journal.write("start", "\"model\":\"" + json_escape(model_label) + "\",\"online\":" + (gate.online() ? "true" : "false") +
+                  ",\"provider\":\"" + json_escape(session.provider()->id()) + "\"");
+    if (!o.staged_ask.empty()) {
+        const int rc = operator_session.run_staged(o.staged_ask);
+#if NANSHE_RESEARCH_WITH_MODEL
+        if (worker) worker->stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+#endif
+        journal.write("exit", "");
+        return rc;
+    }
+    // ordinary local conversation (offline-capable)
+    auto chat = [&](const std::string& line) -> bool {
+        TurnReport rep;
+        const auto t0 = now_ms();
+        const bool ok = infer(line, nanshe::core::classify_intent(line), rep);
+        const auto ms = now_ms() - t0;
+        const std::string& answer = rep.answer;
+        const std::string& error = rep.error;
+        std::string fields = "\"ok\":" + std::string(ok ? "true" : "false") + ",\"prompt_bytes\":" + std::to_string(line.size()) + ",\"latency_ms\":" + std::to_string(ms) +
+                             ",\"answer_bytes\":" + std::to_string(answer.size()) + ",\"online\":" + (gate.online() ? "true" : "false");
+        if (!ok) fields += ",\"error\":\"" + json_escape(error) + "\"";
+        fields += typed_json(rep.result);
+        if (journal.answers()) fields += ",\"prompt\":\"" + json_escape(line) + "\",\"answer\":\"" + json_escape(answer) + "\"";
+        journal.write("chat", fields);
+        if (!ok) { std::cout << "[Nanshe] " << error << "\n"; if (engine_loaded()) report_status(rep); return false; }
+        std::cout << "[Nanshe] (" << ms << " ms, local model, offline knowledge only) " << answer << "\n";
+        report_status(rep);
+        return true;
+    };
+    // An ordinary question: research it when the routing rules say so, else chat.
+    auto converse = [&](const std::string& line) -> bool {
+        if (!o.auto_research) return chat(line);
+        nanshe::cli::ResearchTurnContext ctx;
+        ctx.session = &session;
+        ctx.out = &std::cout;
+        ctx.online = gate.online();
+        ctx.model_route = o.model_route;
+#if NANSHE_RESEARCH_WITH_MODEL
+        ctx.worker = worker.get();
+        ctx.pressure = &pressure;
+#endif
+        nanshe::research::AutoResult result;
+        std::string reason;
+        const auto t0 = now_ms();
+        if (!nanshe::cli::try_research_turn(ctx, line, g_cancel, result, reason)) return chat(line);
+        const std::vector<std::uint8_t> qb(line.begin(), line.end());
+        std::string fields = "\"question_sha256\":\"" + sha_hex(qb) + "\",\"route\":\"" + json_escape(reason) + "\",\"status\":\"" +
+                             nanshe::research::auto_status_name(result.status) + "\",\"model_used\":" + (result.model_used ? "true" : "false") +
+                             ",\"searches\":" + std::to_string(result.queries.size()) + ",\"elapsed_ms\":" + std::to_string(now_ms() - t0);
+        for (const auto& c : result.sources) fields += ",\"source\":{\"n\":" + std::to_string(c.number) + ",\"url\":\"" + json_escape(c.url) + "\",\"sha256\":\"" + c.digest_hex + "\"}";
+        for (const auto& f : result.failures) fields += ",\"failure\":\"" + json_escape(f) + "\"";
+        if (journal.answers()) {
+            for (const auto& q : result.queries) fields += ",\"query\":\"" + json_escape(q) + "\"";
+            fields += ",\"question\":\"" + json_escape(line) + "\",\"answer\":\"" + json_escape(result.answer) + "\"";
+        }
+        journal.write("auto_research", fields);
+        return result.status == nanshe::research::AutoStatus::Answered || result.status == nanshe::research::AutoStatus::Extracts;
+    };
+    if (!o.ask.empty()) {
+        g_cancel.store(false);
+        const bool ok = converse(o.ask);
+#if NANSHE_RESEARCH_WITH_MODEL
+        if (worker) worker->stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+#endif
+        journal.write("exit", "");
+        return ok ? 0 : 3;
+    }
+    std::cout << "[Nanshe] research CLI ready. Mode: " << (gate.online() ? "ONLINE" : "OFFLINE")
+              << ", automatic research " << (o.auto_research ? "on" : "off") << ". Ask a question, or type /help.\n";
+
+    std::string line;
+    while (true) {
+        std::cout << (gate.online() ? "nanshe[online]> " : "nanshe[offline]> ") << std::flush;
+        if (!std::getline(std::cin, line)) break;
+        line = trim(line);
+        if (line.empty()) continue;
+        g_cancel.store(false);
+        if (line == "/exit" || line == "/quit") break;
+        if (line == "/help") { help(); continue; }
+        if (line == "/status") {
+            std::string why;
+            const bool conf = session.provider()->configured(why);
+            std::cout << "[Nanshe] mode=" << (gate.online() ? "ONLINE" : "OFFLINE") << " provider=" << session.provider()->display_name()
+                      << " (" << (conf ? "ready" : "NOT configured: " + why) << ") model=" << model_label
+                      << " budget=" << (o.legacy_budget ? "legacy-128" : "adaptive") << " max_answer_bytes=" << o.max_answer_bytes
+                      << " sources=" << session.sources().size() << " auto_research=" << (o.auto_research ? "on" : "off") << "\n";
+            continue;
+        }
+        if (line == "/online on") { gate.enable(); journal.write("online", "\"on\":true"); std::cout << "[Nanshe] ONLINE: HTTPS retrieval allowed for /search, /open, /read and for questions that need current information"
+                                                                            << (o.auto_research ? "" : " (automatic research is off)") << ". Search keywords go to the provider.\n"; continue; }
+        if (line == "/online off") { gate.disable(); journal.write("online", "\"on\":false"); std::cout << "[Nanshe] OFFLINE: no DNS or network activity.\n"; continue; }
+        if (line == "/auto on" || line == "/auto off") { o.auto_research = line == "/auto on"; std::cout << "[Nanshe] automatic research " << (o.auto_research ? "on" : "off") << "\n"; continue; }
+        if (line.rfind("/provider ", 0) == 0) {
+            std::istringstream ss(line.substr(10));
+            std::string id, lang = "en";
+            ss >> id >> lang;
+            if (!select_provider(id, lang)) std::cout << "[Nanshe] unknown provider (wikipedia, brave)\n";
+            else std::cout << "[Nanshe] provider: " << session.provider()->display_name() << "\n";
+            continue;
+        }
+        if (line.rfind("/search ", 0) == 0) {
+            const std::string q = trim(line.substr(8));
+            const auto t0 = now_ms();
+            const auto r = session.search(q, 5, g_cancel);
+            const auto ms = now_ms() - t0;
+            const std::vector<std::uint8_t> qb(q.begin(), q.end());
+            std::string fields = "\"provider\":\"" + json_escape(r.provider) + "\",\"query_sha256\":\"" + sha_hex(qb) + "\",\"query_bytes\":" + std::to_string(q.size()) +
+                                 (journal.answers() ? ",\"query\":\"" + json_escape(q) + "\"" : std::string()) + ",\"category\":\"" + json_escape(r.category) +
+                                 "\",\"detail\":\"" + json_escape(r.detail) + "\",\"results\":" + std::to_string(r.results.size()) + ",\"elapsed_ms\":" + std::to_string(ms);
+            for (const auto& t : r.tls_lines) fields += ",\"hop\":\"" + json_escape(t) + "\"";
+            if (!session.journal().empty()) fields += ",\"dpr1_sha256\":\"" + sha_hex(session.journal().back().dpr1) + "\"";
+            journal.write("search", fields);
+            if (!r.ok) { std::cout << "[Nanshe] search FAILED: " << r.category << (r.detail.empty() ? "" : " - " + r.detail) << "\n"; for (const auto& t : r.tls_lines) std::cout << "    hop: " << t << "\n"; continue; }
+            std::cout << "[Nanshe] " << r.results.size() << " result(s) from " << r.provider << " in " << ms << " ms (untrusted data):\n";
+            for (std::size_t i = 0; i < r.results.size(); ++i)
+                std::cout << "  " << (i + 1) << ". " << r.results[i].title << "\n     " << r.results[i].url << (r.results[i].fetchable ? "" : "  [not fetchable under URL policy]")
+                          << "\n     " << nanshe::research::utf8_prefix(r.results[i].snippet, 200) << "\n";
+            for (const auto& t : r.tls_lines) std::cout << "    hop: " << t << "\n";
+            if (!r.results.empty()) std::cout << "[Nanshe] use /open N to fetch selected results.\n";
+            continue;
+        }
+        if (line == "/results") {
+            const auto& rs = session.last_results();
+            if (rs.empty()) std::cout << "[Nanshe] no results yet\n";
+            for (std::size_t i = 0; i < rs.size(); ++i) std::cout << "  " << (i + 1) << ". " << rs[i].title << " - " << rs[i].url << "\n";
+            continue;
+        }
+        if (line.rfind("/open ", 0) == 0 || line.rfind("/read ", 0) == 0) {
+            std::vector<std::string> urls, titles;
+            if (line.rfind("/open ", 0) == 0) {
+                const auto nums = parse_numbers(line.substr(6));
+                const auto& rs = session.last_results();
+                if (nums.empty() || nums.size() > 3) { std::cout << "[Nanshe] usage: /open N[,N,N] (at most 3)\n"; continue; }
+                bool bad = false;
+                for (const auto n : nums) { if (n == 0 || n > rs.size()) { bad = true; break; } urls.push_back(rs[n - 1].url); titles.push_back(rs[n - 1].title); }
+                if (bad) { std::cout << "[Nanshe] no such result number\n"; continue; }
+            } else {
+                urls.push_back(trim(line.substr(6)));
+                titles.push_back("");
+            }
+            const auto t0 = now_ms();
+            const auto r = session.read(urls, titles, g_cancel);
+            const auto ms = now_ms() - t0;
+            std::string fields = "\"elapsed_ms\":" + std::to_string(ms) + ",\"added\":" + std::to_string(r.added.size());
+            for (const auto& u : urls) fields += ",\"url\":\"" + json_escape(u) + "\"";
+            for (const auto& f : r.failures) fields += ",\"failure\":\"" + json_escape(f) + "\"";
+            for (const auto n : r.added) for (const auto& s : session.sources()) if (s.number == n) {
+                fields += ",\"source\":{\"n\":" + std::to_string(n) + ",\"final_url\":\"" + json_escape(s.final_url) + "\",\"sha256\":\"" + s.digest_hex +
+                          "\",\"bytes\":" + std::to_string(s.bytes) + ",\"mime\":\"" + s.mime + "\",\"text_bytes\":" + std::to_string(s.text.size()) + "}";
+                for (const auto& t : s.tls_lines) fields += ",\"hop\":\"" + json_escape(t) + "\"";
+            }
+            if (!session.journal().empty()) fields += ",\"dpr1_sha256\":\"" + sha_hex(session.journal().back().dpr1) + "\"";
+            journal.write("read", fields);
+            for (const auto& f : r.failures) std::cout << "[Nanshe] read FAILED: " << f << "\n";
+            for (const auto n : r.added) for (const auto& s : session.sources()) if (s.number == n) {
+                std::cout << "[Nanshe] source [" << n << "] " << s.title << "\n    " << s.final_url << "\n    " << s.bytes << " bytes " << s.mime
+                          << " sha256=" << s.digest_hex.substr(0, 16) << "... fetched " << s.fetched_utc << (s.truncated ? " (text truncated)" : "") << "\n";
+                for (const auto& t : s.tls_lines) std::cout << "    hop: " << t << "\n";
+                if (s.injection_warning) std::cout << "    WARNING: this page contains instruction-like text; it is treated as data only.\n";
+            }
+            std::cout << "[Nanshe] read finished in " << ms << " ms\n";
+            continue;
+        }
+        if (line == "/sources") {
+            if (session.sources().empty()) std::cout << "[Nanshe] no sources fetched\n";
+            for (const auto& s : session.sources())
+                std::cout << "  [" << s.number << "] " << s.title << " - " << s.final_url << " (" << s.bytes << " bytes, sha256 " << s.digest_hex.substr(0, 16) << "..., " << s.fetched_utc << ")\n";
+            continue;
+        }
+        if (line.rfind("/source ", 0) == 0) {
+            const auto nums = parse_numbers(line.substr(8));
+            bool shown = false;
+            if (nums.size() == 1) for (const auto& s : session.sources()) if (s.number == nums[0]) {
+                shown = true;
+                std::cout << "  [" << s.number << "] " << s.title << "\n  requested " << s.requested_url << "\n  final     " << s.final_url << "\n";
+                for (const auto& c : s.redirect_chain) std::cout << "  redirect  " << c << "\n";
+                for (const auto& t : s.tls_lines) std::cout << "  hop       " << t << "\n";
+                std::cout << "  sha256 " << s.digest_hex << "\n  --- untrusted text (first 600 bytes) ---\n" << nanshe::research::utf8_prefix(s.text, 600) << "\n  ---\n";
+            }
+            if (!shown) std::cout << "[Nanshe] no such source\n";
+            continue;
+        }
+        if (line == "/clear") { session.clear_sources(); std::cout << "[Nanshe] sources cleared\n"; continue; }
+        if (operator_session.handle(line)) continue;
+        if (line.rfind("/ask ", 0) == 0) {
+            const std::string q = trim(line.substr(5));
+            std::vector<nanshe::research::PromptSource> ps;
+            for (const auto& s : session.sources()) ps.push_back({s.number, s.title, s.host, s.text});
+            const auto g = nanshe::research::build_grounded_prompt(q, ps);
+            if (!g.ok) { std::cout << "[Nanshe] cannot ask: " << g.why << "\n"; continue; }
+            TurnReport rep;
+            const auto t0 = now_ms();
+            g_cancel.store(false);
+            const bool ok = infer(g.text, nanshe::core::TaskIntent::Research, rep);
+            const auto ms = now_ms() - t0;
+            const std::string& answer = rep.answer;
+            const std::string& error = rep.error;
+            std::string used;
+            for (const auto n : g.used) used += (used.empty() ? "" : ",") + std::to_string(n);
+            const std::vector<std::uint8_t> qb(q.begin(), q.end());
+            std::string fields = "\"question_sha256\":\"" + sha_hex(qb) + "\",\"prompt_bytes\":" + std::to_string(g.text.size()) + ",\"sources\":[" + used + "],\"ok\":" +
+                                 (ok ? "true" : "false") + ",\"latency_ms\":" + std::to_string(ms) + ",\"answer_bytes\":" + std::to_string(answer.size());
+            if (!ok) fields += ",\"error\":\"" + json_escape(error) + "\"";
+            fields += typed_json(rep.result);
+            if (journal.answers()) fields += ",\"question\":\"" + json_escape(q) + "\",\"answer\":\"" + json_escape(answer) + "\"";
+            journal.write("ask", fields);
+            if (!ok) { std::cout << "[Nanshe] " << error << "\n"; if (engine_loaded()) report_status(rep); continue; }
+            std::cout << "[Nanshe] grounded answer (local model, " << ms << " ms; NOT fact-verified):\n" << answer << "\n";
+            report_status(rep);
+            std::size_t fetched_bytes = 0;
+            for (const auto& s : session.sources()) fetched_bytes += s.text.size();
+            if (fetched_bytes > 2 * g.text.size())
+                std::cout << "[Nanshe] tip: only short excerpts of " << fetched_bytes << " fetched bytes fit this single call; "
+                          << "/staged " << q << " reads them in separate cited calls.\n";
+            std::cout << "Sources given to the model:\n";
+            for (const auto n : g.used) for (const auto& s : session.sources()) if (s.number == n)
+                std::cout << "  [" << n << "] " << s.title << " - " << s.final_url << " (fetched " << s.fetched_utc << ", sha256 " << s.digest_hex.substr(0, 16) << "...)\n";
+            continue;
+        }
+        if (line[0] == '/') { std::cout << "[Nanshe] unknown command; /help\n"; continue; }
+        (void)converse(line);
+    }
+#if NANSHE_RESEARCH_WITH_MODEL
+    if (worker) worker->stop_and_join(nanshe::core::InferenceDispatchQueue::StopMode::DiscardPending);
+#endif
+    journal.write("exit", "");
+    std::cout << "[Nanshe] bye\n";
+    return 0;
+}

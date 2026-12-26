@@ -1,0 +1,1 @@
+nsh1-completion v=1 seq=1 budget=adaptive outcome=completed stop=model-eog check=not-applicable backend=cpu delivery=frame marked=0 payload_bytes=3 payload_sha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad body_bytes=3 accepted=1 fences_checked=0 fences_unchecked=0 fences_unlabelled=0 fences_unclosed=0

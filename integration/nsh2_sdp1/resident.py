@@ -1,0 +1,307 @@
+"""Linux and Windows local operator client. One model, fresh NSH2 connection per prompt."""
+import argparse
+import json
+import os
+from pathlib import Path
+import queue
+import threading
+import re
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+from witness import Client, Tests, Codec, check, STARTUP_CODES
+
+
+INTERACTIVE = sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def display(text):
+    return "".join(c if c.isprintable() or c == "\n" else " " for c in text)
+
+
+def emit(event, **values):
+    if not INTERACTIVE:
+        print(json.dumps(dict(event=event, **values), ensure_ascii=True), flush=True)
+    elif event == "ready":
+        print("Offline CPU ready. Enter a prompt. Ctrl+C stops generation. /quit exits.")
+    elif event == "accepted":
+        print("Nanshe (preview)> ", end="", flush=True)
+    elif event == "preview":
+        print(display(values["text"]), end="", flush=True)
+    elif event == "terminal":
+        print()
+        if values["committed"]:
+            print("Saved. Restart with --pin", values["pin"])
+        else:
+            print("Not saved. Outcome", values["outcome"], "stop", values["stop"])
+    else:
+        print(event, values, flush=True)
+
+
+def pair():
+    a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    for s in (a, b):
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+    return a, b
+
+
+class Request(Client):
+    def __init__(self, session, channel):
+        self.owner = session
+        self.preview = b""
+        super().__init__(session.peer, key=session.key, model=session.model,
+                         connection=(session.proc, channel))
+
+    def saved(self):
+        if self.owner.port:
+            return self.owner.port.saved(self.path)
+        return super().saved()
+
+    def record(self):
+        if not self.owner.port:
+            return super().record()
+        self.remaining()
+        return self.s.io(b"B", self.s.timeout) or None
+
+    def receive(self):
+        while True:
+            self.remaining()
+            if self.owner.port:
+                body = self.s.io(b"P", self.s.timeout)
+                preview = self.ticket and self.s.io(b"C")
+            else:
+                ready = select.select([self.s, self.owner.control], [], [], min(.025, self.s.gettimeout()))[0]
+                body = self.s in ready
+                preview = self.ticket and self.owner.control in ready
+            if self.ticket and not hasattr(self, "outcome"):
+                self.owner.poll_control(self)
+            if self.owner.stop and self.ticket and not self.cancels and not hasattr(self, "outcome"):
+                self.cancel()
+            if preview:
+                self.progress(self.owner.notice(1))
+            if body:
+                return super().receive()
+
+    def progress(self, data):
+        check(data[:1] == b"P")
+        prefix = self.test.codec.decode(self.cid, data[1:], self.cap)
+        check(prefix.startswith(self.preview) and len(prefix) > len(self.preview))
+        delta = prefix[len(self.preview):].decode()
+        self.preview = prefix
+        if self.owner.stop_on_preview:
+            self.owner.stop_on_preview = False
+            self.owner.stop = True
+        self.owner.event("preview", ticket=self.ticket, text=delta)
+
+    def finish(self, code=0):
+        check(code == 0)
+        self.s.close()
+        until = time.monotonic() + 10
+        while True:
+            data = self.owner.notice(until - time.monotonic())
+            if data[:1] == b"D":
+                serial, unloads = struct.unpack("<QQ", data[1:])
+                check(serial and not unloads and self.owner.serial in (None, serial))
+                self.owner.serial = serial
+                if self.owner.port:
+                    self.owner.port.io(b"D")
+                return
+            self.progress(data)
+
+
+class Session:
+    def __init__(self, args):
+        self.key, self.model = args.key, args.model
+        self.serial, self.stop = None, False
+        self.peer = Tests(args.store, args.endpoint, Codec())
+        self.peer.pins[self.key] = args.pin
+        self.port = None
+        if os.name == "nt":
+            from win_resident import WindowsPort
+            self.proc = self.port = WindowsPort(args)
+            self.channels = [self.port] * 16
+            return
+        self.control, child = pair()
+        self.channels, ends = zip(*(pair() for _ in range(16)))
+        fds = tuple(x.fileno() for x in ends)
+        argv = [args.endpoint, "--resident", args.store, args.key, args.pin, "chat", "offline",
+                args.profile, args.model, ",".join(map(str, fds)), "--startup-v1",
+                "--threads=" + str(args.threads), "--tokens=" + str(args.tokens)]
+        if args.pool_mib:
+            argv += ["--pool-mib=" + str(args.pool_mib), "--pool-wait-ms=5000"]
+        try:
+            self.proc = subprocess.Popen(argv, stdin=child, pass_fds=fds, start_new_session=True,
+                                         stderr=subprocess.DEVNULL if INTERACTIVE else None)
+        finally:
+            for sock in (*ends, child):
+                sock.close()
+        self.credentials = [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS,
+                             struct.pack("3i", self.proc.pid, os.getuid(), os.getgid()))]
+
+    def notice(self, timeout):
+        check(timeout > 0)
+        if self.port:
+            return self.port.io(b"R", timeout)
+        self.control.settimeout(timeout)
+        data, credentials, flags, _ = self.control.recvmsg(16600, socket.CMSG_SPACE(12))
+        check(data and not (flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)) and credentials == self.credentials)
+        return data
+
+    def command(self, op):
+        if self.port:
+            self.port.io(op)
+        else:
+            check(self.control.send(op) == 1)
+
+    def prompt_line(self):
+        # Windows select() accepts sockets only. Read one bounded line at
+        # a time, without holding a buffered stdin lock across idle yield.
+        lines = queue.Queue(1)
+
+        def read():
+            try:
+                if self.port and sys.stdin.isatty():
+                    from win_resident import console_line
+                    lines.put(console_line())
+                    return
+                raw = bytearray()
+                while len(raw) <= 1050:
+                    part = os.read(0, 1)
+                    if not part or part == b"\n":
+                        break
+                    raw.extend(part)
+                lines.put(raw)
+            except (OSError, UnicodeError) as error:
+                lines.put(error)
+
+        threading.Thread(target=read, daemon=True).start()
+        until = time.monotonic() + 59
+        while time.monotonic() < until:
+            pending = self.port.io(b"C") if self.port else select.select([self.control], [], [], 0)[0]
+            if pending:
+                check(self.notice(1) == b"Y")
+                if self.port:
+                    self.command(b"Q")
+                emit("yielded")
+                return None
+            try:
+                raw = lines.get(timeout=.025)
+            except queue.Empty:
+                continue
+            if isinstance(raw, (OSError, UnicodeError)):
+                raise raw
+            check(len(raw) <= 1050)
+            return raw.decode().rstrip("\r")
+        self.command(b"Q")
+        emit("idle_timeout")
+        return None
+
+    display_terminal = INTERACTIVE
+
+    def event(self, name, **values):
+        emit(name, **values)
+
+    def poll_control(self, request):
+        pass
+
+    def negotiated(self, request):
+        pass
+
+    def settling(self, request):
+        pass
+
+    def exchange(self, channel, prompt):
+        request = Request(self, channel)
+        self.command(b"N")
+        request.start()
+        self.negotiated(request)
+        request.prompt(prompt)
+        if request.ticket:
+            self.event("accepted", ticket=request.ticket, correlation=request.cid)
+            request.result()
+        if request.outcome == 1:
+            check(request.body.startswith(request.preview))
+        self.settling(request)
+        request.ack()
+        if request.outcome == 1:
+            check(request.body.startswith(request.preview))
+        if self.display_terminal and request.body.startswith(request.preview):
+            print(display(request.body[len(request.preview):].decode()), end="")
+        self.event("terminal", ticket=request.ticket, outcome=request.outcome, stop=request.final[1],
+             cancel_acks=getattr(request, "acks", []), text=request.body.decode(),
+             committed=request.outcome == 1, pin=self.peer.pins[self.key], load_serial=self.serial,
+             unloads=0)
+
+    def run(self):
+        check(self.notice(125) == b"\0")
+        emit("ready", pid=self.proc.pid, key=self.key, backend="cpu", turns=16)
+        for channel in self.channels:
+            if INTERACTIVE:
+                print("You> ", end="", flush=True)
+            line = self.prompt_line()
+            if line is None:
+                return
+            if not line or line == "/quit":
+                break
+            self.stop = line.startswith("/cancel ")
+            self.stop_on_preview = line.startswith("/preview-stop ")
+            prompt = line[8:] if self.stop else line[14:] if self.stop_on_preview else line
+            check(0 < len(prompt.encode()) <= 1024)
+            self.exchange(channel, prompt)
+        else:
+            return
+        self.command(b"Q")
+
+    def close(self):
+        if self.port:
+            return self.port.retire()
+        self.control.close()
+        for channel in self.channels:
+            channel.close()
+        return self.proc.wait(timeout=12)
+
+
+def arguments():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("endpoint", type=Path)
+    p.add_argument("store", type=Path)
+    p.add_argument("key")
+    p.add_argument("profile", choices=["granite", "qwen4"])
+    p.add_argument("model", type=Path)
+    p.add_argument("--pin", default="new")
+    p.add_argument("--threads", type=int, default=2)
+    p.add_argument("--tokens", type=int, default=128)
+    p.add_argument("--pool-mib", type=int)
+    args = p.parse_args()
+    check(re.fullmatch("[a-f0-9]{32}", args.key) and int(args.key, 16))
+    check(args.pin == "new" or re.fullmatch("[a-f0-9]{64}", args.pin))
+    check(args.pool_mib is None or args.pool_mib > 0)
+    if os.name != "nt":
+        args.store.mkdir(mode=0o700, exist_ok=True)
+    return args
+
+
+def main():
+    session = Session(arguments())
+    signal.signal(signal.SIGINT, lambda *_: setattr(session, "stop", True))
+    if os.name == "nt":
+        signal.signal(signal.SIGBREAK, lambda *_: setattr(session, "stop", True))
+    try:
+        session.run()
+    finally:
+        status = session.close()
+        if status:
+            emit("error", code=status, reason=STARTUP_CODES.get(status, "endpoint_failed"))
+    check(status == 0)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired, struct.error) as error:
+        emit("blocked", reason=str(error) if type(error) is RuntimeError else type(error).__name__)
+        sys.exit(2)

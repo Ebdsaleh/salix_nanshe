@@ -1,0 +1,8 @@
+{
+  "protocol": "NSH2 Profile 1 + SDP1",
+  "capability": "0x30",
+  "shipping": false,
+  "repository": "Ebdsaleh/VirtualCompanyCommandCentre",
+  "commit": "ec21c71cb4cdb225d0c277375cfff878b54509f8",
+  "tree": "6514d67fe9f670ffadc53d846ea1ecdbf41aa382"
+}

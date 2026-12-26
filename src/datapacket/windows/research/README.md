@@ -1,0 +1,101 @@
+# Windows DataPacket research pilot (M01/M02/M03)
+
+Private Windows-owned, model-free text research slice. It is not a shipping command, not a live network client, and not PDF admission.
+
+## What it does
+
+1. Bind one conversation / operation / epoch.
+2. Propose a trimmed query of at most 256 UTF-8 bytes. Show provider, query and next data exposure.
+3. Require one unused operator consent. Consume that consent when search starts.
+4. Search through the existing `ResearchSession` and `IReadingPort` reading lane.
+5. Select a result only by stable index from the current search.
+6. Read the selected URL through the attested DataPacket path.
+7. Verify DPM1 decode, DPR1 bytes and SDP1 content hash. Publish a bounded quoted citation with distinct raw and excerpt SHA-256 values.
+
+Typed outcomes: `offline`, `refusal`, `no-source`, `cancelled`, `citation-ready`. Rejected or held operations produce no citation.
+
+## Build
+
+From a VS2022 x64 Developer Command Prompt with Ninja:
+
+```bat
+cmake -S src/datapacket/windows/research -B <fresh-build> -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake --build <fresh-build> --target nanshe_windows_research_tests --parallel 2
+ctest --test-dir <fresh-build> -R "^nanshe[.]win_research[.]m01_" --no-tests=error --output-on-failure
+```
+
+The standalone CMake adds the repository root as a subdirectory with runtime and llama OFF and `NANSHE_ENABLE_NET=ON`. It does not edit root or test CMake.
+
+## Test adapter
+
+`ResearchPilotTests.cpp` scripts DNS and hop transport in memory through `LiveReadingFetcher::set_factories_for_test`. That seam is test-only. The production composition never calls it. Fixtures under `tests/fixtures/` are inert HTML and JSON.
+
+No live I/O, PDF/file admission, ERIDU run, merge or release is part of M01.
+
+## M02 quarantine and scanner admission
+
+`PrivateQuarantine` is the pilot-only `IQuarantineStore`. Shared `WindowsInspection` is not used. Staging is create-only under a caller-provisioned local fixed-volume root. Tokens are opaque. Readback uses the held file identity and exact hash. `InspectionBroker` scans those exact bytes with an injectable scanner. Clean, malicious, error, unavailable, timeout and cancel are typed. A clean scan never admits bytes; admission requires a later exact-hash operator decision.
+
+```bat
+cmake --build <fresh-build> --target nanshe_windows_quarantine_tests --parallel 2
+ctest --test-dir <fresh-build> -R "^nanshe[.]win_research[.]m02_" --no-tests=error --output-on-failure
+```
+
+`FixtureScanner` and the quarantine test seams are test adapters, not shipping inputs. M02 does not parse PDF, run live HTTPS, or grant production admission.
+
+## M03 isolated PDF broker
+
+`PdfBroker` is a standalone research module. It reads quarantined bytes, requires attested `application/pdf` plus a `%PDF-` header, scans first, then requires exact-hash operator approval, then asks an injected sandbox gate and worker. A clean scan never launches a parser. Shared `WindowsInspection`, NSH2 and VCCC are not wired here.
+
+Default builds keep `NANSHE_ENABLE_PDFIUM=OFF`. `PdfWorkerMain` then returns HELD. Named M03 tests use `FakePdfWorker` and `ProvenSandboxForTest`. The fake helper proves policy only and is not real-extraction evidence.
+
+## B10/B11 operator PDF workspace (development/test)
+
+`nanshe_windows_pdf_operator` is the operator-facing development entry point. It imports one or more local PDFs into a persistent workspace, lists and reopens documents, selects and inspects a document, searches across documents with document/page attribution, consumes selected documents through the untrusted PassiveText path, inspects chunks and provenance, and resumes interrupted workspace operations. Production PDF intake remains HELD. Default builds stay fail-closed unless `NANSHE_ENABLE_PDFIUM=ON` and `NANSHE_WIN_RESEARCH_PDF_EXTRACT=1`. Extracted text is untrusted. Inference/NSH2 is a separate boundary and is not invoked. A B10 single-document workspace that already has `session.txt` at the root remains readable.
+
+```bat
+set NANSHE_WIN_RESEARCH_PDF_EXTRACT=1
+nanshe_windows_pdf_operator demo --workspace %TEMP%\nanshe-pdf-b11 --fixtures src\datapacket\windows\research\tests\fixtures
+nanshe_windows_pdf_operator import --pdf src\datapacket\windows\research\tests\fixtures\willow_text.pdf --pdf src\datapacket\windows\research\tests\fixtures\mixed_hostile.pdf --workspace %TEMP%\nanshe-pdf-b11 --approve
+nanshe_windows_pdf_operator list --workspace %TEMP%\nanshe-pdf-b11
+nanshe_windows_pdf_operator open --workspace %TEMP%\nanshe-pdf-b11
+nanshe_windows_pdf_operator select --workspace %TEMP%\nanshe-pdf-b11 --doc 1
+nanshe_windows_pdf_operator inspect --workspace %TEMP%\nanshe-pdf-b11 --doc 1
+nanshe_windows_pdf_operator search --workspace %TEMP%\nanshe-pdf-b11 --query Willow
+nanshe_windows_pdf_operator consume --workspace %TEMP%\nanshe-pdf-b11 --doc 1
+nanshe_windows_pdf_operator chunks --workspace %TEMP%\nanshe-pdf-b11 --doc 1
+nanshe_windows_pdf_operator provenance --workspace %TEMP%\nanshe-pdf-b11 --doc 1
+nanshe_windows_pdf_operator resume --workspace %TEMP%\nanshe-pdf-b11
+```
+
+## M01 extension framework (development/test)
+
+`nanshe_windows_extension_host` is a trusted built-in registry. It lists, inspects, enables, disables and invokes installed extensions. Disabled extensions are refused. Enabled-state changes persist in `--state` and do not load or restart an inference model. The registry contains `pdf_workspace`, which reuses the B11 operator, and `local_notes`, a local add/list/search notebook. `status` prints `nanshe.extensions/1` for a future VCCC ON/OFF switch. No downloaded plugins and no network listener. Production PDF intake remains HELD.
+
+```bat
+set NANSHE_WIN_RESEARCH_PDF_EXTRACT=1
+nanshe_windows_extension_host demo --state %TEMP%\nanshe-ext-m01 --workspace %TEMP%\nanshe-ext-m01-work --fixtures src\datapacket\windows\research\tests\fixtures
+nanshe_windows_extension_host list --state %TEMP%\nanshe-ext-m01
+nanshe_windows_extension_host invoke --state %TEMP%\nanshe-ext-m01 --id pdf_workspace -- demo --workspace %TEMP%\nanshe-ext-m01-pdf --fixtures src\datapacket\windows\research\tests\fixtures
+nanshe_windows_extension_host invoke --state %TEMP%\nanshe-ext-m01 --id local_notes -- add --workspace %TEMP%\nanshe-ext-m01-notes --text "Willow research note"
+nanshe_windows_extension_host disable --state %TEMP%\nanshe-ext-m01 --id local_notes
+nanshe_windows_extension_host invoke --state %TEMP%\nanshe-ext-m01 --id local_notes -- list --workspace %TEMP%\nanshe-ext-m01-notes
+nanshe_windows_extension_host enable --state %TEMP%\nanshe-ext-m01 --id local_notes
+nanshe_windows_extension_host status --state %TEMP%\nanshe-ext-m01
+```
+
+## PDFium real worker (opt-in)
+
+`PdfiumExtract` is the real text adapter. It stays unlinked unless `NANSHE_ENABLE_PDFIUM=ON` and `NANSHE_PDFIUM_ROOT` points at the verified isolated pin. Runtime extraction also requires `NANSHE_WIN_RESEARCH_PDF_EXTRACT=1`. Default builds fail closed. Isolated test-only linking against the verified Windows x64 PDFium DLL is authorised. Production PDF intake stays off. See `PdfiumDependency.md`.
+
+```bat
+cmake --build <fresh-build> --target nanshe_windows_real_pdf_tests --parallel 2
+ctest --test-dir <fresh-build> -R "^nanshe[.]win_research[.]pdfium_" --no-tests=error --output-on-failure
+```
+
+Fail-closed `pdfium_*` cases run without PDFium. They cover default-off, runtime opt-in without a linked library, unlinked extract, truncated/malformed helper input, fixture identity, exact-hash approval, in-process unlinked hold, cancel-before-launch, hash mismatch, scan hold, unavailable sandbox, missing package hash, path-escape and path-alias tokens, stale approval, concurrent extract refusal, idempotent replay, consumer refusal of incomplete outcomes, consume cancel, typed fake-worker crash, ordered multi-document batches, duplicate and stale packet rejection, acknowledgement cancel, batch backpressure, operator-visible batch status, queue cancel, replay-safe acknowledgements, out-of-order acknowledgement refusal, interrupted-batch restart, concurrent batch refusal, bounded retry, shutdown cancel, durable journal reconciliation, corrupted-journal refusal, uncheckpointed receipt recovery, completed-journal replay refusal, queue fairness, queue backpressure, admission cancel, journal resource exhaustion, inert handling of instruction-shaped PDF text, refusal of PDF-derived actions, reordered and duplicate journal receipts, stale-checkpoint recovery, truncated-tail repair, multi-batch catalog reconciliation, interrupted acknowledgement restart, queue starvation refusal and acknowledgement-boundary cancel. Real extraction cases are registered only when the verified toolchain is enabled. Those cases cover benign text, helper, broker and AppContainer process extraction, SDP1 handoff, bounded chunk consumption, DLL hash/path checks, DLL tamper refusal, JavaScript-inert handling, malformed, truncated, image-only, empty-text outcomes, page-limit, text-budget, oversized, cancel, process timeout, process crash, restart after crash, hang recovery, mixed-success batches, operator-visible real batch status, interrupted real-batch restart, concurrent real-batch refusal, durable real-journal restart, corrupted real-journal refusal, queued real-batch contention, untrusted authority-text and hostile-text extraction, real multi-batch journal reconciliation, real acknowledgement restart, real checkpoint-crash recovery and end-to-end extracted-text to SDP1 to consumer. Fake-worker M03 tests are not real-extraction evidence. Incomplete, truncated, empty, image-only and partial batch outcomes are never treated as full-document evidence. Instruction-shaped PDF text remains untrusted document content and never acquires executable authority. B09 adds source/chunk/receipt provenance binding, document-level inert citations, torn-journal recovery, catalog rebuild after crash, cross-batch replay refusal, double-acknowledgement replay safety, cancellation at the receipt boundary, concurrent restart refusal, and genuine forged-tool, forged-URL, forged-developer and mixed hostile fixtures.
+
+```bat
+cmake --build <fresh-build> --target nanshe_windows_pdf_tests --parallel 2
+ctest --test-dir <fresh-build> -R "^nanshe[.]win_research[.]m03_" --no-tests=error --output-on-failure
+```

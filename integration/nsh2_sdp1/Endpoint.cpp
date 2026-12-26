@@ -1,0 +1,656 @@
+// Single-use, controller-launched interoperability endpoint. No public
+// listener.
+#include "Turn.h"
+#include <algorithm>
+#include <cerrno>
+#include <charconv>
+#include <algorithm>
+#include <core/GenerationTurn.h>
+#include <cstdio>
+#include <cstring>
+#ifdef _WIN32
+#include "WinLocal.h"
+#else
+#include <csignal>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/random.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
+
+namespace interop {
+using namespace std::chrono_literals;
+namespace {
+Id now() { return core::SteadyMonoClock{}.now_ms(); }
+void check(Id limit) { require(p1::deadline_open(now(), limit)); }
+#ifdef _WIN32
+using win::Link;
+using win::random16;
+unsigned selfPid() { return GetCurrentProcessId(); }
+#else
+unsigned selfPid() { return getpid(); }
+Bytes random16() {
+    Bytes b(16);
+    require(getrandom(b.data(), 16, 0) == 16 && b != Bytes(16));
+    return b;
+}
+class Link {
+    pid_t parent = getppid();
+    Fd process{static_cast<int>(syscall(SYS_pidfd_open, parent, 0))};
+    Fd socketFd{STDIN_FILENO};
+    void alive() const {
+        pollfd p{process.value, POLLIN, 0};
+        require(parent > 1 && getppid() == parent && process.value >= 0 && poll(&p, 1, 0) == 0);
+    }
+
+  public:
+    explicit Link(int fd = STDIN_FILENO) : socketFd(fd) {
+        alive();
+        int type = 0;
+        socklen_t len = sizeof(type);
+        require(!getsockopt(socketFd.value, SOL_SOCKET, SO_TYPE, &type, &len) && type == SOCK_SEQPACKET);
+        sockaddr_un address{};
+        len = sizeof(address);
+        require(!getpeername(socketFd.value, reinterpret_cast<sockaddr *>(&address), &len) &&
+                address.sun_family == AF_UNIX && len == offsetof(sockaddr_un, sun_path));
+        int one = 1;
+        require(!setsockopt(socketFd.value, SOL_SOCKET, SO_PASSCRED, &one, sizeof(one)) &&
+                !fcntl(socketFd.value, F_SETFL, O_NONBLOCK) && !fcntl(socketFd.value, F_SETFD, FD_CLOEXEC));
+        ucred peer{};
+        socklen_t size = sizeof(peer);
+        require(!getsockopt(socketFd.value, SOL_SOCKET, SO_PEERCRED, &peer, &size) && size == sizeof(peer) &&
+                peer.pid == parent && peer.uid == getuid() && peer.gid == getgid() && getuid() == geteuid() &&
+                getgid() == getegid());
+        alive();
+    }
+    void bootstrap() const {
+        alive();
+        // On a socketpair SO_PEERCRED identifies the creator at both ends. Prove
+        // the child to the launcher via the kernel credentials on a bootstrap
+        // record.
+        require(send(socketFd.value, "", 1, MSG_NOSIGNAL) == 1);
+    }
+    bool ready(int timeout) const {
+        alive();
+        pollfd p{socketFd.value, POLLIN, 0};
+        int n = poll(&p, 1, timeout);
+        require(n >= 0);
+        return n != 0;
+    }
+    void write(unsigned type, Id id, unsigned sequence, const Bytes &payload, Id limit) const {
+        auto b = pack(type, id, sequence, payload);
+        limit = std::min(limit, now() + 5000);
+        for (;;) {
+            check(limit);
+            alive();
+            auto n = send(socketFd.value, b.data(), b.size(), MSG_NOSIGNAL);
+            if (n == static_cast<ssize_t>(b.size())) {
+                check(limit);
+                return;
+            }
+            require(n < 0 && errno == EAGAIN);
+            pollfd p{socketFd.value, POLLOUT, 0};
+            require(poll(&p, 1, 5) >= 0);
+        }
+    }
+    Bytes record(Id limit, bool end = false, bool context = false) const {
+        while (!ready(5))
+            check(limit);
+        check(limit);
+        Bytes b(context ? 24 + 72 * 1024 + 88 : 24 + textOverhead + maxPrompt);
+        iovec io{b.data(), b.size()};
+        alignas(cmsghdr) char control[CMSG_SPACE(sizeof(ucred))]{};
+        msghdr msg{};
+        msg.msg_iov = &io;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control;
+        msg.msg_controllen = sizeof(control);
+        auto n = recvmsg(socketFd.value, &msg, MSG_CMSG_CLOEXEC);
+        check(limit);
+        alive();
+        require(n >= 0 && !(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)));
+        auto *c = CMSG_FIRSTHDR(&msg);
+        if (end) {
+            // A zero-length record still carries credentials. Only directional EOF is
+            // End.
+            require(!n && !c);
+            return {};
+        }
+        require(n > 0 && c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_CREDENTIALS &&
+                c->cmsg_len == CMSG_LEN(sizeof(ucred)) && !CMSG_NXTHDR(&msg, c));
+        ucred cred{};
+        std::memcpy(&cred, CMSG_DATA(c), sizeof(cred));
+        require(cred.pid == parent && cred.uid == getuid() && cred.gid == getgid());
+        b.resize(static_cast<std::size_t>(n));
+        return b;
+    }
+    Frame read(Id limit, bool end = false, bool context = false) const {
+        auto b = record(limit, end, context);
+        return end ? Frame{} : unpack(b);
+    }
+    void notify(const Bytes &data, bool optional = false) const {
+        const auto until = now() + 5000;
+        for (;;) {
+            auto n = send(socketFd.value, data.data(), data.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (n == static_cast<ssize_t>(data.size()))
+                return;
+            require(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+            if (optional)
+                return;
+            check(until);
+            alive();
+            pollfd p{socketFd.value, POLLOUT, 0};
+            require(poll(&p, 1, 5) >= 0);
+        }
+
+    }
+    void finish() const { require(!shutdown(socketFd.value, SHUT_WR)); }
+    void abandon() const { shutdown(socketFd.value, SHUT_RDWR); }
+};
+
+#endif
+// The monitor outlives the transport on loss. A future never proves queue-slot
+// retirement.
+class Monitor {
+    Worker &worker;
+    const Worker::Ticket ticket;
+    std::atomic<bool> stopping{false};
+    std::atomic<Id> retired{0};
+    std::thread thread;
+
+  public:
+    Monitor(Worker &w, const Worker::Ticket &t)
+        : worker(w), ticket(t), thread([this] {
+              while (!stopping && ticket.result.wait_for(5ms) != std::future_status::ready) {
+              }
+              while (!stopping) {
+                  if (worker.wait_retired(ticket, 5ms)) {
+                      retired = now();
+                      return;
+                  }
+              }
+          }) {}
+    ~Monitor() {
+        stopping = true;
+        thread.join();
+    }
+    bool retirement(Id limit) const {
+        while (!retired && now() < limit)
+            std::this_thread::sleep_for(1ms);
+        return retired && retired < limit;
+    }
+};
+void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, Turn &turn,
+           const std::string &conversation, bool warm = false) {
+    auto d = p1::TurnDeadlines::at_connect(now());
+    auto hello = link.read(d.hello);
+    const auto limits = negotiate(hello);
+    require(!link.ready(0));
+    const auto nonce = random16();
+    auto session = random16();
+    require(session != nonce && worker->instance());
+    session.insert(session.end(), nonce.begin(), nonce.end());
+    put(session, worker->instance(), 8);
+    put(session, selfPid(), 4);
+    put(session, 0, 4);
+    const Id id = correlate(session, conversation, static_cast<unsigned>(turn.mode));
+    link.write(Caps, 1, 0, hello.payload, d.hello);
+    link.write(Session, 1, 1, session, d.hello);
+    const bool supplied = history.supplied();
+    if (supplied)
+        history.receive(link.read(d.prompt, false, true), id);
+    if (turn.mode == Mode::OpenPage) {
+        const Frame url = link.read(d.prompt);
+        require(url.request == 1 && url.type == Page && url.sequence == (supplied ? 2u : 1u));
+        turn.url = text(url.payload, id, maxPrompt);
+    }
+    const Frame f = link.read(d.prompt);
+    require(f.type == Prompt && f.request == 2 && !f.sequence);
+    const auto admission = admitPrompt(f.payload, id, limits.prompt);
+    const auto &user = admission.user;
+    check(d.prompt);
+    d.prompt_complete(now());
+    require(!link.ready(0));
+    if (admission.diagnostic) {
+        // No ticket was submitted. A refused peer cannot retain the pool
+        // slot by delaying its terminal acknowledgement.
+        if (!warm) {
+            worker.reset();
+            turn.reservation.retire();
+        }
+        link.write(Final, 2, 0, refusal(admission.diagnostic), d.accepted);
+        d.final_written(now());
+        link.finish();
+        const auto receipt = link.read(d.receipt);
+        require(receipt.type == Ack && receipt.request == 2 && receipt.sequence == 1 &&
+                receipt.payload.empty());
+        link.read(d.receipt, true);
+        return;
+    }
+    // Capture contention before publishing Accepted. A queued worker may not
+    // run until a faster peer has retired. Latch warnings for this generation
+    // and let the existing typed pressure path report a revoked reservation.
+    if (!turn.fixture) {
+        const auto sample = observe(now());
+        if (!turn.ledger.update(turn.policy, sample, now()))
+            turn.renew(sample);
+    }
+    Worker::SubmitOptions opts;
+    opts.adaptive = true;
+    opts.preview = warm ? &turn.preview : nullptr;
+    opts.token_ceiling = turn.policy.tokens;
+    opts.client_deadline_ms = d.turn;
+    opts.client_max_body_bytes = limits.body;
+    if (turn.mode != Mode::Chat)
+        opts.intent = core::TaskIntent::Research;
+    turn.correlation = id;
+    const auto t = worker->submit(user, opts);
+    require(t.id && t.instance == worker->instance() && t.result.valid());
+    std::optional<Monitor> monitor;
+    try {
+        monitor.emplace(*worker, t);
+        Bytes accepted;
+        put(accepted, t.id, 8);
+        put(accepted, 0, 4);
+        put(accepted, 1, 4);
+        link.write(Accepted, 2, 0, accepted, d.accepted);
+        unsigned input = 1, output = 1;
+        // All effects and writes are serialized here. Write each owed ACK before
+        // observing the next event (including the settlement which seals the
+        // stream).
+        while (t.result.wait_for(0ms) != std::future_status::ready) {
+            check(d.settlement);
+            // The engine owns its Deadline outcome. A deadline is not a client
+            // Cancel.
+            if (!link.ready(3))
+                continue;
+            const auto control = link.read(d.settlement);
+            validateCancel(control, nonce, t.id, input);
+            d.settlement_trigger(now());
+            const auto observation = worker->cancel_observe(t.instance, t.id);
+            const auto ack = cancelReply(observation, input++);
+            link.write(CancelAck, 2, output++, ack, std::min(d.settlement, d.delivery));
+        }
+        check(d.settlement);
+        d.sealed(now());
+        const auto &result = t.result.get();
+        const auto decision = p1::encode_final(result, t, turn.fixture);
+        require(decision.disposition == p1::FinalDisposition::Emit);
+        const Bytes final(decision.payload.begin(), decision.payload.end());
+        const auto &answer = result.typed.body;
+        require(answer.size() <= limits.body && readLE(final, 24, 4) == answer.size() && !(final[36] & 2));
+        const auto body = answer.empty() ? Bytes{} : packet(id, answer);
+        // A stalled reader or absent Ack must not hold a loaded model or FIFO capacity.
+        // The shared result remains owned by t after destruction of the worker.
+        require(monitor->retirement(d.settlement));
+        monitor.reset();
+        if (!warm)
+            worker.reset();
+        const bool completed = final[0] == static_cast<unsigned>(core::TurnOutcome::Completed);
+        Id expires = UINT64_MAX;
+        if (warm) {
+            require(worker->model_residency().loaded);
+        } else if (completed && !turn.fixture && !(final[36] & 8))
+            expires = turn.reservation.retireForReceipt(id);
+        else
+            turn.reservation.retire();
+        auto drain = [&](const Frame &control) {
+            validateCancel(control, nonce, t.id, input);
+            ++input;
+        };
+        while (link.ready(0))
+            drain(link.read(d.delivery));
+        if (turn.mode != Mode::Chat && !answer.empty()) {
+            require(!turn.source.empty());
+            link.write(Source, 2, output++, packet(id, turn.source), d.delivery);
+        }
+        if (!body.empty())
+            link.write(Body, 2, output++, body, d.delivery);
+        link.write(Final, 2, output, final, d.delivery);
+        d.final_written(now());
+        link.finish();
+        for (;;) {
+            const auto receipt = link.read(d.receipt);
+            if (receipt.type == Cancel) {
+                drain(receipt);
+                continue;
+            }
+            require(receipt.type == Ack && receipt.request == 2 && receipt.sequence == input &&
+                    receipt.payload.empty());
+            break;
+        }
+        link.read(d.receipt, true);
+        require(!(final[36] & 8));
+        if (completed) {
+            history.commit(id, user, answer, final, input, [&]() noexcept {
+                if (warm)
+                    return turn.reservation.acknowledge(t.id) && now() < d.receipt;
+                return (turn.fixture || turn.reservation.consumeReceipt(id)) && now() < d.receipt;
+            }, std::min(expires, d.receipt));
+        }
+    } catch (...) {
+        if (!worker) {
+            turn.reservation.retire();
+            link.abandon();
+            throw;
+        }
+        d.settlement_trigger(now());
+        if (t.result.wait_for(0ms) != std::future_status::ready)
+            worker->cancel(t);
+        link.abandon();
+        // A disconnected controller has no receipt authority. Give the
+        // cancelled worker a bounded cooperative retirement window, but do
+        // not treat the timeout as proof of retirement or release its model
+        // reservation while the worker may still be alive. Worker destruction
+        // retains its existing join/quarantine semantics.
+        const Id observed = now();
+        const Id retirementLimit = observed > UINT64_MAX - 10000 ? UINT64_MAX : observed + 10000;
+        const auto limit = std::min(d.settlement, retirementLimit);
+        bool confirmed = monitor && monitor->retirement(limit);
+        // Monitor construction can itself fail under resource pressure.
+        while (!monitor && !confirmed && now() < limit)
+            confirmed = worker->wait_retired(t, 5ms);
+        if (!confirmed)
+            std::fputs("QUARANTINED: worker retirement unconfirmed, no reuse\n", stderr);
+        throw;
+    }
+}
+// Private operator supervision. Each inherited channel runs an unchanged,
+// single-use Profile 1 transcript. Preview packets never enter that transcript.
+void session(const Link &control, std::unique_ptr<Worker> &worker, History &history, Turn &turn,
+             const std::string &key, const std::vector<int> &channels) {
+    const auto loaded = worker->model_residency();
+    require(loaded.loaded && loaded.reported && loaded.model);
+    const auto lifetime = now() + 600000;
+    for (int fd : channels) {
+        const auto idle = std::min(lifetime, now() + 60000);
+        while (!control.ready(50)) {
+            if (now() >= idle || Reservation::waiting()) {
+                control.notify(Bytes{'Y'});
+#ifdef _WIN32
+                // Keep the pinned process alive until the controller has consumed Yield.
+                require(control.record(now() + 5000) == Bytes{'Q'});
+#endif
+                return;
+            }
+            const auto sample = observe(now());
+            require(!turn.ledger.update(turn.policy, sample, now()) && turn.renew(sample));
+        }
+        const auto command = control.record(idle);
+        if (command == Bytes{'Q'})
+            break;
+        require(command == Bytes{'N'} && turn.reservation.valid());
+#ifdef _WIN32
+        (void)fd;
+        const auto name = win::token();
+        control.notify(Bytes(name.begin(), name.end()));
+        Link channel(control.copyPeer(), name, true, now() + 5000);
+#else
+        Link channel(fd);
+#endif
+        history.nextTurn();
+        turn.correlation = 0;
+        turn.preview = [&control, &turn, last = std::size_t{0}](std::string_view prefix) mutable {
+            if (last >= 256 && prefix.size() < last + 32)
+                return;
+            last = prefix.size();
+            if (!prefix.empty() && prefix.size() <= maxBody && literal(std::string(prefix))) {
+                auto data = packet(turn.correlation, std::string(prefix));
+                data.insert(data.begin(), 'P');
+                control.notify(data, true);
+            }
+        };
+        channel.bootstrap();
+        serve(channel, worker, history, turn, key, true);
+        turn.preview = {};
+        const auto current = worker->model_residency();
+        require(current.loaded && current.model == loaded.model && current.load_serial == loaded.load_serial &&
+                current.unload_count == loaded.unload_count);
+        Bytes done{'D'};
+        put(done, current.load_serial, 8);
+        put(done, current.unload_count, 8);
+        control.notify(done);
+#ifdef _WIN32
+        require(control.record(now() + 5000) == Bytes{'R'});
+#endif
+        if (!turn.reservation.valid())
+            break;
+    }
+}
+} // namespace
+
+int launch(int argc, char **argv) {
+    if (argc == 2 && std::string(argv[1]) == "--describe-contention") {
+        std::puts(Reservation::contention().c_str());
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--describe-pool") {
+        std::puts(Reservation::snapshot().c_str());
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--describe-resources") {
+        const auto host = observe(now());
+        const auto number = [](Count n) { return n ? std::to_string(*n) : std::string("null"); };
+        Buffers device;
+#ifdef PACKET_LLAMA
+        constexpr bool cpu = true;
+        device = nanshe::engine::llama::Llama_Engine::probe_cuda();
+#else
+        constexpr bool cpu = false;
+#endif
+        const bool vram = device.device && device.total_vram && device.free_vram <= device.total_vram;
+        std::printf(
+            R"({"contract":"nanshe.resources/1","cpu_build":%s,"cpu_threads":%s,"rss_bytes":%s,"ram_available_bytes":%s,"cuda_device":%s,"vram_free_bytes":%s,"vram_total_bytes":%s,"context_step":256,"max_context":2048,"max_report_bytes":2048})"
+            "\n",
+            cpu ? "true" : "false", number(host.host.cpu_threads).c_str(), number(host.rss).c_str(),
+            number(host.host.ram_available).c_str(), device.device ? "true" : "false",
+            vram ? number(device.free_vram).c_str() : "null",
+            vram ? number(device.total_vram).c_str() : "null");
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--describe-startup") {
+        // Legacy service discovery has a closed schema. Keep supervision separate.
+        std::fputs(
+            R"({"contract":"nanshe.startup/1","service":"nanshe.nsh2-sdp1/1","max_load_ms":120000,"slots":1,"exits":{)",
+            stdout);
+        for (auto i = static_cast<unsigned>(Start::Missing); i <= static_cast<unsigned>(Start::Internal); ++i)
+            std::printf("%s\"%u\":\"%s\"", i == static_cast<unsigned>(Start::Missing) ? "" : ",", i,
+                        reason(static_cast<Start>(i)));
+        std::puts("}}");
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--describe-service") {
+        // Offline local discovery. The peer must still negotiate the exact Hello.
+        std::printf(
+            R"({"contract":"nanshe.nsh2-sdp1/1","experimental":true,"mask":%u,"max_prompt":%u,"max_body":%u,"context_bytes":73728,"max_pairs":4,"profiles":["fixture")",
+            features, maxPrompt, maxBody);
+#ifdef PACKET_LLAMA
+        std::fputs(",\"granite\",\"qwen4\"", stdout);
+#endif
+        std::fputs("],\"research\":", stdout);
+#ifdef PACKET_NET
+        std::fputs("true", stdout);
+#else
+        std::fputs("false", stdout);
+#endif
+#if defined(PACKET_LLAMA) && NANSHE_WITH_CUDA
+        std::puts(",\"cuda_build\":true,\"online_default\":false}");
+#else
+        std::puts(",\"cuda_build\":false,\"online_default\":false}");
+#endif
+        return 0;
+    }
+    // No options supplied by packet content. One explicit launch per user
+    // gesture.
+#ifdef _WIN32
+    const bool resident = argc >= 11 && std::string(argv[1]) == "--windows-resident";
+    require(argc >= 10 && argc <= 26 && (resident || std::string(argv[1]) == "--windows"));
+    std::vector<int> channels;
+    if (resident)
+        channels.resize(16);
+    auto parent = win::launcher(argv[9]);
+    constexpr int modelIndex = 10;
+#else
+    const bool resident = argc >= 10 && std::string(argv[1]) == "--resident";
+    require(argc >= 8 && argc <= 24 && (resident || std::string(argv[1]) == "--inherited"));
+    constexpr int modelIndex = 8;
+#endif
+    Turn turn;
+    const std::string route = argv[5], network = argv[6], backend = argv[7];
+    if (route == "search-open-first")
+        turn.mode = Mode::SearchAndOpenFirst;
+    else if (route == "page")
+        turn.mode = Mode::OpenPage;
+    else
+        require(route == "chat");
+    turn.fixture = backend == "fixture";
+    int first = modelIndex;
+    if (!turn.fixture) {
+        require(argc > first);
+        turn.model = argv[first++];
+    }
+#ifndef _WIN32
+    std::vector<int> channels;
+    if (resident) {
+        require(!turn.fixture && route == "chat" && network == "offline" && first < argc);
+        std::string_view list(argv[first++]);
+        while (!list.empty()) {
+            int fd = 0;
+            auto item = list.substr(0, list.find(','));
+            const auto end = item.data() + item.size();
+            auto parsed = std::from_chars(item.data(), end, fd);
+            require(parsed.ec == std::errc{} && parsed.ptr == end && fd > 2 && channels.size() < 16 &&
+                    std::find(channels.begin(), channels.end(), fd) == channels.end());
+            channels.push_back(fd);
+            if (item.size() == list.size())
+                break;
+            list.remove_prefix(item.size() + 1);
+            require(!list.empty());
+        }
+        require(!channels.empty());
+    }
+#endif
+    const bool supervised = !turn.fixture && argc > first && std::string(argv[first]) == "--startup-v1";
+    if (supervised)
+        ++first;
+    if (supervised && first < argc && std::string(argv[first]) == "--resources-v1") {
+        turn.ledger.report = true;
+        ++first;
+    }
+    turn.policy = options(backend, std::vector<std::string>(argv + first, argv + argc));
+    if (resident)
+        require(supervised && !turn.ledger.report && !turn.policy.gpuLayers &&
+                route == "chat" && network == "offline");
+    turn.online = network == "online";
+    turn.scriptedWeb = network == "scripted";
+    require(network == "offline" || (turn.mode != Mode::Chat &&
+                                     ((turn.online && !turn.fixture) || (turn.scriptedWeb && turn.fixture))));
+#ifndef PACKET_NET
+    require(network == "offline");
+#endif
+    turn.startup.deadline = now() + turn.policy.loadMs;
+#ifndef _WIN32
+    Link link;
+    turn.startup.cancelled = [&link] { return link.ready(0); };
+#endif
+    History history(argv[2], argv[3], argv[4], turn.fixture);
+#ifdef _WIN32
+    turn.startup.cancelled = [&] {
+        return WaitForSingleObject(parent.get(), 0) != WAIT_TIMEOUT || (supervised && !history.startupHeld());
+    };
+#endif
+    std::unique_ptr<Worker> worker;
+    // Report only after joining. A report can never replace, grant or revoke a receipt.
+    auto report = [&]() noexcept {
+        if (!turn.ledger.report)
+            return;
+        try {
+            const auto host = observe(now());
+            turn.ledger.finalRss = host.rss;
+            if (host.peak && (!turn.ledger.peak || *host.peak > *turn.ledger.peak))
+                turn.ledger.peak = host.peak;
+            const auto data = turn.ledger.json(turn.policy);
+#ifdef _WIN32
+            history.resourceReport(data);
+#else
+            std::puts(data.c_str());
+#endif
+        } catch (...) {
+            std::fputs("resource report unavailable\n", stderr);
+        }
+    };
+    // Snapshot reporting can block on a slow controller. Release the charge
+    // after positive join and engine destruction, before writing diagnostics.
+    auto retire = [&] {
+        worker.reset();
+        turn.reservation.retire();
+        report();
+    };
+    const auto fault = attempt([&] {
+        auto engine = makeEngine(turn, history);
+        if (!turn.fixture)
+            turn.startup.check();
+        worker = std::make_unique<Worker>(std::move(engine), 1, maxPrompt);
+        if (!turn.fixture)
+            turn.startup.check();
+    });
+    if (fault != Start::Ready) {
+        std::fprintf(stderr, "NANSHE startup/1 profile=%s backend=%s reason=%s\n",
+                     turn.fixture       ? "fixture"
+                     : turn.policy.qwen ? "qwen4"
+                                        : "granite",
+                     turn.policy.gpuLayers ? "cuda" : "cpu", reason(fault));
+        if (fault == Start::Allocation)
+            turn.ledger.blocked(Limit::Allocation);
+        retire();
+        return supervised ? static_cast<int>(fault) : 2;
+    }
+    turn.startup.cancelled = {};
+#ifdef _WIN32
+    Link link(std::move(parent), argv[8], true, now() + 5000);
+#else
+    link.bootstrap();
+#endif
+    try {
+        if (resident) {
+#ifdef _WIN32
+            link.bootstrap();
+#endif
+            session(link, worker, history, turn, argv[3], channels);
+        } else
+            serve(link, worker, history, turn, argv[3]);
+    } catch (...) {
+        retire();
+        throw;
+    }
+    retire();
+    return 0;
+}
+} // namespace interop
+#ifdef _WIN32
+int wmain(int argc, wchar_t **input) {
+    try {
+        std::vector<std::string> args;
+        for (int i = 0; i < argc; ++i)
+            args.push_back(interop::win::utf8(input[i]));
+        std::vector<char *> ptrs;
+        for (auto &arg : args)
+            ptrs.push_back(arg.data());
+        auto argv = ptrs.data();
+#else
+int main(int argc, char **argv) {
+    // A controller can disappear with stderr still attached to its pipe.
+    // Return the protocol failure even when reporting it would raise SIGPIPE.
+    if (std::signal(SIGPIPE, SIG_IGN) == SIG_ERR)
+        return 2;
+    try {
+#endif
+        return interop::launch(argc, argv);
+    } catch (...) {
+        std::fputs("NSH2 exchange failed closed\n", stderr);
+        return 2;
+    }
+}

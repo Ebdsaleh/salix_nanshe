@@ -432,3 +432,6 @@ FodyWeavers.xsd
 vendor/llama-cpp/*
 nvim
 build/
+
+# User-specific local model selector; never publish workstation model locations.
+/scripts/windows/nanshe-model.local
