@@ -4,6 +4,7 @@
 namespace interop {
 enum class Mode : unsigned { Chat, SearchAndOpenFirst, OpenPage };
 struct Turn {
+    std::function<void(const std::string &)> researchStatus;
     unsigned permissions = 0;
     std::string extensionDir;
     std::function<void(std::string_view)> preview;
@@ -43,5 +44,5 @@ enum class Route { Chat, List, Search, Research, Inspect };
 Route plan(unsigned, const std::string &);
 bool uncertain(const std::string &);
 std::string dispatchRoute(const Turn &, Route, const std::string &, const std::atomic<bool> &);
-void researchFixture();
+void registerResearch(Turn &);
 }

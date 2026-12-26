@@ -5,6 +5,7 @@ import os
 import queue
 import secrets
 import select
+import socket
 import struct
 import subprocess
 import sys
@@ -26,7 +27,15 @@ def unique(items):
     return fields
 
 
-def commands(inbox):
+def commands(inbox, signal):
+    def post(item):
+        inbox.put(item)
+        if signal:
+            try:
+                signal.send(b"!")
+            except BlockingIOError:
+                pass
+
     # Only this thread reads stdin. Protocol state and writes stay on one thread.
     buf = bytearray()
     try:
@@ -44,11 +53,11 @@ def commands(inbox):
                     check(type(obj) is dict)
                 except (ValueError, RecursionError):
                     obj = {}
-                inbox.put(obj)
+                post(obj)
             if len(buf) > MAX_LINE:
                 return
     finally:
-        inbox.put(None)
+        post(None)
 
 
 def discover(exe, profile):
@@ -67,7 +76,10 @@ def discover(exe, profile):
           and caps.get("max_prompt") == 1024 and caps.get("max_body") == 16384
           and type(caps.get("profiles")) is list and profile in caps["profiles"]
           and cpu.get("contract") == "nanshe.resources/1" and cpu.get("cpu_build") is True)
-    return dict(service=caps["contract"], mask=48, experimental=True, profile=profile,
+    mode = subprocess.run([exe, "--describe-resident-research"], stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, timeout=5, check=True).stdout.strip()
+    check(mode in (b"live", b"scripted", b"unavailable"))
+    return dict(resident_research=mode.decode("ascii"), service=caps["contract"], mask=48, experimental=True, profile=profile,
                 backend="cpu", online=False, max_prompt=1024, max_body=16384,
                 max_pairs=caps.get("max_pairs"), preview="SDP1", cancel=True, parallel=1)
 
@@ -77,6 +89,7 @@ class Connection(Session):
 
     def __init__(self, owner):
         self.client = owner
+        self.wake = owner.wake
         self.stop_on_preview = False
         super().__init__(owner.args)
 
@@ -140,6 +153,8 @@ class Connection(Session):
             c.ticket = str(fields["ticket"])
             c.phase = "running"
             c.send("accepted")
+        elif name == "research":
+            c.send("research", status=fields["state_name"])
         elif name == "preview":
             c.send("preview", text=fields["text"], provisional=True)
         else:
@@ -174,6 +189,10 @@ class Bridge:
         args.endpoint = args.endpoint.absolute()
         args.model = args.model.absolute()
         self.inbox = queue.Queue(16)
+        self.wake = self.signal = None
+        if os.name != "nt":
+            self.wake, self.signal = socket.socketpair()
+            self.signal.setblocking(False)
         self.epoch = secrets.token_hex(16)
         self.active = self.ticket = self.cid = self.conn = None
         self.phase = "offline"
@@ -315,7 +334,7 @@ class Bridge:
             self.status()
 
     def run(self):
-        threading.Thread(target=commands, args=(self.inbox,), daemon=True).start()
+        threading.Thread(target=commands, args=(self.inbox, self.signal), daemon=True).start()
         try:
             self.connect()
             while not self.closing:

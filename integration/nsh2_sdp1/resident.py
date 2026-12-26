@@ -67,26 +67,40 @@ class Request(Client):
         self.remaining()
         return self.s.io(b"B", self.s.timeout) or None
 
+    def service_stop(self):
+        if self.ticket and not hasattr(self, "outcome"):
+            self.owner.poll_control(self)
+            if self.owner.stop and not self.cancels:
+                self.cancel()
+
     def receive(self):
         while True:
             self.remaining()
+            self.service_stop()
             if self.owner.port:
                 body = self.s.io(b"P", self.s.timeout)
                 preview = self.ticket and self.s.io(b"C")
             else:
-                ready = select.select([self.s, self.owner.control], [], [], min(.025, self.s.gettimeout()))[0]
+                wake = getattr(self.owner, "wake", None) if self.ticket else None
+                sockets = [self.s, self.owner.control] + ([wake] if wake else [])
+                ready = select.select(sockets, [], [], min(.025, self.s.gettimeout()))[0]
+                if wake in ready:
+                    wake.recv(1)
                 body = self.s in ready
                 preview = self.ticket and self.owner.control in ready
-            if self.ticket and not hasattr(self, "outcome"):
-                self.owner.poll_control(self)
-            if self.owner.stop and self.ticket and not self.cancels and not hasattr(self, "outcome"):
-                self.cancel()
+            self.service_stop()
             if preview:
                 self.progress(self.owner.notice(1))
             if body:
                 return super().receive()
 
     def progress(self, data):
+        if data[:1] == b"R":
+            state = self.test.codec.decode(self.cid, data[1:], 64).decode("ascii")
+            check(state in ("offline", "disabled", "invalid_state", "unavailable", "searching",
+                            "reading", "runner_stopped", "cancelled", "no_evidence", "error", "invalid_result", "cited"))
+            self.owner.event("research", state_name=state)
+            return
         check(data[:1] == b"P")
         prefix = self.test.codec.decode(self.cid, data[1:], self.cap)
         check(prefix.startswith(self.preview) and len(prefix) > len(self.preview))

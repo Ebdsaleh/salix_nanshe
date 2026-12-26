@@ -81,13 +81,16 @@ class Client:
         return e["ticket"], e["correlation"]
 
     def finish(self, n, ids, expected, cancel=False):
+        self.research = []
         previews = []
         rejected = []
         requested = False
         while True:
-            e = self.next("preview", "delivery", "terminal", "settling", "rejected", "stop_requested")
+            e = self.next("research", "preview", "delivery", "terminal", "settling", "rejected", "stop_requested")
             check(e["request"] == n and (e["ticket"], e["correlation"]) == ids)
-            if e["event"] == "preview":
+            if e["event"] == "research":
+                self.research.append(e["status"])
+            elif e["event"] == "preview":
                 check(e["provisional"] and e["text"])
                 previews.append(e["text"])
                 if len(previews) == 1 and cancel:

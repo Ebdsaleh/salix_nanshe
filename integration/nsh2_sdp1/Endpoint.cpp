@@ -395,6 +395,11 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
 #endif
         history.nextTurn();
         turn.correlation = 0;
+        turn.researchStatus = [&control, &turn](const std::string &status) {
+            auto data = packet(turn.correlation, status);
+            data.insert(data.begin(), 'R');
+            control.notify(data, true);
+        };
         turn.preview = [&control, &turn, last = std::size_t{0}](std::string_view prefix) mutable {
             if (last >= 256 && prefix.size() < last + 32)
                 return;
@@ -408,6 +413,7 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
         channel.bootstrap();
         serve(channel, worker, history, turn, key, true);
         turn.preview = {};
+        turn.researchStatus = {};
         const auto current = worker->model_residency();
         require(current.loaded && current.model == loaded.model && current.load_serial == loaded.load_serial &&
                 current.unload_count == loaded.unload_count);
@@ -462,6 +468,16 @@ int launch(int argc, char **argv) {
             std::printf("%s\"%u\":\"%s\"", i == static_cast<unsigned>(Start::Missing) ? "" : ",", i,
                         reason(static_cast<Start>(i)));
         std::puts("}}");
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--describe-resident-research") {
+#ifdef CORE_ROUTE_FIXTURE
+        std::puts("scripted");
+#elif defined(PACKET_NET)
+        std::puts("live");
+#else
+        std::puts("unavailable");
+#endif
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--describe-service") {
@@ -559,8 +575,8 @@ int launch(int argc, char **argv) {
     turn.startup.cancelled = [&link] { return link.ready(0); };
 #endif
     turn.extensionDir = std::string(argv[2]) + "/extensions";
-#ifdef CORE_ROUTE_FIXTURE
-    if (resident) researchFixture();
+#ifdef PACKET_NET
+    if (resident) registerResearch(turn);
 #endif
     History history(argv[2], argv[3], argv[4], turn.fixture);
 #ifdef _WIN32

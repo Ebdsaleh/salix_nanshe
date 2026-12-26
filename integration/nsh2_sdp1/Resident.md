@@ -87,7 +87,26 @@ With the Linux CPU build above, run the independent client and service demo.
 python3 -B integration/nsh2_sdp1/route_demo.py build/chat/nanshe-packet
 ```
 
-The default build refuses unregistered research. To exercise both research paths in an isolated test build, configure with the same switches plus `-DCORE_ROUTE_FIXTURE=ON`, rebuild and run the demo with `--fixture` after the executable path. This registers only a fixed offline bulletin under online_research. Never use that build for real answers. No network support or PDF access is added.
+### Online research in the resident bridge
+
+Configure a separate CPU build for live capability. This does not enable any request by itself.
+
+```bash
+cmake -G Ninja -S integration/nsh2_sdp1 -B build/web -DCMAKE_BUILD_TYPE=Debug -DGGML_NATIVE=OFF -DNANSHE_ENABLE_LLAMA=ON -DNANSHE_ENABLE_NET=ON -DCORE_ROUTE_FIXTURE=OFF -DNANSHE_CUDA_BUILD=OFF -DNANSHE_ENABLE_PDFIUM=OFF
+cmake --build build/web --parallel 5
+python3 -B integration/nsh2_sdp1/route_demo.py build/web/nanshe-packet
+```
+
+The last command checks the live handler's sensitive-question refusal without a provider call. Append `--live` to explicitly attempt a public Wikipedia query for the latest SDL release. The demo uses a temporary registry, conversation and synthetic Granite model. It requires a cited result for that query. For deterministic page tests configure another build with the same options except `-DCORE_ROUTE_FIXTURE=ON` and pass `--fixture` instead. That test-only build uses Claudia's scripted resolver and transport with the research controller, including empty results and Stop during page reading. Never deploy the scripted build. The NET-OFF build cannot invoke research.
+
+For ordinary client use, launch resident_client.py with the live executable, a private store, key, profile and authorised model as described below. Preserve the existing registry and other extensions. Enable online_research in the trusted registry before the turn. Verify ready.capabilities.resident_research is live. A request may transmit its question to the provider only with both online_research and online true. Keep fallback false unless a second, pre-delivery research decision is desired.
+
+```json
+{"op":"submit","session":"SESSION","request":1,"text":"What is the latest SDL release?","settings":{"local_notes":false,"online_research":true,"online":true,"fallback":false}}
+```
+
+Correlated research events carry status only. Handle offline, disabled, invalid_state, unavailable, searching, reading, runner_stopped, cancelled, no_evidence, error, invalid_result and cited. The adapter's held text response maps to no_evidence, including sensitive-query refusals. The adapter has a 12-second cooperative budget. The request's original Stop and terminal receipt rules remain authoritative. Use the request and ticket on cancel. Only the terminal event establishes the outcome. Treat content and links as untrusted, including generated claims. The cited event indicates returned excerpts and does not validate model assertions.
+
 
 The private resident_client.py bridge accepts the following optional settings object on submit. Replace SESSION with the ready event's session. Continue handling previews, Stop and staging receipts as for any other resident-client/1 turn.
 
@@ -112,4 +131,4 @@ NOTE 0 orbit 73
 
 Core allows only "list my notes", "search my notes for QUERY" (128 bytes maximum), and research ask. Notes take priority. Current, currently, latest, today, web, online or news as whole ASCII words select research before inference. Both research and online permissions are required in addition to registered availability and persisted enablement. With fallback also enabled, who/what/when/where questions with no direct route withhold previews. A completed draft shorter than eight bytes or expressing one of the uncertainty phrases in Routing.cpp can be replaced once by the passive research extract. No recursive planning. Direct results are quoted to the model and appended to its answer. Treat all answer text as data. Citations indicate provenance only.
 
-Refused operations produce a correlated refusal without changing the history pin. No generic command, path argument or extension identifier comes from model output. Inputs plus evidence must fit 1024 bytes, registry and note files each 16 KiB, response payload 768 bytes. Cancellation is checked around synchronous adapter calls. Live research requires a bounded, cancellation-aware registered adapter and compatible result mapping before activation.
+Refused operations produce a correlated refusal without changing the history pin. No generic command, path argument or extension identifier comes from model output. Inputs plus evidence must fit 1024 bytes, registry and note files each 16 KiB, response payload 768 bytes. During research the adapter polls the worker cancellation flag and propagates it to the active fetch.
