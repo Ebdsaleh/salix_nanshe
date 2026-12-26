@@ -52,11 +52,11 @@ def setup(root):
         '<failure message="expected 37">wrong count</failure></testcase></testsuite>\n')
     (root/"outside.txt").write_text("secret outside")
     path = store / (KEY + ".sdp")
-    return store, a, config, flags, head, path, state, project
+    return store, a, config, flags, head, path, state, project, git
 
 
 def demo(root):
-    store, a, config, flags, head, path, state, project = setup(root)
+    store, a, config, flags, head, path, state, project, git = setup(root)
     with Client(store,a,extra=("--catalog", config)) as c:
         mode = c.ready()["capabilities"]["resident_research"]
         def submit(n, text, **extra):

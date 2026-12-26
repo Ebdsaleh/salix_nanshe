@@ -10,7 +10,7 @@ compare = ("Compare SDL2 and SDL3, explain their important API differences, and 
 
 
 def demo(root):
-    store, a, config, flags, head, path, state, project = setup(root)
+    store, a, config, flags, head, path, state, project, _git = setup(root)
     with Client(store, a, extra=("--catalog", config)) as c:
         mode = c.ready()["capabilities"]["resident_research"]
 
