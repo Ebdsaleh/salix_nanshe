@@ -281,7 +281,14 @@ void serve(const Link &link, Worker &worker, History &history, Turn &turn, const
         d.settlement_trigger(now());
         if (t.result.wait_for(0ms) != std::future_status::ready)
             worker.cancel(t);
-        if (!monitor || !monitor->retirement(d.settlement))
+        // A disconnected controller has no receipt authority. Give the
+        // cancelled worker a bounded cooperative retirement window, but do
+        // not treat the timeout as proof of retirement or release its model
+        // reservation while the worker may still be alive. Worker destruction
+        // retains its existing join/quarantine semantics.
+        const Id observed = now();
+        const Id retirementLimit = observed > UINT64_MAX - 10000 ? UINT64_MAX : observed + 10000;
+        if (!monitor || !monitor->retirement(std::min(d.settlement, retirementLimit)))
             std::fputs("QUARANTINED: worker retirement unconfirmed, no reuse\n", stderr);
         throw;
     }
