@@ -148,6 +148,20 @@ nanshe_extension_adapter disable --state %TEMP%\nanshe-ext-m06 --id build_eviden
 nanshe_extension_adapter enable --state %TEMP%\nanshe-ext-m06 --id build_evidence
 ```
 
+## M07 evidence integrity
+
+`evidence_integrity` is a read-only built-in on the same registry. It discovers evidence ZIPs and companion checksum, manifest and receipt files inside an explicitly authorised workspace. It stream-hashes archive bytes, compares declared SHA-256 sidecars, inspects ZIP structure, and reports claimed source identities without inventing provenance. The extension does not publish, upload, extract or modify packages. A matching checksum proves byte consistency only.
+
+```bat
+nanshe_extension_adapter integrity-demo --state %TEMP%\nanshe-ext-m07 --workspace %TEMP%\nanshe-ext-m07-work
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m07 --id evidence_integrity --op discover --root %TEMP%\nanshe-ext-m07-work
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m07 --id evidence_integrity --op verify --root %TEMP%\nanshe-ext-m07-work --path valid/pkg.zip
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m07 --id evidence_integrity --op receipt --root %TEMP%\nanshe-ext-m07-work --path valid/pkg.zip
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m07 --id evidence_integrity --op summary --root %TEMP%\nanshe-ext-m07-work --path valid/pkg.zip
+nanshe_extension_adapter disable --state %TEMP%\nanshe-ext-m07 --id evidence_integrity
+nanshe_extension_adapter enable --state %TEMP%\nanshe-ext-m07 --id evidence_integrity
+```
+
 ## PDFium real worker (opt-in)
 
 `PdfiumExtract` is the real text adapter. It stays unlinked unless `NANSHE_ENABLE_PDFIUM=ON` and `NANSHE_PDFIUM_ROOT` points at the verified isolated pin. Runtime extraction also requires `NANSHE_WIN_RESEARCH_PDF_EXTRACT=1`. Default builds fail closed. Isolated test-only linking against the verified Windows x64 PDFium DLL is authorised. Production PDF intake stays off. See `PdfiumDependency.md`.

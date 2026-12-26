@@ -56,7 +56,8 @@ std::map<std::string, bool> default_enabled() {
             {kLocalFiles, true},
             {kProjectContext, true},
             {kGitWorkspace, true},
-            {kBuildEvidence, true}};
+            {kBuildEvidence, true},
+            {kEvidenceIntegrity, true}};
 }
 
 bool load_enabled(const std::string& state_dir, std::map<std::string, bool>& enabled) {
@@ -76,7 +77,7 @@ bool persist_enabled(const std::string& state_dir, const std::map<std::string, b
     std::ostringstream out;
     out << "NSEXT1\n";
     const char* order[] = {kPdfWorkspace, kLocalNotes, kOnlineResearch, kLocalFiles, kProjectContext,
-                           kGitWorkspace, kBuildEvidence};
+                           kGitWorkspace, kBuildEvidence, kEvidenceIntegrity};
     std::map<std::string, bool> written;
     for (const char* id : order) {
         const auto it = enabled.find(id);
@@ -1939,6 +1940,1007 @@ ExtensionResponse build_evidence_invoke(const ExtensionRequest& request) {
     return files_error(request.id, "build_evidence unknown operation");
 }
 
+constexpr std::size_t kIntegrityMaxPayload = 8192;
+constexpr std::size_t kIntegrityMaxVisit = 1024;
+constexpr std::size_t kIntegrityMaxPackages = 32;
+constexpr std::size_t kIntegrityMaxEntries = 256;
+constexpr std::size_t kIntegrityMaxName = 240;
+constexpr std::uintmax_t kIntegrityMaxArchive = 8u * 1024u * 1024u;
+constexpr std::uintmax_t kIntegrityMaxSidecar = 4096;
+constexpr std::uintmax_t kIntegrityMaxText = 65536;
+constexpr std::uint32_t kIntegrityMaxUncomp = 16u * 1024u * 1024u;
+constexpr std::uint32_t kIntegrityMaxTotalUncomp = 32u * 1024u * 1024u;
+constexpr std::uint32_t kIntegrityBombRatio = 100;
+constexpr int kIntegrityTimeoutMs = 5000;
+
+struct Sha256Stream {
+    std::uint32_t h[8]{0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                       0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    std::uint8_t block[64]{};
+    std::size_t used = 0;
+    std::uint64_t total = 0;
+
+    static std::uint32_t rotr(std::uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+
+    void compress(const std::uint8_t* p) {
+        static const std::uint32_t k[64] = {
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+        std::uint32_t w[64]{};
+        for (int i = 0; i < 16; ++i) {
+            const int j = i * 4;
+            w[i] = (std::uint32_t(p[j]) << 24) | (std::uint32_t(p[j + 1]) << 16) | (std::uint32_t(p[j + 2]) << 8) |
+                   p[j + 3];
+        }
+        for (int i = 16; i < 64; ++i) {
+            const auto a = w[i - 15];
+            const auto b = w[i - 2];
+            w[i] = w[i - 16] + (rotr(a, 7) ^ rotr(a, 18) ^ (a >> 3)) + w[i - 7] +
+                   (rotr(b, 17) ^ rotr(b, 19) ^ (b >> 10));
+        }
+        auto a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], z = h[7];
+        for (int i = 0; i < 64; ++i) {
+            const auto x = z + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + k[i] + w[i];
+            const auto y = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+            z = g;
+            g = f;
+            f = e;
+            e = d + x;
+            d = c;
+            c = b;
+            b = a;
+            a = x + y;
+        }
+        h[0] += a;
+        h[1] += b;
+        h[2] += c;
+        h[3] += d;
+        h[4] += e;
+        h[5] += f;
+        h[6] += g;
+        h[7] += z;
+    }
+
+    void add(const std::uint8_t* p, std::size_t n) {
+        total += n;
+        while (n) {
+            const auto take = (std::min)(n, 64 - used);
+            std::copy(p, p + take, block + used);
+            p += take;
+            n -= take;
+            used += take;
+            if (used == 64) {
+                compress(block);
+                used = 0;
+            }
+        }
+    }
+
+    std::string finish_hex() {
+        const std::uint64_t bits = total * 8u;
+        const std::uint8_t end = 0x80;
+        add(&end, 1);
+        const std::uint8_t zero = 0;
+        while (used != 56) add(&zero, 1);
+        std::uint8_t len[8]{};
+        for (int i = 0; i < 8; ++i) len[7 - i] = static_cast<std::uint8_t>(bits >> (i * 8));
+        add(len, 8);
+        static const char* hex = "0123456789abcdef";
+        std::string out(64, '0');
+        for (int i = 0; i < 8; ++i) {
+            out[i * 8 + 0] = hex[(h[i] >> 28) & 0xf];
+            out[i * 8 + 1] = hex[(h[i] >> 24) & 0xf];
+            out[i * 8 + 2] = hex[(h[i] >> 20) & 0xf];
+            out[i * 8 + 3] = hex[(h[i] >> 16) & 0xf];
+            out[i * 8 + 4] = hex[(h[i] >> 12) & 0xf];
+            out[i * 8 + 5] = hex[(h[i] >> 8) & 0xf];
+            out[i * 8 + 6] = hex[(h[i] >> 4) & 0xf];
+            out[i * 8 + 7] = hex[h[i] & 0xf];
+        }
+        return out;
+    }
+};
+
+std::uint16_t le16(const std::uint8_t* p) {
+    return static_cast<std::uint16_t>(p[0] | (static_cast<std::uint16_t>(p[1]) << 8));
+}
+
+std::uint32_t le32(const std::uint8_t* p) {
+    return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+           (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+}
+
+bool integrity_timed_out(const std::chrono::steady_clock::time_point& start) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count() >
+           kIntegrityTimeoutMs;
+}
+
+bool append_integrity_bounded(std::ostringstream& payload, const std::string& line, bool& truncated) {
+    if (payload.tellp() >= 0 &&
+        static_cast<std::size_t>(payload.tellp()) + line.size() + 1 > kIntegrityMaxPayload) {
+        truncated = true;
+        return false;
+    }
+    payload << line;
+    return true;
+}
+
+bool read_bytes_at(const fs::path& path, std::uint64_t offset, std::size_t size, std::vector<std::uint8_t>& out,
+                   std::string& error) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        error = "archive unreadable";
+        return false;
+    }
+    in.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+    if (!in) {
+        error = "archive seek failed";
+        return false;
+    }
+    out.assign(size, 0);
+    in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(size));
+    if (static_cast<std::size_t>(in.gcount()) != size) {
+        error = "archive truncated";
+        return false;
+    }
+    return true;
+}
+
+bool stream_sha256_file(const fs::path& path, std::uintmax_t limit, std::string& hex, std::string& error,
+                        const std::chrono::steady_clock::time_point& start) {
+    std::error_code ec;
+    const auto size = fs::file_size(path, ec);
+    if (ec) {
+        error = "file unreadable";
+        return false;
+    }
+    if (size > limit) {
+        error = "file exceeds size limit";
+        return false;
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        error = "file unreadable";
+        return false;
+    }
+    Sha256Stream sha;
+    std::uint8_t buf[65536];
+    std::uintmax_t seen = 0;
+    while (in) {
+        if (integrity_timed_out(start)) {
+            error = "integrity inspection timed out";
+            return false;
+        }
+        in.read(reinterpret_cast<char*>(buf), sizeof(buf));
+        const auto got = static_cast<std::size_t>(in.gcount());
+        if (got == 0) break;
+        seen += got;
+        if (seen > limit) {
+            error = "file exceeds size limit";
+            return false;
+        }
+        sha.add(buf, got);
+    }
+    hex = sha.finish_hex();
+    return true;
+}
+
+bool hex64(const std::string& text) {
+    if (text.size() != 64) return false;
+    for (char c : text) {
+        const bool digit = c >= '0' && c <= '9';
+        const bool lower = c >= 'a' && c <= 'f';
+        const bool upper = c >= 'A' && c <= 'F';
+        if (!digit && !lower && !upper) return false;
+    }
+    return true;
+}
+
+std::string fold_hex(std::string text) {
+    for (char& c : text) {
+        if (c >= 'A' && c <= 'F') c = static_cast<char>(c + ('a' - 'A'));
+    }
+    return text;
+}
+
+bool parse_sidecar_digest(const std::string& text, std::string& digest) {
+    std::istringstream in(text);
+    std::string token;
+    if (!(in >> token)) return false;
+    token = fold_hex(token);
+    if (!hex64(token)) return false;
+    digest = token;
+    return true;
+}
+
+bool zip_name_unsafe(const std::string& name) {
+    if (name.empty() || name.size() > kIntegrityMaxName) return true;
+    if (name.find('\0') != std::string::npos) return true;
+    if (name[0] == '/' || name[0] == '\\') return true;
+    if (name.size() >= 2 && ((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z')) &&
+        name[1] == ':') {
+        return true;
+    }
+    std::string folded = name;
+    for (char& c : folded) {
+        if (c == '\\') c = '/';
+    }
+    if (folded.find("../") != std::string::npos || folded.find("/..") != std::string::npos || folded == "..") {
+        return true;
+    }
+    return false;
+}
+
+std::string zip_name_key(std::string name) {
+    for (char& c : name) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+        if (c == '\\') c = '/';
+    }
+    return name;
+}
+
+bool integrity_companion_name(const fs::path& path) {
+    const std::string name = folded_name(path);
+    if (name.size() >= 4 && name.substr(name.size() - 4) == ".zip") return true;
+    if (name.size() >= 7 && name.substr(name.size() - 7) == ".sha256") return true;
+    return name == "receipt.md" || name == "receipt.txt" || name == "manifest" || name == "manifest.txt" ||
+           name == "manifest.json" || name.find("receipt") != std::string::npos;
+}
+
+bool collect_integrity(const fs::path& root, const fs::path& start, std::vector<fs::path>& out, std::string& error,
+                       bool& truncated) {
+    std::vector<std::pair<fs::path, int>> stack{{start, 0}};
+    std::size_t visits = 0;
+    while (!stack.empty()) {
+        const auto current = stack.back();
+        stack.pop_back();
+        if (++visits > kIntegrityMaxVisit) {
+            truncated = true;
+            break;
+        }
+        std::error_code ec;
+        if (fs::is_regular_file(fs::symlink_status(current.first, ec))) {
+            if (integrity_companion_name(current.first)) out.push_back(current.first);
+            continue;
+        }
+        if (!fs::is_directory(fs::symlink_status(current.first, ec))) continue;
+        for (fs::directory_iterator it(current.first, fs::directory_options::skip_permission_denied, ec), end;
+             it != end; it.increment(ec)) {
+            if (ec) {
+                error = "directory unreadable";
+                return false;
+            }
+            const auto child = it->path();
+            if (is_reparse_path(child) || credential_name(child)) continue;
+            const std::string name = folded_name(child);
+            if (name == ".git" || name == ".svn" || name == "node_modules" || name == "vendor") continue;
+            fs::path confined;
+            std::string confine_error;
+            if (!confine_path(root, child, confined, confine_error)) continue;
+            if (fs::is_directory(fs::symlink_status(child, ec))) {
+                if (current.second + 1 < 8) stack.push_back({child, current.second + 1});
+                continue;
+            }
+            if (!fs::is_regular_file(fs::symlink_status(child, ec)) || !integrity_companion_name(child)) continue;
+            out.push_back(confined);
+            if (out.size() >= kIntegrityMaxPackages * 4) {
+                truncated = true;
+                std::sort(out.begin(), out.end());
+                return true;
+            }
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return true;
+}
+
+struct ZipEntry {
+    std::string name;
+    std::uint16_t flags = 0;
+    std::uint16_t method = 0;
+    std::uint32_t crc = 0;
+    std::uint32_t compressed = 0;
+    std::uint32_t uncompressed = 0;
+    std::uint32_t local_offset = 0;
+};
+
+struct ZipInspect {
+    std::string state = "UNSUPPORTED";
+    std::string reason = "malformed zip";
+    std::vector<ZipEntry> entries;
+    bool unsafe = false;
+    bool duplicate = false;
+    bool bomb = false;
+    bool encrypted = false;
+    bool unsupported_method = false;
+};
+
+bool inspect_zip(const fs::path& path, ZipInspect& zip, std::string& error,
+                 const std::chrono::steady_clock::time_point& start) {
+    zip = ZipInspect{};
+    std::error_code ec;
+    const auto size = fs::file_size(path, ec);
+    if (ec) {
+        error = "archive unreadable";
+        return false;
+    }
+    if (size > kIntegrityMaxArchive) {
+        zip.state = "UNSUPPORTED";
+        zip.reason = "archive exceeds size limit";
+        return true;
+    }
+    if (size < 22) {
+        zip.reason = "truncated zip";
+        return true;
+    }
+    const std::size_t tail = static_cast<std::size_t>((std::min)(size, static_cast<std::uintmax_t>(65557)));
+    std::vector<std::uint8_t> window;
+    if (!read_bytes_at(path, size - tail, tail, window, error)) {
+        zip.reason = "truncated zip";
+        return true;
+    }
+    int eocd = -1;
+    for (int i = static_cast<int>(window.size()) - 22; i >= 0; --i) {
+        if (integrity_timed_out(start)) {
+            error = "integrity inspection timed out";
+            return false;
+        }
+        if (le32(window.data() + i) == 0x06054b50u) {
+            eocd = i;
+            break;
+        }
+    }
+    if (eocd < 0) {
+        zip.reason = "malformed zip";
+        return true;
+    }
+    const auto* rec = window.data() + eocd;
+    const std::uint16_t entries = le16(rec + 10);
+    const std::uint32_t cd_size = le32(rec + 12);
+    const std::uint32_t cd_off = le32(rec + 16);
+    if (entries == 0xffffu || cd_size == 0xffffffffu || cd_off == 0xffffffffu) {
+        zip.reason = "zip64 unsupported";
+        return true;
+    }
+    if (entries > kIntegrityMaxEntries) {
+        zip.state = "UNSUPPORTED";
+        zip.reason = "zip entry count exceeds limit";
+        zip.bomb = true;
+        return true;
+    }
+    if (static_cast<std::uint64_t>(cd_off) + cd_size > size) {
+        zip.reason = "truncated zip";
+        return true;
+    }
+    std::vector<std::uint8_t> cd;
+    if (!read_bytes_at(path, cd_off, cd_size, cd, error)) {
+        zip.reason = "truncated zip";
+        return true;
+    }
+    std::set<std::string> names;
+    std::uint32_t total_uncomp = 0;
+    std::size_t cursor = 0;
+    for (std::uint16_t i = 0; i < entries; ++i) {
+        if (integrity_timed_out(start)) {
+            error = "integrity inspection timed out";
+            return false;
+        }
+        if (cursor + 46 > cd.size() || le32(cd.data() + cursor) != 0x02014b50u) {
+            zip.reason = "malformed zip";
+            return true;
+        }
+        ZipEntry entry;
+        entry.flags = le16(cd.data() + cursor + 8);
+        entry.method = le16(cd.data() + cursor + 10);
+        entry.crc = le32(cd.data() + cursor + 16);
+        entry.compressed = le32(cd.data() + cursor + 20);
+        entry.uncompressed = le32(cd.data() + cursor + 24);
+        const std::uint16_t nlen = le16(cd.data() + cursor + 28);
+        const std::uint16_t xlen = le16(cd.data() + cursor + 30);
+        const std::uint16_t clen = le16(cd.data() + cursor + 32);
+        entry.local_offset = le32(cd.data() + cursor + 42);
+        if (cursor + 46 + nlen + xlen + clen > cd.size()) {
+            zip.reason = "truncated zip";
+            return true;
+        }
+        entry.name.assign(reinterpret_cast<const char*>(cd.data() + cursor + 46), nlen);
+        cursor += 46u + nlen + xlen + clen;
+        if (zip_name_unsafe(entry.name)) zip.unsafe = true;
+        const auto key = zip_name_key(entry.name);
+        if (!names.insert(key).second) zip.duplicate = true;
+        if ((entry.flags & 1u) != 0) zip.encrypted = true;
+        if (entry.method != 0 && entry.method != 8) zip.unsupported_method = true;
+        if (entry.uncompressed == 0xffffffffu || entry.compressed == 0xffffffffu) {
+            zip.reason = "zip64 unsupported";
+            return true;
+        }
+        if (entry.uncompressed > kIntegrityMaxUncomp) zip.bomb = true;
+        if (entry.compressed > 0 && entry.uncompressed / entry.compressed > kIntegrityBombRatio &&
+            entry.uncompressed > 1024u * 1024u) {
+            zip.bomb = true;
+        }
+        if (total_uncomp > kIntegrityMaxTotalUncomp - (std::min)(entry.uncompressed, kIntegrityMaxTotalUncomp)) {
+            zip.bomb = true;
+        }
+        total_uncomp += entry.uncompressed;
+        if (static_cast<std::uint64_t>(entry.local_offset) + 30 > size) {
+            zip.reason = "truncated zip";
+            return true;
+        }
+        std::vector<std::uint8_t> local;
+        if (!read_bytes_at(path, entry.local_offset, 30, local, error) || le32(local.data()) != 0x04034b50u) {
+            zip.reason = "malformed zip";
+            return true;
+        }
+        const std::uint16_t local_nlen = le16(local.data() + 26);
+        const std::uint16_t local_xlen = le16(local.data() + 28);
+        if (static_cast<std::uint64_t>(entry.local_offset) + 30 + local_nlen + local_xlen + entry.compressed > size) {
+            zip.reason = "truncated zip";
+            return true;
+        }
+        zip.entries.push_back(std::move(entry));
+    }
+    if (zip.unsafe) {
+        zip.state = "UNSUPPORTED";
+        zip.reason = "unsafe archive path";
+        return true;
+    }
+    if (zip.duplicate) {
+        zip.state = "UNSUPPORTED";
+        zip.reason = "duplicate archive path";
+        return true;
+    }
+    if (zip.encrypted) {
+        zip.state = "UNSUPPORTED";
+        zip.reason = "encrypted zip entry";
+        return true;
+    }
+    if (zip.unsupported_method) {
+        zip.state = "UNSUPPORTED";
+        zip.reason = "unsupported zip compression";
+        return true;
+    }
+    if (zip.bomb) {
+        zip.state = "UNSUPPORTED";
+        zip.reason = "oversized or suspicious archive declaration";
+        return true;
+    }
+    zip.state = "VERIFIED";
+    zip.reason = "zip structure accepted";
+    return true;
+}
+
+struct BitReader {
+    const std::uint8_t* data = nullptr;
+    std::size_t size = 0;
+    std::size_t index = 0;
+    std::uint32_t bits = 0;
+    int count = 0;
+
+    bool take(int n, std::uint32_t& out) {
+        while (count < n) {
+            if (index >= size) return false;
+            bits |= static_cast<std::uint32_t>(data[index++]) << count;
+            count += 8;
+        }
+        out = bits & ((1u << n) - 1u);
+        bits >>= n;
+        count -= n;
+        return true;
+    }
+};
+
+struct Huff {
+    std::uint16_t count[16]{};
+    std::uint16_t symbol[288]{};
+};
+
+bool huff_build(Huff& table, const std::uint8_t* lengths, int n) {
+    table = Huff{};
+    std::uint16_t offs[16]{};
+    for (int i = 0; i < n; ++i) {
+        if (lengths[i] > 15) return false;
+        table.count[lengths[i]]++;
+    }
+    if (table.count[0] == n) return true;
+    int left = 1;
+    for (int i = 1; i <= 15; ++i) {
+        left <<= 1;
+        left -= table.count[i];
+        if (left < 0) return false;
+    }
+    for (int i = 1; i < 15; ++i) offs[i + 1] = static_cast<std::uint16_t>(offs[i] + table.count[i]);
+    for (int i = 0; i < n; ++i) {
+        if (lengths[i]) table.symbol[offs[lengths[i]]++] = static_cast<std::uint16_t>(i);
+    }
+    return true;
+}
+
+bool huff_decode(BitReader& br, const Huff& table, int& symbol) {
+    int code = 0;
+    int first = 0;
+    int index = 0;
+    for (int len = 1; len <= 15; ++len) {
+        std::uint32_t bit = 0;
+        if (!br.take(1, bit)) return false;
+        code |= static_cast<int>(bit);
+        const int count = table.count[len];
+        if (code - first < count) {
+            symbol = table.symbol[index + (code - first)];
+            return true;
+        }
+        index += count;
+        first = (first + count) << 1;
+        code <<= 1;
+    }
+    return false;
+}
+
+bool inflate_raw(const std::vector<std::uint8_t>& in, std::uint32_t expected, std::vector<std::uint8_t>& out) {
+    if (expected > kIntegrityMaxText) return false;
+    BitReader br;
+    br.data = in.data();
+    br.size = in.size();
+    out.clear();
+    out.reserve(expected);
+    static const int len_base[29] = {3,  4,  5,  6,  7,  8,  9,  10, 11,  13,  15,  17,  19,  23, 27,
+                                     31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+    static const int len_extra[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+    static const int dist_base[30] = {1,    2,    3,    4,    5,    7,    9,    13,    17,    25,
+                                      33,   49,   65,   97,   129,  193,  257,  385,   513,   769,
+                                      1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+    static const int dist_extra[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+    for (;;) {
+        std::uint32_t last = 0;
+        std::uint32_t type = 0;
+        if (!br.take(1, last) || !br.take(2, type)) return false;
+        if (type == 0) {
+            br.bits = 0;
+            br.count = 0;
+            if (br.index + 4 > br.size) return false;
+            const std::uint16_t len = le16(br.data + br.index);
+            const std::uint16_t nlen = le16(br.data + br.index + 2);
+            br.index += 4;
+            if (static_cast<std::uint16_t>(~len) != nlen || br.index + len > br.size) return false;
+            if (out.size() + len > expected) return false;
+            out.insert(out.end(), br.data + br.index, br.data + br.index + len);
+            br.index += len;
+        } else if (type == 1 || type == 2) {
+            Huff lit;
+            Huff dist;
+            if (type == 1) {
+                std::uint8_t lengths[288];
+                for (int i = 0; i <= 143; ++i) lengths[i] = 8;
+                for (int i = 144; i <= 255; ++i) lengths[i] = 9;
+                for (int i = 256; i <= 279; ++i) lengths[i] = 7;
+                for (int i = 280; i <= 287; ++i) lengths[i] = 8;
+                std::uint8_t dlens[30];
+                for (int i = 0; i < 30; ++i) dlens[i] = 5;
+                if (!huff_build(lit, lengths, 288) || !huff_build(dist, dlens, 30)) return false;
+            } else {
+                std::uint32_t hlit = 0, hdist = 0, hclen = 0;
+                if (!br.take(5, hlit) || !br.take(5, hdist) || !br.take(4, hclen)) return false;
+                hlit += 257;
+                hdist += 1;
+                hclen += 4;
+                static const int order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+                std::uint8_t clen[19]{};
+                for (std::uint32_t i = 0; i < hclen; ++i) {
+                    std::uint32_t v = 0;
+                    if (!br.take(3, v)) return false;
+                    clen[order[i]] = static_cast<std::uint8_t>(v);
+                }
+                Huff cl;
+                if (!huff_build(cl, clen, 19)) return false;
+                std::uint8_t lengths[318]{};
+                std::uint32_t filled = 0;
+                while (filled < hlit + hdist) {
+                    int sym = 0;
+                    if (!huff_decode(br, cl, sym)) return false;
+                    if (sym < 16) {
+                        lengths[filled++] = static_cast<std::uint8_t>(sym);
+                    } else if (sym == 16) {
+                        if (filled == 0) return false;
+                        std::uint32_t rep = 0;
+                        if (!br.take(2, rep)) return false;
+                        rep += 3;
+                        while (rep-- && filled < hlit + hdist) {
+                            lengths[filled] = lengths[filled - 1];
+                            ++filled;
+                        }
+                    } else if (sym == 17) {
+                        std::uint32_t rep = 0;
+                        if (!br.take(3, rep)) return false;
+                        rep += 3;
+                        while (rep-- && filled < hlit + hdist) lengths[filled++] = 0;
+                    } else if (sym == 18) {
+                        std::uint32_t rep = 0;
+                        if (!br.take(7, rep)) return false;
+                        rep += 11;
+                        while (rep-- && filled < hlit + hdist) lengths[filled++] = 0;
+                    } else {
+                        return false;
+                    }
+                }
+                if (!huff_build(lit, lengths, static_cast<int>(hlit)) ||
+                    !huff_build(dist, lengths + hlit, static_cast<int>(hdist))) {
+                    return false;
+                }
+            }
+            for (;;) {
+                int sym = 0;
+                if (!huff_decode(br, lit, sym)) return false;
+                if (sym < 256) {
+                    if (out.size() >= expected) return false;
+                    out.push_back(static_cast<std::uint8_t>(sym));
+                } else if (sym == 256) {
+                    break;
+                } else {
+                    sym -= 257;
+                    if (sym < 0 || sym >= 29) return false;
+                    std::uint32_t extra = 0;
+                    if (len_extra[sym] && !br.take(len_extra[sym], extra)) return false;
+                    const int length = len_base[sym] + static_cast<int>(extra);
+                    int dsym = 0;
+                    if (!huff_decode(br, dist, dsym) || dsym < 0 || dsym >= 30) return false;
+                    extra = 0;
+                    if (dist_extra[dsym] && !br.take(dist_extra[dsym], extra)) return false;
+                    const int distance = dist_base[dsym] + static_cast<int>(extra);
+                    if (distance <= 0 || static_cast<std::size_t>(distance) > out.size()) return false;
+                    if (out.size() + static_cast<std::size_t>(length) > expected) return false;
+                    for (int i = 0; i < length; ++i) out.push_back(out[out.size() - static_cast<std::size_t>(distance)]);
+                }
+            }
+        } else {
+            return false;
+        }
+        if (last) break;
+    }
+    return out.size() == expected;
+}
+
+bool read_zip_text_entry(const fs::path& path, const ZipEntry& entry, std::string& text, std::string& error) {
+    if ((entry.method != 0 && entry.method != 8) || entry.uncompressed > kIntegrityMaxText) return false;
+    std::vector<std::uint8_t> local;
+    if (!read_bytes_at(path, entry.local_offset, 30, local, error)) return false;
+    const std::uint16_t nlen = le16(local.data() + 26);
+    const std::uint16_t xlen = le16(local.data() + 28);
+    std::vector<std::uint8_t> data;
+    if (!read_bytes_at(path, entry.local_offset + 30u + nlen + xlen, entry.compressed, data, error)) return false;
+    std::vector<std::uint8_t> plain;
+    if (entry.method == 0) {
+        if (entry.compressed != entry.uncompressed) return false;
+        plain = std::move(data);
+    } else if (!inflate_raw(data, entry.uncompressed, plain)) {
+        return false;
+    }
+    text.assign(reinterpret_cast<const char*>(plain.data()), plain.size());
+    return !looks_binary(text);
+}
+
+void collect_identities(const std::string& text, std::set<std::string>& commits, std::set<std::string>& trees) {
+    const std::string folded = folded_text(text);
+    auto take_hex40 = [&](std::size_t pos, std::set<std::string>& dest) {
+        if (pos + 40 > text.size()) return;
+        std::string hex = fold_hex(text.substr(pos, 40));
+        bool ok = hex.size() == 40;
+        for (char c : hex) {
+            const bool digit = c >= '0' && c <= '9';
+            const bool letter = c >= 'a' && c <= 'f';
+            if (!digit && !letter) ok = false;
+        }
+        if (ok) dest.insert(hex);
+    };
+    for (const char* key : {"source_head=", "commit=", "head=", "tree="}) {
+        std::size_t pos = 0;
+        const std::string needle = key;
+        while ((pos = folded.find(needle, pos)) != std::string::npos) {
+            const auto value = pos + needle.size();
+            if (needle == "tree=") take_hex40(value, trees);
+            else take_hex40(value, commits);
+            pos = value;
+        }
+    }
+}
+
+fs::path sidecar_for(const fs::path& zip) {
+    const auto direct = fs::path(zip.string() + ".sha256");
+    std::error_code ec;
+    if (fs::is_regular_file(direct, ec)) return direct;
+    auto alt = zip;
+    alt.replace_extension(".sha256");
+    if (fs::is_regular_file(alt, ec)) return alt;
+    return {};
+}
+
+std::string integrity_rank(const std::string& state) {
+    if (state == "UNSUPPORTED") return "4";
+    if (state == "MISMATCH") return "3";
+    if (state == "INCOMPLETE") return "2";
+    return "1";
+}
+
+std::string worse_state(const std::string& a, const std::string& b) {
+    return integrity_rank(a) >= integrity_rank(b) ? a : b;
+}
+
+ExtensionResponse integrity_result(const std::string& id, const std::string& state, const std::string& reason,
+                                   const std::string& payload) {
+    ExtensionResponse response;
+    response.id = id;
+    response.payload = payload;
+    response.detail = reason;
+    if (state == "VERIFIED") {
+        response.ok = true;
+        response.status = "ok";
+        response.exit_code = 0;
+    } else if (state == "INCOMPLETE") {
+        response.status = "held";
+        response.exit_code = 2;
+    } else {
+        response.status = "error";
+        response.exit_code = 1;
+    }
+    return response;
+}
+
+bool verify_one_package(const fs::path& root, const fs::path& zip, const std::string& op, std::ostringstream& payload,
+                        std::string& state, std::string& reason, bool& truncated, std::string& error,
+                        const std::chrono::steady_clock::time_point& start) {
+    const auto root_can = fs::weakly_canonical(root);
+    const auto rel = relative_display(root_can, zip);
+    std::string digest;
+    if (!stream_sha256_file(zip, kIntegrityMaxArchive, digest, error, start)) {
+        state = error.find("size") != std::string::npos ? "UNSUPPORTED" : "INCOMPLETE";
+        reason = error;
+        append_integrity_bounded(payload, "PACKAGE path=" + rel + " state=" + state + " reason=" + reason + "\n",
+                                 truncated);
+        return true;
+    }
+    append_integrity_bounded(payload, "HASH path=" + rel + " sha256=" + digest + "\n", truncated);
+
+    std::string checksum_state = "INCOMPLETE";
+    std::string checksum_reason = "missing checksum sidecar";
+    const auto sidecar = sidecar_for(zip);
+    if (!sidecar.empty()) {
+        std::string side_text;
+        bool side_trunc = false;
+        std::error_code ec;
+        const auto side_size = fs::file_size(sidecar, ec);
+        if (ec || side_size > kIntegrityMaxSidecar) {
+            checksum_state = "UNSUPPORTED";
+            checksum_reason = "checksum sidecar exceeds size limit";
+        } else if (!read_evidence_file(sidecar, side_text, side_trunc, error)) {
+            checksum_state = "INCOMPLETE";
+            checksum_reason = "checksum sidecar unreadable";
+        } else {
+            std::string declared;
+            if (!parse_sidecar_digest(side_text, declared)) {
+                checksum_state = "UNSUPPORTED";
+                checksum_reason = "incorrect checksum sidecar";
+            } else if (declared != digest) {
+                checksum_state = "MISMATCH";
+                checksum_reason = "checksum mismatch";
+            } else {
+                checksum_state = "VERIFIED";
+                checksum_reason = "checksum matches archive bytes";
+            }
+            append_integrity_bounded(payload,
+                                     "SIDECAR path=" + relative_display(root_can, sidecar) + " declared=" + declared +
+                                         " state=" + checksum_state + "\n",
+                                     truncated);
+        }
+    } else {
+        append_integrity_bounded(payload, "SIDECAR path=" + rel + ".sha256 state=INCOMPLETE reason=missing\n",
+                                 truncated);
+    }
+
+    ZipInspect zipinfo;
+    if (!inspect_zip(zip, zipinfo, error, start)) return false;
+    append_integrity_bounded(payload,
+                             "ZIP path=" + rel + " entries=" + std::to_string(zipinfo.entries.size()) +
+                                 " state=" + zipinfo.state + " reason=" + zipinfo.reason + "\n",
+                             truncated);
+    for (const auto& entry : zipinfo.entries) {
+        append_integrity_bounded(payload,
+                                 "ENTRY name=" + entry.name + " method=" + std::to_string(entry.method) +
+                                     " compressed=" + std::to_string(entry.compressed) +
+                                     " uncompressed=" + std::to_string(entry.uncompressed) + "\n",
+                                 truncated);
+    }
+
+    std::string receipt_state = "INCOMPLETE";
+    std::string receipt_reason = "missing receipt or manifest";
+    std::set<std::string> commits;
+    std::set<std::string> trees;
+    bool saw_receipt = false;
+    bool unread_receipt = false;
+    const fs::path parent = zip.parent_path();
+    const char* companions[] = {"receipt.md", "receipt.txt", "manifest.txt", "manifest.json", "manifest"};
+    for (const char* name : companions) {
+        const auto companion = parent / name;
+        std::error_code ec;
+        if (!fs::is_regular_file(companion, ec) || is_reparse_path(companion)) continue;
+        fs::path confined;
+        std::string confine_error;
+        if (!confine_path(root, companion, confined, confine_error)) continue;
+        std::string text;
+        bool file_trunc = false;
+        if (!read_evidence_file(confined, text, file_trunc, error) || looks_binary(text)) continue;
+        saw_receipt = true;
+        collect_identities(text, commits, trees);
+        append_integrity_bounded(payload, "RECEIPT path=" + relative_display(root_can, confined) + " source=disk\n",
+                                 truncated);
+    }
+    for (const auto& entry : zipinfo.entries) {
+        const auto key = zip_name_key(entry.name);
+        const bool named = key.find("manifest") != std::string::npos || key.find("receipt") != std::string::npos ||
+                           key.find("evidence-source") != std::string::npos;
+        if (!named) continue;
+        saw_receipt = true;
+        std::string text;
+        if (read_zip_text_entry(zip, entry, text, error)) {
+            collect_identities(text, commits, trees);
+            append_integrity_bounded(payload,
+                                     std::string("RECEIPT name=") + entry.name +
+                                         (entry.method == 0 ? " source=zip-stored\n" : " source=zip-deflate\n"),
+                                     truncated);
+        } else {
+            unread_receipt = true;
+            append_integrity_bounded(payload, "RECEIPT name=" + entry.name + " source=zip content=unread\n", truncated);
+        }
+    }
+    if (commits.size() > 1 || trees.size() > 1) {
+        receipt_state = "MISMATCH";
+        receipt_reason = "inconsistent receipt or manifest identities";
+    } else if (!commits.empty() || !trees.empty()) {
+        receipt_state = "VERIFIED";
+        receipt_reason = "receipt or manifest identities reported as unverified claims";
+    } else if (saw_receipt && unread_receipt) {
+        receipt_state = "INCOMPLETE";
+        receipt_reason = "receipt or manifest present but contents unread";
+    } else if (saw_receipt) {
+        receipt_state = "INCOMPLETE";
+        receipt_reason = "receipt or manifest present without claimed identities";
+    }
+    for (const auto& commit : commits) {
+        append_integrity_bounded(payload, "CLAIMED commit=" + commit + " verified=no\n", truncated);
+    }
+    for (const auto& tree : trees) {
+        append_integrity_bounded(payload, "CLAIMED tree=" + tree + " verified=no\n", truncated);
+    }
+    append_integrity_bounded(payload, "RECEIPT state=" + receipt_state + " reason=" + receipt_reason + "\n", truncated);
+
+    std::string package_state = checksum_state;
+    std::string package_reason = checksum_reason;
+    if (zipinfo.state != "VERIFIED") {
+        package_state = worse_state(package_state, zipinfo.state);
+        if (integrity_rank(zipinfo.state) >= integrity_rank(checksum_state)) package_reason = zipinfo.reason;
+    }
+    if (op == "receipt") {
+        package_state = receipt_state;
+        package_reason = receipt_reason;
+    } else if (op == "summary") {
+        package_state = worse_state(package_state, receipt_state);
+        if (integrity_rank(receipt_state) > integrity_rank(checksum_state) &&
+            integrity_rank(receipt_state) >= integrity_rank(zipinfo.state)) {
+            package_reason = receipt_reason;
+        }
+    }
+    append_integrity_bounded(payload,
+                             "PACKAGE path=" + rel + " state=" + package_state + " reason=" + package_reason +
+                                 " checksum=" + checksum_state + " zip=" + zipinfo.state + " receipt=" + receipt_state +
+                                 "\n",
+                             truncated);
+    state = worse_state(state, package_state);
+    if (integrity_rank(package_state) >= integrity_rank(state) || reason.empty()) reason = package_reason;
+    reason = package_reason;
+    return true;
+}
+
+ExtensionResponse evidence_integrity_invoke(const ExtensionRequest& request) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto root_it = request.args.find("root") != request.args.end() ? request.args.find("root")
+                                                                        : request.args.find("workspace");
+    if (root_it == request.args.end() || root_it->second.empty()) {
+        return files_error(request.id, "evidence_integrity requires root");
+    }
+    const fs::path root = root_it->second;
+    const auto path_it = request.args.find("path");
+    const fs::path requested = (path_it == request.args.end() || path_it->second.empty())
+                                   ? fs::path(".")
+                                   : fs::path(path_it->second);
+    fs::path canonical;
+    std::string error;
+    if (!confine_path(root, requested, canonical, error)) return files_error(request.id, error);
+
+    std::vector<fs::path> files;
+    bool truncated = false;
+    std::error_code ec;
+    if (fs::is_regular_file(fs::symlink_status(canonical, ec))) {
+        files.push_back(canonical);
+    } else if (!collect_integrity(root, canonical, files, error, truncated)) {
+        return files_error(request.id, error);
+    }
+    const auto root_can = fs::weakly_canonical(root);
+
+    if (request.op == "discover") {
+        std::ostringstream payload;
+        std::size_t packages = 0;
+        append_integrity_bounded(payload, "DISCOVER\n", truncated);
+        for (const auto& file : files) {
+            const auto rel = relative_display(root_can, file);
+            const std::string name = folded_name(file);
+            std::string kind = "companion";
+            if (name.size() >= 4 && name.substr(name.size() - 4) == ".zip") {
+                kind = "zip";
+                ++packages;
+            } else if (name.size() >= 7 && name.substr(name.size() - 7) == ".sha256") {
+                kind = "sidecar";
+            } else if (name.find("receipt") != std::string::npos) {
+                kind = "receipt";
+            } else if (name.find("manifest") != std::string::npos) {
+                kind = "manifest";
+            }
+            append_integrity_bounded(payload, "PACKAGE kind=" + kind + " path=" + rel + "\n", truncated);
+        }
+        if (packages == 0) {
+            ExtensionResponse held;
+            held.id = request.id;
+            held.status = "held";
+            held.detail = "no evidence packages";
+            held.payload = "STATE kind=INCOMPLETE reason=no evidence packages\nTRUNCATED no\n";
+            held.exit_code = 2;
+            return held;
+        }
+        append_integrity_bounded(payload, "STATE kind=complete packages=" + std::to_string(packages) + "\n", truncated);
+        append_integrity_bounded(payload, truncated ? "TRUNCATED yes\n" : "TRUNCATED no\n", truncated);
+        auto response = files_ok(request.id, payload.str());
+        if (truncated) response.detail = "completed with truncation";
+        return response;
+    }
+
+    if (request.op != "verify" && request.op != "receipt" && request.op != "summary") {
+        return files_error(request.id, "evidence_integrity unknown operation");
+    }
+
+    std::vector<fs::path> zips;
+    for (const auto& file : files) {
+        const std::string name = folded_name(file);
+        if (name.size() >= 4 && name.substr(name.size() - 4) == ".zip") zips.push_back(file);
+    }
+    if (zips.empty() && fs::is_regular_file(fs::symlink_status(canonical, ec))) zips.push_back(canonical);
+    if (zips.empty()) {
+        return integrity_result(request.id, "INCOMPLETE", "no evidence packages",
+                                "STATE kind=INCOMPLETE reason=no evidence packages\nTRUNCATED no\n");
+    }
+
+    std::ostringstream payload;
+    std::string state = "VERIFIED";
+    std::string reason = "checksum, zip structure and receipt consistent";
+    for (const auto& zip : zips) {
+        if (integrity_timed_out(start)) return files_error(request.id, "integrity inspection timed out");
+        if (!verify_one_package(root, zip, request.op, payload, state, reason, truncated, error, start)) {
+            return files_error(request.id, error);
+        }
+    }
+    append_integrity_bounded(payload, "STATE kind=" + state + " reason=" + reason + "\n", truncated);
+    append_integrity_bounded(payload,
+                             "NOTE matching SHA-256 proves byte consistency with that checksum, not authorship or "
+                             "remote publication\n",
+                             truncated);
+    append_integrity_bounded(payload, truncated ? "TRUNCATED yes\n" : "TRUNCATED no\n", truncated);
+    auto response = integrity_result(request.id, state, reason, payload.str());
+    if (truncated && response.ok) response.detail = "completed with truncation";
+    return response;
+}
+
 void ensure_builtins() {
     if (!handlers().empty()) return;
     Handler pdf;
@@ -1988,6 +2990,15 @@ void ensure_builtins() {
     evidence.available = [] { return true; };
     evidence.invoke = build_evidence_invoke;
     handlers().push_back(std::move(evidence));
+
+    Handler integrity;
+    integrity.descriptor.id = kEvidenceIntegrity;
+    integrity.descriptor.name = "Evidence integrity";
+    integrity.descriptor.description =
+        "Verify local evidence package bytes, checksums, ZIP structure and receipt identities without publishing.";
+    integrity.available = [] { return true; };
+    integrity.invoke = evidence_integrity_invoke;
+    handlers().push_back(std::move(integrity));
 }
 
 Handler* find_handler(const std::string& id) {
@@ -2032,7 +3043,8 @@ void print_help() {
         << "  nanshe_extension_adapter files-demo --state <dir> --workspace <dir>\n"
         << "  nanshe_extension_adapter context-demo --state <dir> --workspace <dir>\n"
         << "  nanshe_extension_adapter git-demo --state <dir> --workspace <dir>\n"
-        << "  nanshe_extension_adapter evidence-demo --state <dir> --workspace <dir>\n";
+        << "  nanshe_extension_adapter evidence-demo --state <dir> --workspace <dir>\n"
+        << "  nanshe_extension_adapter integrity-demo --state <dir> --workspace <dir>\n";
 }
 
 int cmd_demo(const std::string& state, const std::string& workspace) {
@@ -2629,6 +3641,242 @@ int cmd_evidence_demo(const std::string& state, const std::string& workspace) {
     return 0;
 }
 
+std::uint32_t demo_crc32(const std::string& data) {
+    std::uint32_t crc = 0xffffffffu;
+    for (unsigned char c : data) {
+        crc ^= c;
+        for (int i = 0; i < 8; ++i) crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+    }
+    return crc ^ 0xffffffffu;
+}
+
+void demo_put16(std::string& out, std::uint16_t value) {
+    out.push_back(static_cast<char>(value & 0xff));
+    out.push_back(static_cast<char>((value >> 8) & 0xff));
+}
+
+void demo_put32(std::string& out, std::uint32_t value) {
+    out.push_back(static_cast<char>(value & 0xff));
+    out.push_back(static_cast<char>((value >> 8) & 0xff));
+    out.push_back(static_cast<char>((value >> 16) & 0xff));
+    out.push_back(static_cast<char>((value >> 24) & 0xff));
+}
+
+struct DemoZipItem {
+    std::string name;
+    std::string data;
+    std::uint32_t declared_uncomp = 0;
+};
+
+bool write_demo_zip(const fs::path& path, const std::vector<DemoZipItem>& items) {
+    std::string local;
+    std::string central;
+    std::vector<std::uint32_t> offsets;
+    for (const auto& item : items) {
+        offsets.push_back(static_cast<std::uint32_t>(local.size()));
+        const auto crc = demo_crc32(item.data);
+        const auto uncomp = item.declared_uncomp ? item.declared_uncomp : static_cast<std::uint32_t>(item.data.size());
+        demo_put32(local, 0x04034b50u);
+        demo_put16(local, 20);
+        demo_put16(local, 0);
+        demo_put16(local, 0);
+        demo_put16(local, 0);
+        demo_put16(local, 0);
+        demo_put32(local, crc);
+        demo_put32(local, static_cast<std::uint32_t>(item.data.size()));
+        demo_put32(local, uncomp);
+        demo_put16(local, static_cast<std::uint16_t>(item.name.size()));
+        demo_put16(local, 0);
+        local += item.name;
+        local += item.data;
+        demo_put32(central, 0x02014b50u);
+        demo_put16(central, 20);
+        demo_put16(central, 20);
+        demo_put16(central, 0);
+        demo_put16(central, 0);
+        demo_put16(central, 0);
+        demo_put16(central, 0);
+        demo_put32(central, crc);
+        demo_put32(central, static_cast<std::uint32_t>(item.data.size()));
+        demo_put32(central, uncomp);
+        demo_put16(central, static_cast<std::uint16_t>(item.name.size()));
+        demo_put16(central, 0);
+        demo_put16(central, 0);
+        demo_put16(central, 0);
+        demo_put16(central, 0);
+        demo_put32(central, 0);
+        demo_put32(central, offsets.back());
+        central += item.name;
+    }
+    std::string eocd;
+    demo_put32(eocd, 0x06054b50u);
+    demo_put16(eocd, 0);
+    demo_put16(eocd, 0);
+    demo_put16(eocd, static_cast<std::uint16_t>(items.size()));
+    demo_put16(eocd, static_cast<std::uint16_t>(items.size()));
+    demo_put32(eocd, static_cast<std::uint32_t>(central.size()));
+    demo_put32(eocd, static_cast<std::uint32_t>(local.size()));
+    demo_put16(eocd, 0);
+    return write_text(path, local + central + eocd);
+}
+
+bool write_sidecar_for(const fs::path& zip) {
+    std::string hex;
+    std::string error;
+    if (!stream_sha256_file(zip, kIntegrityMaxArchive, hex, error, std::chrono::steady_clock::now())) return false;
+    return write_text(fs::path(zip.string() + ".sha256"), hex + "  " + zip.filename().string() + "\n");
+}
+
+int cmd_integrity_demo(const std::string& state, const std::string& workspace) {
+    std::cout << "DEMO begin Core-facing evidence_integrity workflow\n";
+    const fs::path root = workspace;
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "valid", ec);
+    fs::create_directories(root / "tampered", ec);
+    fs::create_directories(root / "missing", ec);
+    fs::create_directories(root / "wrong", ec);
+    fs::create_directories(root / "badzip", ec);
+    fs::create_directories(root / "unsafe", ec);
+    fs::create_directories(root / "dup", ec);
+    fs::create_directories(root / "bomb", ec);
+    fs::create_directories(root / "noreceipt", ec);
+    fs::create_directories(root / "conflict", ec);
+
+    const std::string manifest = "source_head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+    const std::string receipt = "commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+    if (!write_demo_zip(root / "valid" / "pkg.zip", {{"manifest.txt", manifest, 0}, {"notes.txt", "willow\n", 0}}) ||
+        !write_sidecar_for(root / "valid" / "pkg.zip") ||
+        !write_text(root / "valid" / "receipt.md", receipt) ||
+        !write_demo_zip(root / "tampered" / "pkg.zip", {{"manifest.txt", manifest, 0}}) ||
+        !write_sidecar_for(root / "tampered" / "pkg.zip") ||
+        !write_demo_zip(root / "missing" / "pkg.zip", {{"notes.txt", "willow\n", 0}}) ||
+        !write_demo_zip(root / "wrong" / "pkg.zip", {{"notes.txt", "willow\n", 0}}) ||
+        !write_text(root / "wrong" / "pkg.zip.sha256", "not-a-digest\n") ||
+        !write_text(root / "badzip" / "pkg.zip", "this is not a zip archive") ||
+        !write_sidecar_for(root / "badzip" / "pkg.zip") ||
+        !write_demo_zip(root / "unsafe" / "pkg.zip", {{"../escape.txt", "nope\n", 0}}) ||
+        !write_sidecar_for(root / "unsafe" / "pkg.zip") ||
+        !write_demo_zip(root / "dup" / "pkg.zip", {{"same.txt", "one\n", 0}, {"same.txt", "two\n", 0}}) ||
+        !write_sidecar_for(root / "dup" / "pkg.zip") ||
+        !write_demo_zip(root / "bomb" / "pkg.zip", {{"huge.txt", "tiny\n", 20u * 1024u * 1024u}}) ||
+        !write_sidecar_for(root / "bomb" / "pkg.zip") ||
+        !write_demo_zip(root / "noreceipt" / "pkg.zip", {{"notes.txt", "willow\n", 0}}) ||
+        !write_sidecar_for(root / "noreceipt" / "pkg.zip") ||
+        !write_demo_zip(root / "conflict" / "pkg.zip", {{"manifest.txt", manifest, 0}}) ||
+        !write_sidecar_for(root / "conflict" / "pkg.zip") ||
+        !write_text(root / "conflict" / "receipt.md", "commit=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n")) {
+        std::cout << "ERROR demo integrity fixtures unwritable\n";
+        return 1;
+    }
+    {
+        std::ifstream in(root / "valid" / "pkg.zip", std::ios::binary);
+        std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (bytes.size() < 12 || !write_text(root / "badzip" / "trunc.zip", bytes.substr(0, bytes.size() / 2)) ||
+            !write_sidecar_for(root / "badzip" / "trunc.zip")) {
+            std::cout << "ERROR truncated fixture unwritable\n";
+            return 1;
+        }
+    }
+    {
+        std::fstream tamper(root / "tampered" / "pkg.zip", std::ios::binary | std::ios::in | std::ios::out);
+        tamper.seekp(12);
+        tamper.put('Z');
+    }
+
+    const auto marker = root / "valid" / "pkg.zip";
+    const auto size_before = fs::file_size(marker, ec);
+    const auto time_before = fs::last_write_time(marker, ec);
+
+    ExtensionRequest discover;
+    discover.id = kEvidenceIntegrity;
+    discover.op = "discover";
+    discover.state_dir = state;
+    discover.args["root"] = workspace;
+    auto found = invoke_extension(discover);
+    std::cout << render_response(found);
+    if (!found.ok || found.payload.find("kind=zip") == std::string::npos ||
+        found.payload.find("valid/pkg.zip") == std::string::npos) {
+        return 1;
+    }
+
+    auto invoke_pkg = [&](const char* op, const char* path) {
+        ExtensionRequest request;
+        request.id = kEvidenceIntegrity;
+        request.op = op;
+        request.state_dir = state;
+        request.args["root"] = workspace;
+        request.args["path"] = path;
+        auto response = invoke_extension(request);
+        std::cout << render_response(response);
+        return response;
+    };
+
+    auto valid = invoke_pkg("verify", "valid/pkg.zip");
+    if (!valid.ok || valid.payload.find("STATE kind=VERIFIED") == std::string::npos ||
+        valid.payload.find("CLAIMED commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == std::string::npos) {
+        return 1;
+    }
+    auto valid_receipt = invoke_pkg("receipt", "valid/pkg.zip");
+    if (!valid_receipt.ok || valid_receipt.payload.find("CLAIMED commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") ==
+                                 std::string::npos) {
+        return 1;
+    }
+    auto tampered = invoke_pkg("verify", "tampered/pkg.zip");
+    if (tampered.ok || tampered.payload.find("STATE kind=MISMATCH") == std::string::npos) return 1;
+    auto missing = invoke_pkg("verify", "missing/pkg.zip");
+    if (missing.ok || missing.payload.find("STATE kind=INCOMPLETE") == std::string::npos) return 1;
+    auto wrong = invoke_pkg("verify", "wrong/pkg.zip");
+    if (wrong.ok || wrong.payload.find("incorrect checksum") == std::string::npos) return 1;
+    auto malformed = invoke_pkg("verify", "badzip/pkg.zip");
+    if (malformed.ok || malformed.payload.find("STATE kind=UNSUPPORTED") == std::string::npos) return 1;
+    auto truncated_zip = invoke_pkg("verify", "badzip/trunc.zip");
+    if (truncated_zip.ok || truncated_zip.payload.find("STATE kind=UNSUPPORTED") == std::string::npos) return 1;
+    auto unsafe = invoke_pkg("verify", "unsafe/pkg.zip");
+    if (unsafe.ok || unsafe.payload.find("unsafe archive path") == std::string::npos) return 1;
+    auto dup = invoke_pkg("verify", "dup/pkg.zip");
+    if (dup.ok || dup.payload.find("duplicate archive path") == std::string::npos) return 1;
+    auto bomb = invoke_pkg("verify", "bomb/pkg.zip");
+    if (bomb.ok || bomb.payload.find("oversized or suspicious") == std::string::npos) return 1;
+    auto noreceipt = invoke_pkg("receipt", "noreceipt/pkg.zip");
+    if (noreceipt.ok || noreceipt.payload.find("STATE kind=INCOMPLETE") == std::string::npos) return 1;
+    auto conflict = invoke_pkg("summary", "conflict/pkg.zip");
+    if (conflict.ok || conflict.payload.find("STATE kind=MISMATCH") == std::string::npos) return 1;
+
+    ExtensionRequest escape;
+    escape.id = kEvidenceIntegrity;
+    escape.op = "discover";
+    escape.state_dir = state;
+    escape.args["root"] = workspace;
+    escape.args["path"] = "../outside";
+    auto rejected = invoke_extension(escape);
+    std::cout << render_response(rejected);
+    if (rejected.ok || rejected.detail.find("outside") == std::string::npos) return 1;
+
+    auto disabled = set_extension_enabled(state, kEvidenceIntegrity, false);
+    std::cout << render_response(disabled);
+    if (!disabled.ok) return 1;
+    auto refused = invoke_extension(discover);
+    std::cout << render_response(refused);
+    if (refused.ok || refused.status != "refused") return 1;
+    auto enabled = set_extension_enabled(state, kEvidenceIntegrity, true);
+    std::cout << render_response(enabled);
+    if (!enabled.ok) return 1;
+    auto again = invoke_extension(discover);
+    std::cout << render_response(again);
+    if (!again.ok) return 1;
+
+    const auto size_after = fs::file_size(marker, ec);
+    const auto time_after = fs::last_write_time(marker, ec);
+    const bool mutated = size_before != size_after || time_before != time_after;
+    std::cout << "MUTATION " << (mutated ? "yes" : "no") << "\n";
+    if (mutated) return 1;
+    std::cout << status_text(state);
+    std::cout << "DEMO complete Core-facing evidence_integrity discover, verify, receipt and refuse\n";
+    std::cout << "BOUNDARY inference model not loaded\n";
+    return 0;
+}
+
 } // namespace
 
 bool register_extension(const ExtensionRecord& descriptor, AvailabilityFn available, InvokeFn invoke) {
@@ -2636,7 +3884,7 @@ bool register_extension(const ExtensionRecord& descriptor, AvailabilityFn availa
     ensure_builtins();
     if (descriptor.id == kPdfWorkspace || descriptor.id == kLocalNotes || descriptor.id == kLocalFiles ||
         descriptor.id == kProjectContext || descriptor.id == kGitWorkspace ||
-        descriptor.id == kBuildEvidence) {
+        descriptor.id == kBuildEvidence || descriptor.id == kEvidenceIntegrity) {
         return false;
     }
     for (auto& handler : handlers()) {
@@ -2818,6 +4066,14 @@ int run_extension_adapter(int argc, char** argv) {
             return 1;
         }
         return cmd_evidence_demo(state, workspace);
+    }
+    if (cmd == "integrity-demo") {
+        const char* workspace = arg_value(argc, argv, "--workspace");
+        if (!state || !workspace) {
+            print_help();
+            return 1;
+        }
+        return cmd_integrity_demo(state, workspace);
     }
     if (!state) {
         print_help();
