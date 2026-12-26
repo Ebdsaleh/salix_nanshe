@@ -5,6 +5,10 @@ namespace interop {
 enum class Mode : unsigned { Chat, SearchAndOpenFirst, OpenPage };
 struct Turn {
     std::function<void(const std::string &)> researchStatus;
+    std::function<void(const std::string &)> diagnostic;
+    void report(const std::string &row) const {
+        if (diagnostic) diagnostic(row);
+    }
     unsigned permissions = 0;
     std::string extensionDir;
     std::function<void(std::string_view)> preview;

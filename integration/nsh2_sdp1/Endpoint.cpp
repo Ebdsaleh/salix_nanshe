@@ -197,6 +197,7 @@ void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, 
     put(session, selfPid(), 4);
     put(session, 0, 4);
     const Id id = correlate(session, conversation, static_cast<unsigned>(turn.mode));
+    turn.correlation = id;
     link.write(Caps, 1, 0, hello.payload, d.hello);
     link.write(Session, 1, 1, session, d.hello);
     const bool supplied = history.supplied();
@@ -246,7 +247,6 @@ void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, 
     opts.client_max_body_bytes = limits.body;
     if (turn.mode != Mode::Chat)
         opts.intent = core::TaskIntent::Research;
-    turn.correlation = id;
     const auto t = worker->submit(user, opts);
     require(t.id && t.instance == worker->instance() && t.result.valid());
     std::optional<Monitor> monitor;
@@ -383,8 +383,21 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
         if (command == Bytes{'Q'})
             break;
         require(turn.reservation.valid() && (command == Bytes{'N'} ||
-                (command.size() == 2 && command[0] == 'N' && command[1] >= 16 && command[1] < 32)));
-        turn.permissions = command.size() == 2 ? command[1] : 0;
+                (command.size() == 2 && command[0] == 'N' && command[1] >= 16 && command[1] < 64 &&
+                 (command[1] == 32 || (command[1] & 16)))));
+        turn.permissions = command.size() == 2 ? command[1] & 31u : 0;
+        unsigned sequence = 0;
+        std::string summary;
+        if (command.size() == 2 && (command[1] & 32)) {
+            turn.diagnostic = [&](const std::string &row) {
+                const auto line = std::to_string(++sequence) + " " + row;
+                if (sequence > 40 || summary.size() + line.size() + 1 > 4096) return;
+                summary += line + "\n";
+                auto data = packet(turn.correlation, line);
+                data.insert(data.begin(), 'U');
+                control.notify(data, true);
+            };
+        }
 #ifdef _WIN32
         (void)fd;
         const auto name = win::token();
@@ -413,6 +426,12 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
         channel.bootstrap();
         serve(channel, worker, history, turn, key, true);
         turn.preview = {};
+        if (turn.diagnostic && turn.correlation) {
+            const auto usage = observe(now());
+            turn.report("end " + std::to_string(usage.rss.value_or(0)) + " " +
+                        std::to_string(usage.peak.value_or(0)));
+        }
+        turn.diagnostic = {};
         turn.researchStatus = {};
         const auto current = worker->model_residency();
         require(current.loaded && current.model == loaded.model && current.load_serial == loaded.load_serial &&
@@ -420,6 +439,11 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
         Bytes done{'D'};
         put(done, current.load_serial, 8);
         put(done, current.unload_count, 8);
+        // Final replay replaces provisional observations even on a busy preview channel.
+        if (!summary.empty()) {
+            const auto snapshot = packet(turn.correlation, summary);
+            done.insert(done.end(), snapshot.begin(), snapshot.end());
+        }
         control.notify(done);
 #ifdef _WIN32
         require(control.record(now() + 5000) == Bytes{'R'});

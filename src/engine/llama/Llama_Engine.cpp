@@ -515,9 +515,11 @@ Llama_Engine::PreparedTurn Llama_Engine::prepare_formatted(const std::string& in
                                           train > 0 ? static_cast<std::uint32_t>(train) : 0u);
     if (!plan.admitted) {
         const bool context = plan.failure == InferenceFailureCode::ContextLimit;
-        return record(refused_turn(context ? "Error: Prompt leaves insufficient context." : "Error: Formatted prompt is too large.",
+        auto denied = refused_turn(context ? "Error: Prompt leaves insufficient context." : "Error: Formatted prompt is too large.",
                                    plan.failure == InferenceFailureCode::None ? InferenceFailureCode::InvalidInput : plan.failure,
-                                   plan.diagnostic, request.intent, backend));
+                                   plan.diagnostic, request.intent, backend);
+        denied.result.counters.refused_input = static_cast<std::uint32_t>(count);
+        return record(std::move(denied));
     }
     prepared.admitted = true;
     prepared.tokens = std::move(tokens);
@@ -540,7 +542,11 @@ EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnReq
     pimpl->generated_tokens = 0;
     pimpl->generation_seconds = 0.0;
     const BackendKind backend = backend_kind();
+    std::uint32_t evaluated = 0;
+    bool uncertain = false;
     auto record = [&](EngineTurn t) {
+        t.result.counters.evaluated_input = evaluated;
+        t.result.counters.uncertain_batch = uncertain;
         t.result.timings.total_ms = clock.now_ms() - started;
         pimpl->last_result = t.result;
         pimpl->has_last_result = true;
@@ -627,6 +633,8 @@ EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnReq
             }
             batch.value.n_tokens = static_cast<int32_t>(take);
             const int32_t decoded = llama_decode(pimpl->context, batch.value);
+            if (decoded == 0) evaluated += static_cast<std::uint32_t>(take);
+            else uncertain = true;
             if (auto reason = stop(); reason != StopReason::None) return interrupted(reason);
             if (decoded != 0) {
                 return failed("Error: Cannot decode prompt.");

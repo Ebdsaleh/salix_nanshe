@@ -77,6 +77,13 @@ def demo(root):
                 if progress["status"] == "reading":
                     break
             check(progress["status"] == "reading" and progress["ticket"] == ids[0])
+            c.send("status")
+            active = c.next("status")["accounting"]
+            check(active["operation"] == "research" and active["active_request"] == 12)
+            c.send("diag", turn=12)
+            detail = c.next("diag")["accounting"]
+            check(detail["result"] == "active" and not detail["complete"] and not detail["tokens"]["calls"])
+            print("PASS active research status and zero model calls", flush=True)
             c.send("cancel", request=12, ticket=ids[0])
             stopped, _ = c.finish(12, ids, "cancelled")
             check(stopped["cancel_acks"] and stopped["pin"] == final["pin"] and "cancelled" in c.research)

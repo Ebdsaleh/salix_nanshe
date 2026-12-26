@@ -95,15 +95,6 @@ class Connection(Session):
 
     permissions = 0
 
-    def command(self, op):
-        if op != b"N" or not self.permissions:
-            return super().command(op)
-        record = op + bytes([self.permissions])
-        if self.port:
-            self.port.io(b"M", data=record)
-        else:
-            check(self.control.send(record) == len(record))
-
     def negotiated(self, request):
         self.client.phase = "admission"
         self.client.cid = str(request.cid)
@@ -199,6 +190,7 @@ class Bridge:
         self.exit_error = False
         self.closing = False
         self.remaining = self.last = self.seq = 0
+        self.book = None
         self.capabilities = None
         self.deadline = 0
 
@@ -211,6 +203,7 @@ class Bridge:
 
     def status(self, event="status"):
         self.send(event, capabilities=self.capabilities, key=self.args.key,
+                  accounting=self.book.status(bool(self.conn)) if self.book else None,
                   pid=self.conn.proc.pid if self.conn else None,
                   remaining=self.remaining, last=self.last, pin=self.args.pin)
 
@@ -218,7 +211,9 @@ class Bridge:
         self.phase = "connecting"
         self.send("connecting")
         self.capabilities = discover(self.args.endpoint, self.args.profile)
+        self.book = None
         self.conn = Connection(self)
+        self.book = self.conn.book
         check(self.conn.notice(125) == b"\0")
         self.remaining = len(self.conn.channels)
         self.phase = "ready"
@@ -226,6 +221,8 @@ class Bridge:
         self.status("ready")
 
     def disconnect(self, reason, graceful=False):
+        if self.book:
+            self.book.finish("disconnected")
         old, self.conn = self.conn, None
         code = None
         uncertain = self.phase == "readback"
@@ -273,12 +270,17 @@ class Bridge:
         if msg.get("session") != self.epoch:
             return self.reject("session")
         op = msg.get("op")
-        required = {"status": set(), "close": set(), "recover": set(),
+        required = {"diag": {"turn"}, "status": set(), "close": set(), "recover": set(),
                     "submit": {"request", "text"}, "cancel": {"request", "ticket"}}
         if op == "submit" and "settings" in msg:
             required["submit"].add("settings")
         if type(op) is not str or op not in required or set(msg) != required[op] | {"op", "session"}:
             return self.reject("schema")
+        if op == "diag":
+            key = msg["turn"]
+            if type(key) is not int or not self.book or key not in self.book.turns:
+                return self.reject("unknown_turn")
+            return self.send("diag", accounting=self.book.detail(key))
         if op == "status":
             return self.status()
         if op == "close":

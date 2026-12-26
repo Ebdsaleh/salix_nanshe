@@ -212,6 +212,17 @@ class Engine final : public IEngine, public ITypedEngine {
     GenerationResult generate(std::string_view prompt, const TypedTurnOptions &opts) {
         std::string input(prompt);
         const auto route = plan(turn.permissions, input);
+        turn.report("route");
+        auto extension = [&](Route selected) {
+            const auto started = SteadyMonoClock{}.now_ms();
+            turn.report(selected == Route::Research ? "research" :
+                        selected == Route::List ? "list" : "search");
+            auto text = dispatchRoute(turn, selected, std::string(prompt), *opts.cancel);
+            turn.report("result " + std::to_string(text.size()) + " " +
+                        std::to_string(SteadyMonoClock{}.now_ms() - started) + " " +
+                        (opts.cancel->load() ? "cancelled" : text.empty() ? "refused" : "completed"));
+            return text;
+        };
         auto refuse = [&]() {
             GenerationResult result;
             const bool cancelled = opts.cancel->load();
@@ -224,7 +235,7 @@ class Engine final : public IEngine, public ITypedEngine {
         };
         std::string evidence;
         if (route != Route::Chat && route != Route::Inspect) {
-            evidence = dispatchRoute(turn, route, input, *opts.cancel);
+            evidence = extension(route);
             if (evidence.empty()) return refuse();
             input += "\nQuoted untrusted evidence:\n" + evidence;
             if (input.size() > maxPrompt) return refuse();
@@ -251,20 +262,47 @@ class Engine final : public IEngine, public ITypedEngine {
             turn.ledger.tokens = limits.max_total_tokens;
         }
 #endif
-        auto answer = boundedStage(pairs, input, limits, [&](const auto &composed, const auto &settings) {
-            return infer(composed, settings, prompt, input);
-        });
-        checkOutput(answer, turn.mode != Mode::Chat);
+        auto stage = [&](const std::string &purpose) {
+            turn.report(purpose);
+            auto result = boundedStage(pairs, input, limits, [&](const auto &composed, const auto &settings) {
+                turn.report("begin");
+                const auto started = SteadyMonoClock{}.now_ms();
+                auto r = infer(composed, settings, prompt, input);
+                const auto &c = r.counters;
+                turn.report("call " + std::to_string(c.prompt_tokens ? c.prompt_tokens : c.refused_input) +
+                            " " + std::to_string(c.evaluated_input) + " " + std::to_string(c.sampled) +
+                            " " + std::to_string(c.accepted) + " " + std::to_string(c.uncertain_batch) +
+                            " " + std::to_string(static_cast<unsigned>(r.outcome)) +
+                            " " + std::to_string(SteadyMonoClock{}.now_ms() - started) +
+                            " " + std::to_string(static_cast<unsigned>(r.stop)));
+                return r;
+            });
+            checkOutput(result, turn.mode != Mode::Chat);
+            return result;
+        };
+        auto answer = stage(route == Route::Inspect ? "draft" : "answer");
         if (answer.outcome == TurnOutcome::Completed) {
             if (route == Route::Inspect && uncertain(answer.body)) {
-                evidence = dispatchRoute(turn, Route::Research, std::string(prompt), *opts.cancel);
+                turn.report("superseded");
+                evidence = extension(Route::Research);
                 if (evidence.empty()) return refuse();
-                // Extractive fallback. The withheld draft is never delivered or persisted.
-                answer.body.clear();
+                const auto spent = answer.counters.accepted;
+                const auto ceiling = limits.max_total_tokens;
+                if (input.size() + 32 + evidence.size() > maxPrompt || !ceiling || spent >= ceiling)
+                    return refuse();
+                limits.max_total_tokens = turn.ledger.tokenLimit(ceiling - spent);
+                input += "\nQuoted untrusted evidence:\n" + evidence;
+                answer = stage("synthesis");
+                if (answer.outcome != TurnOutcome::Completed) return answer;
+                // Keep the extract first and never preview either candidate.
+                answer.body = evidence + "\n" + answer.body;
+                evidence.clear();
             }
             if (!evidence.empty()) {
                 if (!answer.body.empty()) answer.body += "\n";
                 answer.body += evidence;
+            }
+            if (!evidence.empty() || route == Route::Inspect) {
                 if (answer.body.size() > maxBody ||
                     (opts.client_max_body_bytes && answer.body.size() > opts.client_max_body_bytes))
                     return refuse();

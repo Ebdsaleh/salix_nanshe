@@ -98,3 +98,29 @@ the terminal, and decides display and journal policy. No VCCC code changed.
 Deployment of experimental mask 0x30, preview and journal semantics awaits
 explicit product/security approval and paired native acceptance. NSH1 and
 the existing wire have not changed.
+
+## M03 read-only diagnostics
+
+Use the existing authenticated private process pair from the same build. The JSON Lines envelope stays nanshe.resident-client/1. Replace SESSION with the current ready event's session. The turn number is the integer submit request ID in that session.
+
+```json
+{"op":"status","session":"SESSION"}
+{"op":"diag","session":"SESSION","turn":1}
+```
+
+The matching event contains an accounting object under nanshe.diag/1. Status is also included on ready and after settlement. Unknown turns and prior sessions are rejected. Neither command submits a request, opens an extension, acknowledges a delivery, refreshes idle expiry or writes history. During delivery the normal receipt deadline still applies. For the interactive resident.py operator enter **status**, **diag** (latest) or **diag 1** between prompts. Slash-prefixed forms also work. The operator uses sequential IDs starting at one.
+
+Status includes readiness, active_request, latest operation, residency, load_serial, backend, model, tokenizer, last sampled process RSS and peak bytes if available, by_turn, by_model and tokens. A model ID denotes a loaded instance identified by profile and session, not an immutable hash of model weights. Tokenizer denotes the loaded model's llama.cpp vocabulary. Each private session serves one conversation and one loaded model. Restart or recovery creates a fresh accounting scope even when committed history is reopened. Retain at most the 16 service requests. No persistent billing totals.
+
+Each diag row includes conversation, request, correlation, ticket, terminal result, committed flag and ordered operations. Operation and call IDs are local to their parent. Sum leaf calls once only. Never add operation, model and turn rollups together. Duration is measured in milliseconds. Per-call stop is the internal generation stop enumeration. Retries due to context admission retain the measured logical prompt, even with zero successful prefill. Superseded drafts remain charged. A permitted research fallback now runs one additional synthesis stage with the remaining generation budget and original deadline, withholding previews and delivering the extract first. Each stage and any context retries are separate calls.
+
+- input counts the actual formatted tokens from llama_tokenize. evaluated_min counts only successfully decoded prompt batches. A partially aborted batch cannot establish exact physical work.
+- output counts accepted non-terminal generated tokens. sampled also includes end-of-generation draws. total is logical input plus output, never a bill or a proxy for physical compute.
+- complete=false means the view is provisional, interrupted or missing an observation. Unknown call input is null. Aggregates show only known subtotals. No estimates are used. No-model operations accrue zero model tokens. evidence_bytes measures bytes returned to Core including its operation label, not transport traffic. Filesystem, network and audio costs are not tokenized as metrics.
+- The private launcher requests accounting with a control bit. Progress is optional. A bounded correlated SDP1 summary on retirement replaces provisional measurements. NSH2 frames, the final payload and history format are unchanged. No prompt, model path, source content or credentials are copied into accounting.
+
+Run the CPU demonstration with a scripted research build from Resident.md to exercise two-call fallback, context retry, cancellation, failure, CLI inspection and restart.
+
+```bash
+python3 -B integration/nsh2_sdp1/diag_demo.py build/scripted/nanshe-packet
+```

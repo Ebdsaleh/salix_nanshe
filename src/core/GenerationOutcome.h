@@ -47,6 +47,10 @@ struct GenerationCounters {
     std::uint32_t slices = 0;            // generation slices run (1 + continuations)
     std::uint64_t body_bytes = 0;        // canonical UTF-8 body size
     std::uint32_t dropped_incomplete_bytes = 0;  // torn UTF-8 suffix withheld at the stop
+    // Engine-local observations. Never serialized into the Profile 1 final.
+    std::uint32_t evaluated_input = 0; // successful full prefill batches only
+    std::uint32_t refused_input = 0;   // tokenized but refused by the planner
+    bool uncertain_batch = false;
 };
 struct GenerationTimings {
     std::uint64_t prefill_ms = 0, first_token_ms = 0, decode_ms = 0, total_ms = 0;

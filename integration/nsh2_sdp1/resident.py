@@ -1,5 +1,7 @@
 """Linux and Windows local operator client. One model, fresh NSH2 connection per prompt."""
 import argparse
+import secrets
+from accounting import Accounting, OUTCOMES
 import json
 import os
 from pathlib import Path
@@ -95,6 +97,9 @@ class Request(Client):
                 return super().receive()
 
     def progress(self, data):
+        if data[:1] == b"U":
+            self.owner.book.event(self.test.codec.decode(self.cid, data[1:], 256).decode("ascii"))
+            return
         if data[:1] == b"R":
             state = self.test.codec.decode(self.cid, data[1:], 64).decode("ascii")
             check(state in ("offline", "disabled", "invalid_state", "unavailable", "searching",
@@ -118,7 +123,10 @@ class Request(Client):
         while True:
             data = self.owner.notice(until - time.monotonic())
             if data[:1] == b"D":
-                serial, unloads = struct.unpack("<QQ", data[1:])
+                serial, unloads = struct.unpack("<QQ", data[1:17])
+                if len(data) > 17:
+                    rows = self.test.codec.decode(self.cid, data[17:], 4096).decode("ascii")
+                    self.owner.book.reconcile(rows)
                 check(serial and not unloads and self.owner.serial in (None, serial))
                 self.owner.serial = serial
                 if self.owner.port:
@@ -130,6 +138,8 @@ class Request(Client):
 class Session:
     def __init__(self, args):
         self.key, self.model = args.key, args.model
+        self.book = Accounting(self.key, self.client.epoch if hasattr(self, "client") else secrets.token_hex(16),
+                               args.profile)
         self.serial, self.stop = None, False
         self.peer = Tests(args.store, args.endpoint, Codec())
         self.peer.pins[self.key] = args.pin
@@ -166,6 +176,13 @@ class Session:
         return data
 
     def command(self, op):
+        if op == b"N":
+            data = op + bytes([32 | getattr(self, "permissions", 0)])
+            if self.port:
+                self.port.io(b"M", data=data)
+            else:
+                check(self.control.send(data) == len(data))
+            return
         if self.port:
             self.port.io(op)
         else:
@@ -229,12 +246,15 @@ class Session:
         pass
 
     def exchange(self, channel, prompt):
+        self.book.start(self.client.active if hasattr(self, "client") else len(self.book.turns)+1)
         request = Request(self, channel)
         self.command(b"N")
         request.start()
+        self.book.active["correlation"] = str(request.cid)
         self.negotiated(request)
         request.prompt(prompt)
         if request.ticket:
+            self.book.active["ticket"] = str(request.ticket)
             self.event("accepted", ticket=request.ticket, correlation=request.cid)
             request.result()
         if request.outcome == 1:
@@ -245,6 +265,7 @@ class Session:
             check(request.body.startswith(request.preview))
         if self.display_terminal and request.body.startswith(request.preview):
             print(display(request.body[len(request.preview):].decode()), end="")
+        self.book.finish(OUTCOMES[request.outcome], request.outcome == 1, self.serial)
         self.event("terminal", ticket=request.ticket, outcome=request.outcome, stop=request.final[1],
              cancel_acks=getattr(request, "acks", []), text=request.body.decode(),
              committed=request.outcome == 1, pin=self.peer.pins[self.key], load_serial=self.serial,
@@ -253,7 +274,8 @@ class Session:
     def run(self):
         check(self.notice(125) == b"\0")
         emit("ready", pid=self.proc.pid, key=self.key, backend="cpu", turns=16)
-        for channel in self.channels:
+        channels = iter(self.channels)
+        while len(self.book.turns) < len(self.channels):
             if INTERACTIVE:
                 print("You> ", end="", flush=True)
             line = self.prompt_line()
@@ -261,11 +283,20 @@ class Session:
                 return
             if not line or line == "/quit":
                 break
+            if line in ("/status", "status"):
+                print(json.dumps(self.book.status(True)), flush=True)
+                continue
+            if line in ("diag", "/diag") or line.startswith(("diag ", "/diag ")):
+                parts = line.split()
+                key = str(len(self.book.turns)) if len(parts) == 1 else parts[-1]
+                value = self.book.detail(int(key)) if re.fullmatch("[0-9]{1,2}", key) and int(key) in self.book.turns else {"error":"unknown_turn"}
+                print(json.dumps(value), flush=True)
+                continue
             self.stop = line.startswith("/cancel ")
             self.stop_on_preview = line.startswith("/preview-stop ")
             prompt = line[8:] if self.stop else line[14:] if self.stop_on_preview else line
             check(0 < len(prompt.encode()) <= 1024)
-            self.exchange(channel, prompt)
+            self.exchange(next(channels), prompt)
         else:
             return
         self.command(b"Q")
