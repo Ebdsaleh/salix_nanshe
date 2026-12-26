@@ -660,7 +660,7 @@ bool Reservation::valid() noexcept {
         return false;
     }
 }
-void Reservation::retireForReceipt(Id turn) noexcept {
+Id Reservation::retireForReceipt(Id turn) noexcept {
     // The single connection owner has joined the worker and destroyed its model.
     // No successor can renew or revoke this turn by reusing its old slot.
     if (turn && valid()) {
@@ -672,6 +672,7 @@ void Reservation::retireForReceipt(Id turn) noexcept {
     } else {
         retire();
     }
+    return receiptExpiry;
 }
 bool Reservation::consumeReceipt(Id turn) noexcept {
     if (state)

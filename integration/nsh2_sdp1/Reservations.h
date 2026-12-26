@@ -29,7 +29,7 @@ class Reservation {
     void withdraw(const HostUse &, const Buffers &) noexcept;
     bool valid() noexcept;
     // Release model capacity after join without extending the receipt deadline.
-    void retireForReceipt(Id turn) noexcept;
+    Id retireForReceipt(Id turn) noexcept;
     bool consumeReceipt(Id turn) noexcept;
     // Connection owner only, after joining the worker and unloading the model.
     void retire() noexcept;

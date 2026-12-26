@@ -68,6 +68,30 @@ int main() {
         require(calls == 1 && !fs::exists(pending) && pin(file) == original &&
                 h.context().snapshot().size() == 2);
     }
+    {
+        History h(temp, key, original, true);
+        rejected([&] { h.commit(2, "second", "ok", final, 1, [] { return true; }, 0); });
+        require(!fs::exists(pending) && pin(file) == original);
+    }
+    // Interleave storage changes with the final receipt check. The writer
+    // must neither publish nor clean up a replacement it did not create.
+    for (bool swap : {true, false}) {
+        History h(temp, key, original, true);
+        const auto displaced = pending + ".displaced";
+        rejected([&] {
+            h.commit(2, "second", "ok", final, 1, [&] {
+                if (swap)
+                    fs::rename(pending, displaced);
+                std::ofstream(pending, std::ios::binary) << "changed";
+                return true;
+            });
+        });
+        require(pin(file) == original && fs::exists(pending) == swap);
+        if (swap) {
+            fs::remove(pending);
+            fs::remove(displaced);
+        }
+    }
     // Neither a stale writer nor a non-regular staging path may win.
     {
         History h(temp, key, original, true);

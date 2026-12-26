@@ -38,7 +38,7 @@ class History {
     bool attempted = false;
     Bytes current() const;
     void publish(Id, const std::string &, const std::string &, const Bytes &, unsigned,
-                 const std::function<bool()> &);
+                 const std::function<bool()> &, Id);
     void restore(const Bytes &, const std::string &);
     std::deque<Pair> rows;
     void validate(const Pair &) const;
@@ -54,6 +54,6 @@ class History {
     void receive(const Frame &, Id);
     core::ConversationHistory context() const;
     void commit(Id id, const std::string &user, const std::string &answer, const Bytes &final, unsigned ack,
-                const std::function<bool()> &authorize);
+                const std::function<bool()> &authorize, Id deadline = UINT64_MAX);
 };
 } // namespace interop

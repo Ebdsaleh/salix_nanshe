@@ -417,7 +417,20 @@ void storage() {
         s.publish(file, 1, Bytes{1, 2}, allow);
         refused([&] { s.publish(file, 2, Bytes{3, 4}, [] { return false; }); });
         NSH_LOCAL_CHECK(s.load(file) == (Bytes{1, 2}));
-        s.publish(file, 2, Bytes{3, 4}, allow);
+        const auto pending = full + L".pending";
+        s.publish(file, 2, Bytes{3, 4}, [&] {
+            HANDLE raw = CreateFileW(pending.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                     FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            const DWORD error = raw == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+            Handle competing(raw);
+            return !competing && error == ERROR_SHARING_VIOLATION;
+        });
+        {
+            Security security(false);
+            Handle orphan(CreateFileW(pending.c_str(), GENERIC_WRITE, 0, security.attributes(),
+                                      CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+            NSH_LOCAL_CHECK(bool(orphan));
+        }
         NSH_LOCAL_CHECK(s.load(file) == Bytes({3, 4}));
         NSH_LOCAL_CHECK(CreateHardLinkW(alias.c_str(), full.c_str(), nullptr) != 0);
         refused([&] { s.load(file); });
@@ -425,6 +438,9 @@ void storage() {
     }
     {
         Store reopen(path);
+        reopen.discardPending(file);
+        NSH_LOCAL_CHECK(GetFileAttributesW((full + L".pending").c_str()) == INVALID_FILE_ATTRIBUTES &&
+                        GetLastError() == ERROR_FILE_NOT_FOUND);
         NSH_LOCAL_CHECK(reopen.load(file) == Bytes({3, 4}));
         NSH_LOCAL_CHECK(DeleteFileW(full.c_str()) != 0);
     }

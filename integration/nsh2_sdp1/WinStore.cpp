@@ -142,7 +142,7 @@ void Store::publish(const std::string &name, Id id, const Bytes &bytes,
     auto path = directory + leaf(name);
     auto tmp = path + L".pending";
     Security sec(false);
-    Handle file(CreateFileW(tmp.c_str(), GENERIC_READ | GENERIC_WRITE, 0, sec.attributes(), CREATE_NEW,
+    Handle file(CreateFileW(tmp.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, sec.attributes(), CREATE_NEW,
                             FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr));
     NSH_LOCAL_CHECK(bool(file));
     try {
@@ -155,13 +155,18 @@ void Store::publish(const std::string &name, Id id, const Bytes &bytes,
         NSH_LOCAL_CHECK(SetFilePointerEx(file.get(), start, nullptr, FILE_BEGIN) &&
                         ReadFile(file.get(), check.data(), static_cast<DWORD>(check.size()), &n, nullptr) &&
                         n == check.size() && check == bytes);
-        file = Handle{};
+        // Keep exclusive access through the receipt check.
         NSH_LOCAL_CHECK(authorize());
+        file = Handle{};
         NSH_LOCAL_CHECK(
             MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0);
     } catch (...) {
-        file = Handle{};
-        DeleteFileW(tmp.c_str());
+        // Never delete an unverified name after losing the handle. On a
+        // failed move, leave orphan handling to validated store recovery.
+        if (file) {
+            FILE_DISPOSITION_INFO disposition{TRUE};
+            SetFileInformationByHandle(file.get(), FileDispositionInfo, &disposition, sizeof disposition);
+        }
         throw;
     }
     NSH_LOCAL_CHECK(load(name) == bytes);

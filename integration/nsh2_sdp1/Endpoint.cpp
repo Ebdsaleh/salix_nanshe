@@ -193,13 +193,13 @@ void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, 
     d.prompt_complete(now());
     require(!link.ready(0));
     if (admission.diagnostic) {
-        link.write(Final, 2, 0, refusal(admission.diagnostic), d.accepted);
-        d.final_written(now());
-        link.finish();
         // No ticket was submitted. A refused peer cannot retain the pool
         // slot by delaying its terminal acknowledgement.
         worker.reset();
         turn.reservation.retire();
+        link.write(Final, 2, 0, refusal(admission.diagnostic), d.accepted);
+        d.final_written(now());
+        link.finish();
         const auto receipt = link.read(d.receipt);
         require(receipt.type == Ack && receipt.request == 2 && receipt.sequence == 1 &&
                 receipt.payload.empty());
@@ -249,6 +249,17 @@ void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, 
         const auto &answer = result.typed.body;
         require(answer.size() <= limits.body && readLE(final, 24, 4) == answer.size() && !(final[36] & 2));
         const auto body = answer.empty() ? Bytes{} : packet(id, answer);
+        // A stalled reader or absent Ack must not hold a loaded model or FIFO capacity.
+        // The shared result remains owned by t after destruction of the worker.
+        require(monitor->retirement(d.settlement));
+        monitor.reset();
+        worker.reset();
+        const bool completed = final[0] == static_cast<unsigned>(core::TurnOutcome::Completed);
+        Id expires = UINT64_MAX;
+        if (completed && !turn.fixture && !(final[36] & 8))
+            expires = turn.reservation.retireForReceipt(id);
+        else
+            turn.reservation.retire();
         auto drain = [&](const Frame &control) {
             validateCancel(control, nonce, t.id, input);
             ++input;
@@ -264,16 +275,6 @@ void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, 
         link.write(Final, 2, output, final, d.delivery);
         d.final_written(now());
         link.finish();
-        // A slow or absent Ack must not hold a loaded model or FIFO capacity.
-        // The shared result remains owned by t after destruction of the worker.
-        require(monitor->retirement(d.settlement));
-        monitor.reset();
-        worker.reset();
-        const bool completed = final[0] == static_cast<unsigned>(core::TurnOutcome::Completed);
-        if (completed && !turn.fixture && !(final[36] & 8))
-            turn.reservation.retireForReceipt(id);
-        else
-            turn.reservation.retire();
         for (;;) {
             const auto receipt = link.read(d.receipt);
             if (receipt.type == Cancel) {
@@ -289,7 +290,7 @@ void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, 
         if (completed) {
             history.commit(id, user, answer, final, input, [&]() noexcept {
                 return (turn.fixture || turn.reservation.consumeReceipt(id)) && now() < d.receipt;
-            });
+            }, std::min(expires, d.receipt));
         }
     } catch (...) {
         if (!worker) {

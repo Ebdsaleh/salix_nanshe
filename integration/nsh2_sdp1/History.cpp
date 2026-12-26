@@ -1,4 +1,5 @@
 #include "History.h"
+#include <core/GenerationTurn.h>
 #include <algorithm>
 #ifndef _WIN32
 #include <cerrno>
@@ -154,19 +155,19 @@ core::ConversationHistory History::context() const {
     return c;
 }
 void History::commit(Id id, const std::string &user, const std::string &answer, const Bytes &final,
-                     unsigned ack, const std::function<bool()> &authorize) {
+                     unsigned ack, const std::function<bool()> &authorize, Id deadline) {
     require(!attempted && !supplied());
     attempted = true; // A failed write or rename cannot be retried using this acknowledgement.
     auto original = rows;
     try {
-        publish(id, user, answer, final, ack, authorize);
+        publish(id, user, answer, final, ack, authorize, deadline);
     } catch (...) {
         rows.swap(original);
         throw;
     }
 }
 void History::publish(Id id, const std::string &user, const std::string &answer, const Bytes &final,
-                      unsigned ack, const std::function<bool()> &authorize) {
+                      unsigned ack, const std::function<bool()> &authorize, Id deadline) {
     for (const auto &r : rows)
         require(r.id != id);
     rows.push_back({id, user, answer, final, ack});
@@ -198,7 +199,10 @@ void History::publish(Id id, const std::string &user, const std::string &answer,
     require(dp::encode_packet(p, bytes) && bytes.size() <= maxFile);
     // Recheck the exact prior bytes under the writer lock before spending
     // the receipt. An unexpected replacement is never silently overwritten.
-    const auto permit = [&] { return current() == baseline && authorize(); };
+    const auto timely = [&] { return p1::deadline_open(core::SteadyMonoClock{}.now_ms(), deadline); };
+    const auto permit = [&] {
+        return current() == baseline && authorize() && current() == baseline && timely();
+    };
 #ifdef _WIN32
     dir.publish(name, id, bytes, permit);
 #else
@@ -208,13 +212,19 @@ void History::publish(Id id, const std::string &user, const std::string &answer,
     try {
         require(::write(file.value, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()) &&
                 !fsync(file.value));
-        struct stat held{}, named{};
-        require(!fstat(file.value, &held) && !fstatat(dir.value, tmp.c_str(), &named, AT_SYMLINK_NOFOLLOW) &&
-                held.st_dev == named.st_dev && held.st_ino == named.st_ino && held.st_nlink == 1 &&
-                held.st_size == static_cast<off_t>(bytes.size()));
         Bytes check(bytes.size());
-        require(pread(file.value, check.data(), check.size(), 0) == held.st_size && check == bytes);
-        require(permit() && !renameat(dir.value, tmp.c_str(), dir.value, name.c_str()));
+        const auto intact = [&] {
+            struct stat held{}, named{};
+            return !fstat(file.value, &held) && held.st_nlink == 1 &&
+                   held.st_size == static_cast<off_t>(bytes.size()) &&
+                   pread(file.value, check.data(), check.size(), 0) == held.st_size && check == bytes &&
+                   !fstatat(dir.value, tmp.c_str(), &named, AT_SYMLINK_NOFOLLOW) &&
+                   held.st_dev == named.st_dev && held.st_ino == named.st_ino;
+        };
+        // Authorization may block. Recheck both content and name binding
+        // afterwards, while retaining the writer lock and open staging fd.
+        require(intact() && permit() && intact() && timely());
+        require(!renameat(dir.value, tmp.c_str(), dir.value, name.c_str()));
     } catch (...) {
         struct stat held{}, named{};
         if (!fstat(file.value, &held) && !fstatat(dir.value, tmp.c_str(), &named, AT_SYMLINK_NOFOLLOW) &&
