@@ -32,6 +32,7 @@ struct PdfOutcome {
     PdfCompleteness completeness = PdfCompleteness::Unknown;
     std::string detail;
     std::vector<std::uint8_t> text;
+    std::vector<PdfPage> pages;
     std::vector<std::uint8_t> sdp1;
     salix::datapacket::Digest source_digest{};
     salix::datapacket::Digest approval_digest{};

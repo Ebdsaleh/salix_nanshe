@@ -49,6 +49,23 @@ ctest --test-dir <fresh-build> -R "^nanshe[.]win_research[.]m02_" --no-tests=err
 
 Default builds keep `NANSHE_ENABLE_PDFIUM=OFF`. `PdfWorkerMain` then returns HELD. Named M03 tests use `FakePdfWorker` and `ProvenSandboxForTest`. The fake helper proves policy only and is not real-extraction evidence.
 
+## B10 operator PDF workflow (development/test)
+
+`nanshe_windows_pdf_operator` is the operator-facing development entry point. It selects a local PDF, stages it in private quarantine, requires exact-hash `--approve`, extracts through the isolated PDFium worker, then inspects, pages, searches, consumes, and resumes. Production PDF intake remains HELD. Default builds stay fail-closed unless `NANSHE_ENABLE_PDFIUM=ON` and `NANSHE_WIN_RESEARCH_PDF_EXTRACT=1`. Extracted text is untrusted. Inference/NSH2 is a separate boundary and is not invoked.
+
+```bat
+set NANSHE_WIN_RESEARCH_PDF_EXTRACT=1
+nanshe_windows_pdf_operator demo --workspace %TEMP%\nanshe-pdf-b10 --fixtures src\datapacket\windows\research\tests\fixtures
+nanshe_windows_pdf_operator import --pdf src\datapacket\windows\research\tests\fixtures\willow_text.pdf --workspace %TEMP%\nanshe-pdf-b10\willow --approve
+nanshe_windows_pdf_operator inspect --workspace %TEMP%\nanshe-pdf-b10\willow
+nanshe_windows_pdf_operator page --workspace %TEMP%\nanshe-pdf-b10\willow --page 1
+nanshe_windows_pdf_operator search --workspace %TEMP%\nanshe-pdf-b10\willow --query Willow
+nanshe_windows_pdf_operator consume --workspace %TEMP%\nanshe-pdf-b10\willow
+nanshe_windows_pdf_operator chunks --workspace %TEMP%\nanshe-pdf-b10\willow
+nanshe_windows_pdf_operator provenance --workspace %TEMP%\nanshe-pdf-b10\willow
+nanshe_windows_pdf_operator resume --workspace %TEMP%\nanshe-pdf-b10\willow
+```
+
 ## PDFium real worker (opt-in)
 
 `PdfiumExtract` is the real text adapter. It stays unlinked unless `NANSHE_ENABLE_PDFIUM=ON` and `NANSHE_PDFIUM_ROOT` points at the verified isolated pin. Runtime extraction also requires `NANSHE_WIN_RESEARCH_PDF_EXTRACT=1`. Default builds fail closed. Isolated test-only linking against the verified Windows x64 PDFium DLL is authorised. Production PDF intake stays off. See `PdfiumDependency.md`.

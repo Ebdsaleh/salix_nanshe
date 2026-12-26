@@ -862,6 +862,7 @@ PdfOutcome PdfBroker::extract(const std::string& token,
         hold(out, PdfError::TextRejected, detail.c_str());
         return out;
     }
+    out.pages = frame.pages;
     if (out.text.size() > kPdfMaxTextBytes) {
         hold(out, PdfError::TextRejected, "text budget exceeded");
         return out;
