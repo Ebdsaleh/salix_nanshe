@@ -14,11 +14,11 @@ if "if (!NANSHE_WITH_CUDA" in body or "#if NANSHE_WITH_CUDA" not in body:
 stub = r"""
 #include <cstring>
 using ggml_backend_dev_t=int*;
-int calls, reg, count, type;
+int calls, registry_enabled, count, type;
 constexpr int GGML_BACKEND_DEVICE_TYPE_GPU=1;
 bool enabled;
 bool llama_supports_gpu_offload(){++calls;return enabled;}
-int *ggml_backend_reg_by_name(const char *s){return reg && !std::strcmp(s,"CUDA") ? &reg : nullptr;}
+int *ggml_backend_reg_by_name(const char *s){return registry_enabled && !std::strcmp(s,"CUDA") ? &registry_enabled : nullptr;}
 int ggml_backend_reg_dev_count(int*){return count;}
 int *ggml_backend_reg_dev_get(int*,int i){return i==0? &type:nullptr;}
 int ggml_backend_dev_type(int* d){return *d;}
@@ -28,7 +28,7 @@ int main(){
     if(selected_cuda())return 1;
     enabled=true;
     if(selected_cuda())return 2;
-    reg=1;
+    registry_enabled=1;
     if(selected_cuda())return 3;
     count=1;
     if(selected_cuda())return 4;

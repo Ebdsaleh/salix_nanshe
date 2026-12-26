@@ -462,6 +462,9 @@ void Reservation::acquire(const ModelPolicy &p, const Startup &startup, Ledger &
                     trial.deviceKey = device.key;
                     why = state->reconcile(p, usage, trial, now, p.gpuLayers ? &device : nullptr);
                     if (why == Limit::None) {
+                        // A grant can race an external startup stop or deadline.
+                        // Never enter model allocation with a cancelled grant.
+                        startup.check();
                         queue.leave();
                         l = trial;
                         state->revoked = false;

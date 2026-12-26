@@ -305,7 +305,9 @@ void modelStartup(const std::wstring &granite, const std::wstring &qwen) {
         Child under(launch);
         refused([&] { Child busy(launch); });
         refused([&] { under.connect(now() + 10000); });
-        NSH_LOCAL_CHECK(under.retire(now() + 5000, 51).empty());
+        // The 1 MiB operator RAM ceiling is a measured pressure veto (52),
+        // not a missing aggregate pool reservation (51).
+        NSH_LOCAL_CHECK(under.retire(now() + 5000, 52).empty());
     }
     launch.policy.ramMiB = 65;
     for (bool useQwen : {false, true}) {
