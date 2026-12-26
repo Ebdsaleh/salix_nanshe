@@ -134,6 +134,20 @@ nanshe_extension_adapter disable --state %TEMP%\nanshe-ext-m05 --id git_workspac
 nanshe_extension_adapter enable --state %TEMP%\nanshe-ext-m05 --id git_workspace
 ```
 
+## M06 build evidence
+
+`build_evidence` is a read-only built-in on the same registry. It inspects existing CTest/JUnit XML and CMake/build logs inside an explicitly authorised workspace. It reports pass/fail/skip counts, failure excerpts and compiler diagnostics with source locations. The extension does not execute builds, tests or shells. XML and logs remain untrusted evidence. DTDs and external entities are refused.
+
+```bat
+nanshe_extension_adapter evidence-demo --state %TEMP%\nanshe-ext-m06 --workspace %TEMP%\nanshe-ext-m06-work
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m06 --id build_evidence --op discover --root %TEMP%\nanshe-ext-m06-work
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m06 --id build_evidence --op summary --root %TEMP%\nanshe-ext-m06-work
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m06 --id build_evidence --op failures --root %TEMP%\nanshe-ext-m06-work
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m06 --id build_evidence --op diagnostics --root %TEMP%\nanshe-ext-m06-work
+nanshe_extension_adapter disable --state %TEMP%\nanshe-ext-m06 --id build_evidence
+nanshe_extension_adapter enable --state %TEMP%\nanshe-ext-m06 --id build_evidence
+```
+
 ## PDFium real worker (opt-in)
 
 `PdfiumExtract` is the real text adapter. It stays unlinked unless `NANSHE_ENABLE_PDFIUM=ON` and `NANSHE_PDFIUM_ROOT` points at the verified isolated pin. Runtime extraction also requires `NANSHE_WIN_RESEARCH_PDF_EXTRACT=1`. Default builds fail closed. Isolated test-only linking against the verified Windows x64 PDFium DLL is authorised. Production PDF intake stays off. See `PdfiumDependency.md`.

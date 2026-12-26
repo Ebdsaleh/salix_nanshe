@@ -14,6 +14,7 @@ Trusted built-in identifiers:
 | `local_files` | Grok | yes | always available |
 | `project_context` | Grok | yes | always available |
 | `git_workspace` | Grok | yes | always available |
+| `build_evidence` | Grok | yes | always available |
 
 Unknown identifiers return `status=error` and `detail=unknown extension`.
 
@@ -29,6 +30,7 @@ online_research 0
 local_files 1
 project_context 1
 git_workspace 1
+build_evidence 1
 ```
 
 `1` means enabled, `0` means disabled. Missing file means the defaults above. Enable/disable persist immediately and do not load or restart an inference model. One writer at a time. Concurrent writers are not coordinated.
@@ -45,6 +47,7 @@ id=online_research available=no enabled=no availability=unregistered
 id=local_files available=yes enabled=yes availability=available
 id=project_context available=yes enabled=yes availability=available
 id=git_workspace available=yes enabled=yes availability=available
+id=build_evidence available=yes enabled=yes availability=available
 ```
 
 VCCC can treat `enabled` as the ON/OFF boolean and `available` as whether the switch is usable.
@@ -94,6 +97,15 @@ Payload lines use `OVERVIEW`, `MANIFEST`, `DIR`, `SOURCE`, `DOC`, `LOOKUP`, `EXC
 - `show` or `diff`: changed files and bounded diff excerpts for a selected local commit or working-tree change
 
 Payload lines use `REPO`, `BRANCH`, `HEAD`, `DETACHED`, `SHALLOW`, `CLEAN`, `STAGED`, `UNSTAGED`, `UNTRACKED`, `COMMIT`, `FILE`, `DIFF`, `COUNTS` and `TRUNCATED`. Non-Git roots return `status=held` and `STATE kind=non-git`. Invalid revisions and out-of-workspace paths return `status=error`. Git inspection uses a fixed allowlisted non-shell `git.exe` invocation with optional locks disabled. User-supplied Git arguments are refused. Diff text remains untrusted evidence.
+
+`build_evidence` is read-only. Required argument: `root`. Optional `path`.
+
+- `discover`: bounded inventory of CTest/JUnit XML and CMake/build logs
+- `summary`: pass/fail/skip counts, skipped names, and complete/partial/stale/malformed/missing state
+- `failures`: bounded failing test names and diagnostic excerpts
+- `diagnostics`: bounded compiler errors and warnings with source file and line when parseable
+
+Payload lines use `DISCOVER`, `EVIDENCE`, `SOURCE`, `SKIP`, `FAIL`, `DIAG`, `COUNTS`, `STATE`, `BUILD` and `TRUNCATED`. XML DTDs and external entities are refused. Incomplete logs never produce `BUILD observed=succeeded` merely because no errors were visible. Missing evidence returns `status=held`.
 
 CLI equivalent:
 

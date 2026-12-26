@@ -55,7 +55,8 @@ std::map<std::string, bool> default_enabled() {
             {kOnlineResearch, false},
             {kLocalFiles, true},
             {kProjectContext, true},
-            {kGitWorkspace, true}};
+            {kGitWorkspace, true},
+            {kBuildEvidence, true}};
 }
 
 bool load_enabled(const std::string& state_dir, std::map<std::string, bool>& enabled) {
@@ -75,7 +76,7 @@ bool persist_enabled(const std::string& state_dir, const std::map<std::string, b
     std::ostringstream out;
     out << "NSEXT1\n";
     const char* order[] = {kPdfWorkspace, kLocalNotes, kOnlineResearch, kLocalFiles, kProjectContext,
-                           kGitWorkspace};
+                           kGitWorkspace, kBuildEvidence};
     std::map<std::string, bool> written;
     for (const char* id : order) {
         const auto it = enabled.find(id);
@@ -1381,6 +1382,563 @@ ExtensionResponse git_workspace_invoke(const ExtensionRequest& request) {
     return files_error(request.id, "git_workspace unknown operation");
 }
 
+constexpr std::size_t kEvidenceMaxPayload = 6144;
+constexpr std::size_t kEvidenceMaxVisit = 1024;
+constexpr std::size_t kEvidenceMaxFiles = 64;
+constexpr std::size_t kEvidenceMaxItems = 24;
+constexpr std::uintmax_t kEvidenceMaxBytes = 262144;
+constexpr std::int64_t kEvidenceStaleSeconds = 7 * 24 * 60 * 60;
+
+bool append_evidence_bounded(std::ostringstream& payload, const std::string& line, bool& truncated) {
+    if (payload.tellp() >= 0 &&
+        static_cast<std::size_t>(payload.tellp()) + line.size() + 1 > kEvidenceMaxPayload) {
+        truncated = true;
+        return false;
+    }
+    payload << line;
+    return true;
+}
+
+std::string folded_text(std::string text) {
+    for (char& c : text) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+    }
+    return text;
+}
+
+bool xml_unsafe(const std::string& text) {
+    const std::string folded = folded_text(text);
+    return folded.find("<!doctype") != std::string::npos || folded.find("<!entity") != std::string::npos ||
+           folded.find("<!element") != std::string::npos || folded.find("system \"") != std::string::npos ||
+           folded.find("public \"") != std::string::npos;
+}
+
+std::string xml_attr(const std::string& tag, const std::string& key) {
+    const std::string needle = key + "=\"";
+    auto pos = tag.find(needle);
+    char quote = '"';
+    if (pos == std::string::npos) {
+        const std::string alt = key + "='";
+        pos = tag.find(alt);
+        quote = '\'';
+        if (pos == std::string::npos) return {};
+        pos += alt.size();
+    } else {
+        pos += needle.size();
+    }
+    const auto end = tag.find(quote, pos);
+    if (end == std::string::npos) return {};
+    return tag.substr(pos, end - pos);
+}
+
+std::string xml_inner(const std::string& text, const std::string& open, const std::string& close, std::size_t from) {
+    const auto start = text.find(open, from);
+    if (start == std::string::npos) return {};
+    const auto content = start + open.size();
+    const auto end = text.find(close, content);
+    if (end == std::string::npos) return {};
+    return text.substr(content, end - content);
+}
+
+bool read_evidence_file(const fs::path& path, std::string& text, bool& truncated, std::string& error) {
+    truncated = false;
+    std::error_code ec;
+    const auto size = fs::file_size(path, ec);
+    if (ec) {
+        error = "evidence unreadable";
+        return false;
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        error = "evidence unreadable";
+        return false;
+    }
+    const auto take = size > kEvidenceMaxBytes ? kEvidenceMaxBytes : size;
+    text.assign(static_cast<std::size_t>(take), '\0');
+    in.read(text.data(), static_cast<std::streamsize>(take));
+    text.resize(static_cast<std::size_t>(in.gcount()));
+    truncated = size > kEvidenceMaxBytes;
+    return true;
+}
+
+bool evidence_name(const fs::path& path) {
+    const std::string name = folded_name(path);
+    if (name == "test.xml" || name == "lasttest.log" || name == "cmakeerror.log" || name == "cmakeoutput.log" ||
+        name == "cmakecache.txt") {
+        return true;
+    }
+    if (name.size() >= 10 && name.compare(name.size() - 10, 10, ".junit.xml") == 0) return true;
+    if (name.find("junit") != std::string::npos && name.size() >= 4 &&
+        name.compare(name.size() - 4, 4, ".xml") == 0) {
+        return true;
+    }
+    if (name.size() >= 4 && name.compare(name.size() - 4, 4, ".log") == 0 &&
+        (name.find("build") != std::string::npos || name.find("cmake") != std::string::npos ||
+         name.find("compile") != std::string::npos || name.find("ctest") != std::string::npos)) {
+        return true;
+    }
+    return false;
+}
+
+bool collect_evidence(const fs::path& root, const fs::path& start, std::vector<fs::path>& out, std::string& error,
+                      bool& truncated) {
+    std::vector<std::pair<fs::path, int>> stack{{start, 0}};
+    std::size_t visits = 0;
+    while (!stack.empty()) {
+        const auto current = stack.back();
+        stack.pop_back();
+        if (++visits > kEvidenceMaxVisit) {
+            truncated = true;
+            break;
+        }
+        std::error_code ec;
+        if (!fs::is_directory(fs::symlink_status(current.first, ec))) continue;
+        for (fs::directory_iterator it(current.first, fs::directory_options::skip_permission_denied, ec), end;
+             it != end; it.increment(ec)) {
+            if (ec) {
+                error = "directory unreadable";
+                return false;
+            }
+            const auto child = it->path();
+            if (is_reparse_path(child) || credential_name(child)) continue;
+            const std::string name = folded_name(child);
+            if (name == ".git" || name == ".svn" || name == "node_modules" || name == "vendor") continue;
+            fs::path confined;
+            std::string confine_error;
+            if (!confine_path(root, child, confined, confine_error)) continue;
+            if (fs::is_directory(fs::symlink_status(child, ec))) {
+                if (current.second + 1 < 8) stack.push_back({child, current.second + 1});
+                continue;
+            }
+            if (!fs::is_regular_file(fs::symlink_status(child, ec)) || !evidence_name(child)) continue;
+            out.push_back(confined);
+            if (out.size() >= kEvidenceMaxFiles) {
+                truncated = true;
+                std::sort(out.begin(), out.end());
+                return true;
+            }
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return true;
+}
+
+std::string evidence_kind(const fs::path& path) {
+    const std::string name = folded_name(path);
+    if (name == "test.xml") return "ctest-xml";
+    if (name.find("junit") != std::string::npos ||
+        (name.size() >= 10 && name.compare(name.size() - 10, 10, ".junit.xml") == 0)) {
+        return "junit-xml";
+    }
+    if (name == "lasttest.log") return "ctest-log";
+    return "build-log";
+}
+
+std::string evidence_freshness(const fs::path& path) {
+    const auto stamp = mtime_seconds(path);
+    if (stamp <= 0) return "missing-timestamp";
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    if (now > stamp && now - stamp > kEvidenceStaleSeconds) return "stale";
+    return "fresh";
+}
+
+struct TestCase {
+    std::string name;
+    std::string status;
+    std::string excerpt;
+};
+
+bool parse_ctest_xml(const std::string& text, std::vector<TestCase>& tests, std::string& completeness) {
+    if (xml_unsafe(text)) {
+        completeness = "malformed";
+        return false;
+    }
+    if (text.find("<Site") == std::string::npos && text.find("<Testing") == std::string::npos) {
+        completeness = "malformed";
+        return false;
+    }
+    completeness = (text.find("</Site>") == std::string::npos && text.find("</Testing>") == std::string::npos)
+                       ? "partial"
+                       : "complete";
+    std::size_t pos = 0;
+    while (tests.size() < 256) {
+        const auto start = text.find("<Test ", pos);
+        if (start == std::string::npos) break;
+        const auto tag_end = text.find('>', start);
+        if (tag_end == std::string::npos) {
+            completeness = "partial";
+            break;
+        }
+        const std::string tag = text.substr(start, tag_end - start + 1);
+        TestCase item;
+        item.status = folded_text(xml_attr(tag, "Status"));
+        if (item.status == "notrun" || item.status == "skipped") item.status = "skipped";
+        const auto block_end = text.find("</Test>", tag_end);
+        const std::string block =
+            text.substr(tag_end + 1, block_end == std::string::npos ? std::string::npos : block_end - tag_end - 1);
+        item.name = trim_copy(xml_inner(block, "<Name>", "</Name>", 0));
+        item.excerpt = trim_copy(xml_inner(block, "<Value>", "</Value>", 0));
+        if (item.excerpt.size() > 240) item.excerpt.resize(240);
+        if (!item.name.empty()) tests.push_back(item);
+        if (block_end == std::string::npos) {
+            completeness = "partial";
+            break;
+        }
+        pos = block_end + 7;
+    }
+    return true;
+}
+
+bool parse_junit_xml(const std::string& text, std::vector<TestCase>& tests, std::string& completeness) {
+    if (xml_unsafe(text)) {
+        completeness = "malformed";
+        return false;
+    }
+    if (text.find("<testsuite") == std::string::npos && text.find("<testsuites") == std::string::npos) {
+        completeness = "malformed";
+        return false;
+    }
+    completeness = (text.find("</testsuite>") == std::string::npos && text.find("</testsuites>") == std::string::npos)
+                       ? "partial"
+                       : "complete";
+    std::size_t pos = 0;
+    while (tests.size() < 256) {
+        const auto start = text.find("<testcase", pos);
+        if (start == std::string::npos) break;
+        const auto tag_end = text.find('>', start);
+        if (tag_end == std::string::npos) {
+            completeness = "partial";
+            break;
+        }
+        const std::string tag = text.substr(start, tag_end - start + 1);
+        TestCase item;
+        item.name = xml_attr(tag, "name");
+        item.status = "passed";
+        const bool self_closing = tag.size() >= 2 && tag[tag.size() - 2] == '/';
+        std::size_t block_end = tag_end;
+        std::string block;
+        if (!self_closing) {
+            block_end = text.find("</testcase>", tag_end);
+            if (block_end == std::string::npos) {
+                completeness = "partial";
+                block = text.substr(tag_end + 1);
+            } else {
+                block = text.substr(tag_end + 1, block_end - tag_end - 1);
+            }
+        }
+        if (block.find("<skipped") != std::string::npos) item.status = "skipped";
+        if (block.find("<failure") != std::string::npos || block.find("<error") != std::string::npos) {
+            item.status = "failed";
+            item.excerpt = xml_attr(block, "message");
+            if (item.excerpt.empty()) item.excerpt = trim_copy(xml_inner(block, "<failure>", "</failure>", 0));
+            if (item.excerpt.empty()) item.excerpt = trim_copy(xml_inner(block, "<error>", "</error>", 0));
+            if (item.excerpt.size() > 240) item.excerpt.resize(240);
+        }
+        if (!item.name.empty()) tests.push_back(item);
+        pos = self_closing ? tag_end + 1 : (block_end == std::string::npos ? text.size() : block_end + 11);
+        if (!self_closing && block_end == std::string::npos) break;
+    }
+    return true;
+}
+
+void parse_ctest_log(const std::string& text, std::vector<TestCase>& tests, std::string& completeness) {
+    completeness = text.find("End testing:") == std::string::npos ? "partial" : "complete";
+    std::istringstream in(text);
+    std::string line;
+    TestCase current;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto testing = line.find(" Testing: ");
+        if (testing != std::string::npos) {
+            if (!current.name.empty()) tests.push_back(current);
+            current = {};
+            current.name = trim_copy(line.substr(testing + 10));
+            current.status = "unknown";
+            continue;
+        }
+        if (current.name.empty()) continue;
+        if (line.find("Test Passed.") != std::string::npos) current.status = "passed";
+        if (line.find("Test Failed.") != std::string::npos) current.status = "failed";
+        if (line.find("***Not Run") != std::string::npos || line.find("Test Skipped") != std::string::npos) {
+            current.status = "skipped";
+        }
+        if (current.status == "failed" && current.excerpt.size() < 240 && !line.empty() &&
+            line.find("Test Failed.") == std::string::npos) {
+            if (!current.excerpt.empty()) current.excerpt += " | ";
+            current.excerpt += line;
+            if (current.excerpt.size() > 240) current.excerpt.resize(240);
+        }
+    }
+    if (!current.name.empty()) tests.push_back(current);
+}
+
+bool parse_diag_line(const std::string& line, std::string& file, std::string& number, std::string& kind) {
+    const std::string folded = folded_text(line);
+    if (folded.find("no error") != std::string::npos) return false;
+    if (folded.find(": error") != std::string::npos || folded.find(" error ") != std::string::npos ||
+        folded.find("error c") != std::string::npos || folded.find("fatal error") != std::string::npos) {
+        kind = "error";
+    } else if (folded.find(": warning") != std::string::npos || folded.find(" warning ") != std::string::npos ||
+               folded.find("warning c") != std::string::npos) {
+        kind = "warning";
+    } else {
+        return false;
+    }
+    const auto msvc = line.find("): ");
+    const auto paren = line.find('(');
+    if (paren != std::string::npos && msvc != std::string::npos && msvc > paren) {
+        file = line.substr(0, paren);
+        number = line.substr(paren + 1, msvc - paren - 1);
+        const auto comma = number.find(',');
+        if (comma != std::string::npos) number = number.substr(0, comma);
+        return !file.empty() && !number.empty();
+    }
+    const auto colon = line.find(':');
+    if (colon != std::string::npos) {
+        const auto colon2 = line.find(':', colon + 1);
+        if (colon2 != std::string::npos) {
+            file = line.substr(0, colon);
+            number = line.substr(colon + 1, colon2 - colon - 1);
+            bool digits = !number.empty();
+            for (char c : number) {
+                if (c < '0' || c > '9') digits = false;
+            }
+            if (digits) return true;
+        }
+    }
+    file.clear();
+    number.clear();
+    return true;
+}
+
+bool safe_source_path(const fs::path& root, const std::string& file) {
+    if (file.empty() || file.find("..") != std::string::npos) return false;
+    fs::path confined;
+    std::string error;
+    const fs::path requested = fs::path(file).is_absolute() ? fs::path(file) : (root / file);
+    return confine_path(root, requested, confined, error);
+}
+
+ExtensionResponse build_evidence_invoke(const ExtensionRequest& request) {
+    const auto root_it = request.args.find("root") != request.args.end() ? request.args.find("root")
+                                                                        : request.args.find("workspace");
+    if (root_it == request.args.end() || root_it->second.empty()) {
+        return files_error(request.id, "build_evidence requires root");
+    }
+    const fs::path root = root_it->second;
+    const auto path_it = request.args.find("path");
+    const fs::path requested = (path_it == request.args.end() || path_it->second.empty())
+                                   ? fs::path(".")
+                                   : fs::path(path_it->second);
+    fs::path canonical;
+    std::string error;
+    if (!confine_path(root, requested, canonical, error)) return files_error(request.id, error);
+
+    std::vector<fs::path> files;
+    bool truncated = false;
+    std::error_code ec;
+    if (fs::is_regular_file(fs::symlink_status(canonical, ec))) {
+        files.push_back(canonical);
+    } else if (!collect_evidence(root, canonical, files, error, truncated)) {
+        return files_error(request.id, error);
+    }
+    const auto root_can = fs::weakly_canonical(root);
+
+    if (request.op == "discover") {
+        std::ostringstream payload;
+        append_evidence_bounded(payload, "DISCOVER count=" + std::to_string(files.size()) + "\n", truncated);
+        for (const auto& file : files) {
+            const auto rel = relative_display(root_can, file);
+            append_evidence_bounded(payload,
+                                    "EVIDENCE kind=" + evidence_kind(file) + " path=" + rel +
+                                        " mtime=" + std::to_string(mtime_seconds(file)) +
+                                        " freshness=" + evidence_freshness(file) + "\n",
+                                    truncated);
+        }
+        if (files.empty()) {
+            ExtensionResponse held;
+            held.id = request.id;
+            held.status = "held";
+            held.detail = "no build or test evidence";
+            held.payload = "STATE kind=missing\nTRUNCATED no\n";
+            held.exit_code = 2;
+            return held;
+        }
+        append_evidence_bounded(payload, truncated ? "TRUNCATED yes\n" : "TRUNCATED no\n", truncated);
+        auto response = files_ok(request.id, payload.str());
+        if (truncated) response.detail = "completed with truncation";
+        return response;
+    }
+
+    if (request.op == "summary" || request.op == "failures") {
+        std::ostringstream payload;
+        std::size_t passed = 0;
+        std::size_t failed = 0;
+        std::size_t skipped = 0;
+        std::size_t unknown = 0;
+        std::size_t sources = 0;
+        std::size_t emitted = 0;
+        bool any_partial = false;
+        bool any_malformed = false;
+        bool any_stale = false;
+        for (const auto& file : files) {
+            const std::string kind = evidence_kind(file);
+            if (kind == "build-log") continue;
+            std::string text;
+            bool file_trunc = false;
+            if (!read_evidence_file(file, text, file_trunc, error)) continue;
+            if (file_trunc) truncated = true;
+            if (looks_binary(text)) continue;
+            std::vector<TestCase> tests;
+            std::string completeness = "complete";
+            bool parsed = false;
+            if (kind == "ctest-xml") parsed = parse_ctest_xml(text, tests, completeness);
+            else if (kind == "junit-xml") parsed = parse_junit_xml(text, tests, completeness);
+            else {
+                parse_ctest_log(text, tests, completeness);
+                parsed = true;
+            }
+            const auto rel = relative_display(root_can, file);
+            if (!parsed || completeness == "malformed") {
+                any_malformed = true;
+                append_evidence_bounded(payload, "SOURCE path=" + rel + " state=malformed\n", truncated);
+                continue;
+            }
+            if (file_trunc) completeness = "partial";
+            if (completeness == "partial") any_partial = true;
+            const std::string freshness = evidence_freshness(file);
+            if (freshness == "stale") any_stale = true;
+            append_evidence_bounded(payload,
+                                    "SOURCE path=" + rel + " kind=" + kind + " state=" + completeness +
+                                        " freshness=" + freshness + " tests=" + std::to_string(tests.size()) + "\n",
+                                    truncated);
+            ++sources;
+            for (const auto& test : tests) {
+                if (test.status == "passed") ++passed;
+                else if (test.status == "failed") ++failed;
+                else if (test.status == "skipped") ++skipped;
+                else ++unknown;
+                if (request.op == "failures" && test.status == "failed" && emitted < kEvidenceMaxItems) {
+                    append_evidence_bounded(payload,
+                                            "FAIL name=" + test.name + " source=" + rel +
+                                                (test.excerpt.empty() ? "" : " excerpt=" + test.excerpt) + "\n",
+                                            truncated);
+                    ++emitted;
+                } else if (request.op == "failures" && test.status == "failed") {
+                    truncated = true;
+                }
+                if (request.op == "summary" && test.status == "skipped" && emitted < kEvidenceMaxItems) {
+                    append_evidence_bounded(payload, "SKIP name=" + test.name + " source=" + rel + "\n", truncated);
+                    ++emitted;
+                }
+            }
+        }
+        if (sources == 0 && !any_malformed) {
+            ExtensionResponse held;
+            held.id = request.id;
+            held.status = "held";
+            held.detail = "no test evidence";
+            held.payload = "STATE kind=missing\nTRUNCATED no\n";
+            held.exit_code = 2;
+            return held;
+        }
+        std::string state = "complete";
+        if (any_malformed) state = "malformed";
+        else if (any_partial) state = "partial";
+        else if (any_stale) state = "stale";
+        append_evidence_bounded(payload, "STATE kind=" + state + "\n", truncated);
+        append_evidence_bounded(payload,
+                                "COUNTS passed=" + std::to_string(passed) + " failed=" + std::to_string(failed) +
+                                    " skipped=" + std::to_string(skipped) + " unknown=" + std::to_string(unknown) +
+                                    " sources=" + std::to_string(sources) + "\n",
+                                truncated);
+        append_evidence_bounded(payload, truncated ? "TRUNCATED yes\n" : "TRUNCATED no\n", truncated);
+        if (any_malformed && sources == 0) return files_error(request.id, "malformed test evidence");
+        auto response = files_ok(request.id, payload.str());
+        if (truncated) response.detail = "completed with truncation";
+        return response;
+    }
+
+    if (request.op == "diagnostics") {
+        std::ostringstream payload;
+        std::size_t errors = 0;
+        std::size_t warnings = 0;
+        std::size_t emitted = 0;
+        bool any_partial = false;
+        bool any_success_marker = false;
+        bool saw_log = false;
+        for (const auto& file : files) {
+            if (evidence_kind(file) != "build-log") continue;
+            saw_log = true;
+            std::string text;
+            bool file_trunc = false;
+            if (!read_evidence_file(file, text, file_trunc, error)) continue;
+            if (file_trunc) {
+                truncated = true;
+                any_partial = true;
+            }
+            if (looks_binary(text)) continue;
+            const auto rel = relative_display(root_can, file);
+            append_evidence_bounded(payload,
+                                    "SOURCE path=" + rel + " freshness=" + evidence_freshness(file) +
+                                        (file_trunc ? " state=partial\n" : " state=complete\n"),
+                                    truncated);
+            const std::string folded = folded_text(text);
+            if (folded.find("build succeeded") != std::string::npos ||
+                folded.find("ninja: no work to do") != std::string::npos) {
+                any_success_marker = true;
+            }
+            std::istringstream in(text);
+            std::string line;
+            while (std::getline(in, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                std::string src;
+                std::string number;
+                std::string kind;
+                if (!parse_diag_line(line, src, number, kind)) continue;
+                if (kind == "error") ++errors;
+                else ++warnings;
+                if (emitted >= kEvidenceMaxItems) {
+                    truncated = true;
+                    continue;
+                }
+                std::string loc;
+                if (!src.empty() && safe_source_path(root, src)) {
+                    loc = " file=" + src + " line=" + number;
+                }
+                append_evidence_bounded(payload, "DIAG kind=" + kind + loc + " text=" + line + "\n", truncated);
+                ++emitted;
+            }
+        }
+        if (!saw_log) {
+            ExtensionResponse held;
+            held.id = request.id;
+            held.status = "held";
+            held.detail = "no build log evidence";
+            held.payload = "STATE kind=missing\nBUILD observed=unknown\nTRUNCATED no\n";
+            held.exit_code = 2;
+            return held;
+        }
+        std::string observed = "unknown";
+        if (errors > 0) observed = "failed";
+        else if (any_partial) observed = "partial";
+        else if (any_success_marker) observed = "succeeded";
+        append_evidence_bounded(payload, "BUILD observed=" + observed + "\n", truncated);
+        append_evidence_bounded(payload,
+                                "COUNTS errors=" + std::to_string(errors) + " warnings=" + std::to_string(warnings) +
+                                    "\n",
+                                truncated);
+        append_evidence_bounded(payload, truncated ? "TRUNCATED yes\n" : "TRUNCATED no\n", truncated);
+        auto response = files_ok(request.id, payload.str());
+        if (truncated) response.detail = "completed with truncation";
+        return response;
+    }
+
+    return files_error(request.id, "build_evidence unknown operation");
+}
+
 void ensure_builtins() {
     if (!handlers().empty()) return;
     Handler pdf;
@@ -1422,6 +1980,14 @@ void ensure_builtins() {
     git.available = [] { return true; };
     git.invoke = git_workspace_invoke;
     handlers().push_back(std::move(git));
+
+    Handler evidence;
+    evidence.descriptor.id = kBuildEvidence;
+    evidence.descriptor.name = "Build evidence";
+    evidence.descriptor.description = "Inspect existing build and test evidence without running builds or tests.";
+    evidence.available = [] { return true; };
+    evidence.invoke = build_evidence_invoke;
+    handlers().push_back(std::move(evidence));
 }
 
 Handler* find_handler(const std::string& id) {
@@ -1465,7 +2031,8 @@ void print_help() {
         << "  nanshe_extension_adapter demo --state <dir> --workspace <dir>\n"
         << "  nanshe_extension_adapter files-demo --state <dir> --workspace <dir>\n"
         << "  nanshe_extension_adapter context-demo --state <dir> --workspace <dir>\n"
-        << "  nanshe_extension_adapter git-demo --state <dir> --workspace <dir>\n";
+        << "  nanshe_extension_adapter git-demo --state <dir> --workspace <dir>\n"
+        << "  nanshe_extension_adapter evidence-demo --state <dir> --workspace <dir>\n";
 }
 
 int cmd_demo(const std::string& state, const std::string& workspace) {
@@ -1909,13 +2476,167 @@ int cmd_git_demo(const std::string& state, const std::string& workspace) {
 #endif
 }
 
+int cmd_evidence_demo(const std::string& state, const std::string& workspace) {
+    std::cout << "DEMO begin Core-facing build_evidence workflow\n";
+    const fs::path root = workspace;
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "Testing" / "20261226-1200", ec);
+    fs::create_directories(root / "Testing" / "partial", ec);
+    fs::create_directories(root / "logs", ec);
+    const std::string pass_xml =
+        "<?xml version=\"1.0\"?>\n<Site>\n<Testing>\n"
+        "<Test Status=\"passed\"><Name>willow.pass</Name><Results><Measurement><Value>ok</Value>"
+        "</Measurement></Results></Test>\n"
+        "<Test Status=\"notrun\"><Name>willow.skip</Name><Results></Results></Test>\n"
+        "</Testing>\n</Site>\n";
+    const std::string fail_xml =
+        "<?xml version=\"1.0\"?>\n<testsuite tests=\"2\" failures=\"1\" skipped=\"0\">\n"
+        "<testcase name=\"willow.ok\" classname=\"willow\"/>\n"
+        "<testcase name=\"willow.fail\" classname=\"willow\">"
+        "<failure message=\"expected 2\">WillowInspect returned 1</failure></testcase>\n"
+        "</testsuite>\n";
+    const std::string incomplete = "<?xml version=\"1.0\"?>\n<Site>\n<Testing>\n"
+                                   "<Test Status=\"passed\"><Name>willow.partial</Name>\n";
+    const std::string malformed =
+        "<?xml version=\"1.0\"?>\n<!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]>\n"
+        "<testsuite><testcase name=\"bad\"/></testsuite>\n";
+    std::string oversized(300000, 'x');
+    oversized += "\nwidget.cpp(12): error C2065: undeclared identifier\n";
+    if (        !write_text(root / "Testing" / "20261226-1200" / "Test.xml", pass_xml) ||
+        !write_text(root / "fail.junit.xml", fail_xml) ||
+        !write_text(root / "Testing" / "partial" / "Test.xml", incomplete) ||
+        !write_text(root / "malformed.junit.xml", malformed) ||
+        !write_text(root / "logs" / "build.log",
+                    "CMake configure\nwidget.cpp(12): error C2065: undeclared identifier\n"
+                    "util.cpp:8:3: warning: unused variable\n") ||
+        !write_text(root / "logs" / "partial-build.log", "compiling widget.cpp\nno errors yet\n") ||
+        !write_text(root / "logs" / "huge-build.log", oversized)) {
+        std::cout << "ERROR demo evidence unwritable\n";
+        return 1;
+    }
+    const auto marker = root / "fail.junit.xml";
+    const auto size_before = fs::file_size(marker, ec);
+    const auto time_before = fs::last_write_time(marker, ec);
+
+    ExtensionRequest discover;
+    discover.id = kBuildEvidence;
+    discover.op = "discover";
+    discover.state_dir = state;
+    discover.args["root"] = workspace;
+    auto found = invoke_extension(discover);
+    std::cout << render_response(found);
+    if (!found.ok || found.payload.find("EVIDENCE ") == std::string::npos ||
+        found.payload.find("fail.junit.xml") == std::string::npos) {
+        return 1;
+    }
+
+    ExtensionRequest summary;
+    summary.id = kBuildEvidence;
+    summary.op = "summary";
+    summary.state_dir = state;
+    summary.args["root"] = workspace;
+    auto counted = invoke_extension(summary);
+    std::cout << render_response(counted);
+    if (!counted.ok || counted.payload.find("COUNTS passed=") == std::string::npos ||
+        counted.payload.find("failed=") == std::string::npos ||
+        counted.payload.find("SKIP name=willow.skip") == std::string::npos ||
+        counted.payload.find("state=malformed") == std::string::npos ||
+        counted.payload.find("state=partial") == std::string::npos) {
+        return 1;
+    }
+
+    ExtensionRequest failures;
+    failures.id = kBuildEvidence;
+    failures.op = "failures";
+    failures.state_dir = state;
+    failures.args["root"] = workspace;
+    auto failed = invoke_extension(failures);
+    std::cout << render_response(failed);
+    if (!failed.ok || failed.payload.find("FAIL name=willow.fail") == std::string::npos ||
+        failed.payload.find("expected 2") == std::string::npos) {
+        return 1;
+    }
+
+    ExtensionRequest diagnostics;
+    diagnostics.id = kBuildEvidence;
+    diagnostics.op = "diagnostics";
+    diagnostics.state_dir = state;
+    diagnostics.args["root"] = workspace;
+    auto diags = invoke_extension(diagnostics);
+    std::cout << render_response(diags);
+    if (!diags.ok || diags.payload.find("DIAG kind=error") == std::string::npos ||
+        diags.payload.find("file=widget.cpp") == std::string::npos ||
+        diags.payload.find("line=12") == std::string::npos ||
+        diags.payload.find("BUILD observed=failed") == std::string::npos ||
+        diags.payload.find("TRUNCATED yes") == std::string::npos) {
+        return 1;
+    }
+
+    ExtensionRequest partial;
+    partial.id = kBuildEvidence;
+    partial.op = "diagnostics";
+    partial.state_dir = state;
+    partial.args["root"] = workspace;
+    partial.args["path"] = "logs/partial-build.log";
+    auto incomplete_log = invoke_extension(partial);
+    std::cout << render_response(incomplete_log);
+    if (!incomplete_log.ok || incomplete_log.payload.find("BUILD observed=unknown") == std::string::npos) {
+        return 1;
+    }
+
+    ExtensionRequest bad;
+    bad.id = kBuildEvidence;
+    bad.op = "summary";
+    bad.state_dir = state;
+    bad.args["root"] = workspace;
+    bad.args["path"] = "malformed.junit.xml";
+    auto rejected_xml = invoke_extension(bad);
+    std::cout << render_response(rejected_xml);
+    if (rejected_xml.ok || rejected_xml.detail.find("malformed") == std::string::npos) return 1;
+
+    ExtensionRequest escape;
+    escape.id = kBuildEvidence;
+    escape.op = "discover";
+    escape.state_dir = state;
+    escape.args["root"] = workspace;
+    escape.args["path"] = "../outside";
+    auto rejected = invoke_extension(escape);
+    std::cout << render_response(rejected);
+    if (rejected.ok || rejected.detail.find("outside") == std::string::npos) return 1;
+
+    auto disabled = set_extension_enabled(state, kBuildEvidence, false);
+    std::cout << render_response(disabled);
+    if (!disabled.ok) return 1;
+    auto refused = invoke_extension(discover);
+    std::cout << render_response(refused);
+    if (refused.ok || refused.status != "refused") return 1;
+    auto enabled = set_extension_enabled(state, kBuildEvidence, true);
+    std::cout << render_response(enabled);
+    if (!enabled.ok) return 1;
+    auto again = invoke_extension(discover);
+    std::cout << render_response(again);
+    if (!again.ok) return 1;
+
+    const auto size_after = fs::file_size(marker, ec);
+    const auto time_after = fs::last_write_time(marker, ec);
+    const bool mutated = size_before != size_after || time_before != time_after;
+    std::cout << "MUTATION " << (mutated ? "yes" : "no") << "\n";
+    if (mutated) return 1;
+    std::cout << status_text(state);
+    std::cout << "DEMO complete Core-facing build_evidence discover, summary, failures, diagnostics and refuse\n";
+    std::cout << "BOUNDARY inference model not loaded\n";
+    return 0;
+}
+
 } // namespace
 
 bool register_extension(const ExtensionRecord& descriptor, AvailabilityFn available, InvokeFn invoke) {
     if (descriptor.id.empty() || !invoke) return false;
     ensure_builtins();
     if (descriptor.id == kPdfWorkspace || descriptor.id == kLocalNotes || descriptor.id == kLocalFiles ||
-        descriptor.id == kProjectContext || descriptor.id == kGitWorkspace) {
+        descriptor.id == kProjectContext || descriptor.id == kGitWorkspace ||
+        descriptor.id == kBuildEvidence) {
         return false;
     }
     for (auto& handler : handlers()) {
@@ -2089,6 +2810,14 @@ int run_extension_adapter(int argc, char** argv) {
             return 1;
         }
         return cmd_git_demo(state, workspace);
+    }
+    if (cmd == "evidence-demo") {
+        const char* workspace = arg_value(argc, argv, "--workspace");
+        if (!state || !workspace) {
+            print_help();
+            return 1;
+        }
+        return cmd_evidence_demo(state, workspace);
     }
     if (!state) {
         print_help();
