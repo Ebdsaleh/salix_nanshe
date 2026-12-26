@@ -15,6 +15,7 @@ class Reservation {
     struct State;
     std::unique_ptr<State> state;
     bool retired = false;
+    Id receiptOwner = 0, receiptTurn = 0, receiptExpiry = 0;
 
   public:
     Reservation();
@@ -27,7 +28,9 @@ class Reservation {
     // Local governor veto: record observed debt without renewing a grant.
     void withdraw(const HostUse &, const Buffers &) noexcept;
     bool valid() noexcept;
-    bool consumeReceipt() noexcept;
+    // Release model capacity after join without extending the receipt deadline.
+    void retireForReceipt(Id turn) noexcept;
+    bool consumeReceipt(Id turn) noexcept;
     // Connection owner only, after joining the worker and unloading the model.
     void retire() noexcept;
     static std::string snapshot();

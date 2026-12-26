@@ -97,6 +97,7 @@ class Store {
     Handle holdStartup() const;
     bool startupHeld() const;
     Bytes load(const std::string &name) const;
+    void discardPending(const std::string &name) const;
     void publish(const std::string &name, Id id, const Bytes &bytes,
                  const std::function<bool()> &authorize) const;
 };

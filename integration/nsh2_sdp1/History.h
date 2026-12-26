@@ -34,6 +34,11 @@ class History {
     std::string key, name;
     bool scripted;
     std::string pending;
+    Bytes baseline;
+    bool attempted = false;
+    Bytes current() const;
+    void publish(Id, const std::string &, const std::string &, const Bytes &, unsigned,
+                 const std::function<bool()> &);
     void restore(const Bytes &, const std::string &);
     std::deque<Pair> rows;
     void validate(const Pair &) const;

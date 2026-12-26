@@ -58,30 +58,51 @@ History::History(const std::string &directory, const std::string &conversation, 
       key(conversation), name(key + ".sdp"), scripted(fixture) {
     require(key.size() == 32 && key.find_first_not_of("0123456789abcdef") == std::string::npos &&
             key != std::string(32, '0'));
-#ifdef _WIN32
-    Bytes bytes = dir.load(name);
-    if (bytes.empty()) {
-#else
+#ifndef _WIN32
     struct stat st{};
     require(dir.value >= 0 && !fstat(dir.value, &st) && st.st_uid == geteuid() && !(st.st_mode & 0077) &&
             !flock(dir.value, LOCK_EX | LOCK_NB));
+#endif
+    baseline = current();
+    if (baseline.empty()) {
+        if (expected != "new") {
+            require(expected.size() == 71 && expected.substr(0, 7) == "supply:");
+            pending = expected.substr(7);
+        }
+    } else {
+        restore(baseline, expected);
+    }
+    // Only the pinned canonical snapshot can seed history. A prior writer
+    // may have died at any point before replacement, even after flushing.
+#ifdef _WIN32
+    dir.discardPending(name);
+#else
+    const auto stage = name + ".pending";
+    if (!fstatat(dir.value, stage.c_str(), &st, AT_SYMLINK_NOFOLLOW)) {
+        require(S_ISREG(st.st_mode) && st.st_nlink == 1 && st.st_uid == geteuid() &&
+                (st.st_mode & 07777) == 0600 && st.st_size <= static_cast<off_t>(maxFile));
+        require(!unlinkat(dir.value, stage.c_str(), 0) && !fsync(dir.value));
+    } else {
+        require(errno == ENOENT);
+    }
+#endif
+}
+Bytes History::current() const {
+#ifdef _WIN32
+    return dir.load(name);
+#else
     Fd file(openat(dir.value, name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
     if (file.value < 0) {
         require(errno == ENOENT);
-#endif
-        if (expected == "new")
-            return;
-        require(expected.size() == 71 && expected.substr(0, 7) == "supply:");
-        pending = expected.substr(7);
-        return;
+        return {};
     }
-#ifndef _WIN32
+    struct stat st{};
     require(!fstat(file.value, &st) && S_ISREG(st.st_mode) && st.st_nlink == 1 && st.st_uid == geteuid() &&
             !(st.st_mode & 0077) && st.st_size > 0 && st.st_size <= static_cast<off_t>(maxFile));
     Bytes bytes(static_cast<std::size_t>(st.st_size));
     require(::read(file.value, bytes.data(), bytes.size()) == st.st_size);
+    return bytes;
 #endif
-    restore(bytes, expected);
 }
 void History::receive(const Frame &f, Id id) {
     dp::Packet p;
@@ -134,6 +155,18 @@ core::ConversationHistory History::context() const {
 }
 void History::commit(Id id, const std::string &user, const std::string &answer, const Bytes &final,
                      unsigned ack, const std::function<bool()> &authorize) {
+    require(!attempted && !supplied());
+    attempted = true; // A failed write or rename cannot be retried using this acknowledgement.
+    auto original = rows;
+    try {
+        publish(id, user, answer, final, ack, authorize);
+    } catch (...) {
+        rows.swap(original);
+        throw;
+    }
+}
+void History::publish(Id id, const std::string &user, const std::string &answer, const Bytes &final,
+                      unsigned ack, const std::function<bool()> &authorize) {
     for (const auto &r : rows)
         require(r.id != id);
     rows.push_back({id, user, answer, final, ack});
@@ -163,19 +196,35 @@ void History::commit(Id id, const std::string &user, const std::string &answer, 
     p.content_sha256 = dp::sha256(b);
     Bytes bytes;
     require(dp::encode_packet(p, bytes) && bytes.size() <= maxFile);
+    // Recheck the exact prior bytes under the writer lock before spending
+    // the receipt. An unexpected replacement is never silently overwritten.
+    const auto permit = [&] { return current() == baseline && authorize(); };
 #ifdef _WIN32
-    dir.publish(name, id, bytes, authorize);
+    dir.publish(name, id, bytes, permit);
 #else
-    const auto tmp = name + "." + std::to_string(id);
-    Fd file(openat(dir.value, tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+    const auto tmp = name + ".pending";
+    Fd file(openat(dir.value, tmp.c_str(), O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_RDWR, 0600));
     require(file.value >= 0);
-    if (::write(file.value, bytes.data(), bytes.size()) != static_cast<ssize_t>(bytes.size()) ||
-        fsync(file.value) || !authorize() ||
-        renameat(dir.value, tmp.c_str(), dir.value, name.c_str())) {
-        unlinkat(dir.value, tmp.c_str(), 0);
-        require(false);
+    try {
+        require(::write(file.value, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()) &&
+                !fsync(file.value));
+        struct stat held{}, named{};
+        require(!fstat(file.value, &held) && !fstatat(dir.value, tmp.c_str(), &named, AT_SYMLINK_NOFOLLOW) &&
+                held.st_dev == named.st_dev && held.st_ino == named.st_ino && held.st_nlink == 1 &&
+                held.st_size == static_cast<off_t>(bytes.size()));
+        Bytes check(bytes.size());
+        require(pread(file.value, check.data(), check.size(), 0) == held.st_size && check == bytes);
+        require(permit() && !renameat(dir.value, tmp.c_str(), dir.value, name.c_str()));
+    } catch (...) {
+        struct stat held{}, named{};
+        if (!fstat(file.value, &held) && !fstatat(dir.value, tmp.c_str(), &named, AT_SYMLINK_NOFOLLOW) &&
+            held.st_dev == named.st_dev && held.st_ino == named.st_ino)
+            unlinkat(dir.value, tmp.c_str(), 0);
+        throw;
     }
-    require(!fsync(dir.value));
+    // After rename, a failure means uncertain durability. Never roll back
+    // over another state or return a positive receipt in that case.
+    require(!fsync(dir.value) && current() == bytes);
 #endif
 }
 } // namespace interop

@@ -5,6 +5,7 @@
 #include <array>
 #include <cstring>
 #include <locale>
+#include <optional>
 #include <sstream>
 #include <thread>
 #ifdef _WIN32
@@ -312,13 +313,25 @@ struct Queue {
 
 // Tighten only before any weights are loaded. The original planner verified
 // the larger cost. Shrinking whole KV blocks never expands its grant.
-void adapt(Ledger &l, const ModelPolicy &p, const Totals &others) {
+Id remaining(Id available, Id charged) {
+    return available > charged ? available - charged : 0;
+}
+void adapt(Ledger &l, const ModelPolicy &p, const Totals &others, const HostUse &u) {
     Id ceiling = others.ramCap;
     cap(ceiling, p.poolMiB * mib);
-    if (!ceiling || !l.initial || !l.context)
+    if (!l.initial || !l.context)
         return;
-    Id left = ceiling > others.ram ? ceiling - others.ram : 0;
-    left = left > *l.initial ? left - *l.initial : 0;
+    // A queued plan can outlive the memory sample used by choose(). Only
+    // subtract unmaterialized debt from fresh OS headroom, not resident RSS.
+    const auto policy = resources(p);
+    Id room = remaining(*u.host.ram_available, core::ram_reserve(u.host, policy));
+    if (u.commitFree)
+        room = std::min(room, remaining(*u.commitFree, policy.reserve_ram_floor));
+    if (u.cgroupHigh)
+        room = std::min(room, remaining(*u.cgroupHigh, u.cgroupCurrent.value_or(*u.cgroupHigh)));
+    Id left = remaining(room, others.ram - others.rss);
+    if (ceiling)
+        left = std::min(left, remaining(remaining(ceiling, others.ram), *l.initial));
     const Id perToken = l.cost.kv / l.context;
     require(perToken && perToken * l.context == l.cost.kv);
     if (left < l.cost.reservation() || (others.count && left - l.cost.reservation() < 48 * mib)) {
@@ -383,14 +396,21 @@ struct Reservation::State {
         if (!u.rss || !u.host.ram_available)
             return Limit::Unknown;
         if (!slot && l.context)
-            adapt(l, p, totals);
+            adapt(l, p, totals, u);
         // Shrink the pre-load KV plan against the selected PCI bucket, even
         // when RAM is plentiful. Never migrate a layer to another backend.
         if (!slot && device && l.context && l.cost.layers) {
             Id ceiling = totals.gpuCap;
             cap(ceiling, Id(p.poolVramMiB) * mib);
-            if (ceiling) {
-                const Id room = ceiling > totals.gpu ? ceiling - totals.gpu : 0;
+            if (device->total && device->available <= device->total) {
+                core::CapSample gpu;
+                gpu.vram_total = device->total;
+                const auto keep = core::gpu_reserve(gpu, resources(p));
+                Id room = remaining(remaining(device->available, keep), totals.gpu - totals.device);
+                if (ceiling)
+                    room = std::min(room, remaining(ceiling, totals.gpu));
+                if (p.vramMiB)
+                    room = std::min(room, Id(p.vramMiB) * mib);
                 const Id stride = l.cost.kv / l.context;
                 require(stride && stride * l.context == l.cost.kv);
                 while (l.context > 256 && l.projectedDevice(p) > room) {
@@ -399,6 +419,10 @@ struct Reservation::State {
                     l.warning = l.reduced = true;
                     l.tokens = l.tokenLimit(p.tokens);
                 }
+                // A peer may retire during this ticket's remaining wait.
+                // Keep the original plan intact for the next fresh probe.
+                if (l.projectedDevice(p) > room)
+                    return Limit::Device;
             }
         }
         if (device && !l.deviceRoom(p, device->available, device->total, true))
@@ -484,10 +508,12 @@ void Reservation::acquire(const ModelPolicy &p, const Startup &startup, Ledger &
             throw StartupError{Start::Reservation};
         }
     }
-    if (p.poolVramMiB && l.context && l.cost.layers) {
+    Id deviceLimit = Id(p.poolVramMiB) * mib;
+    cap(deviceLimit, Id(p.vramMiB) * mib);
+    if (deviceLimit && l.context && l.cost.layers) {
         auto minimum = l;
         minimum.cost.kv = l.cost.kv / l.context * 256;
-        if (minimum.projectedDevice(p) > Id(p.poolVramMiB) * mib) {
+        if (minimum.projectedDevice(p) > deviceLimit) {
             l.blocked(Limit::Device);
             throw StartupError{Start::DeviceBudget};
         }
@@ -496,6 +522,7 @@ void Reservation::acquire(const ModelPolicy &p, const Startup &startup, Ledger &
         state = std::make_unique<State>();
         state->revoked = true;
         Queue queue;
+        std::optional<std::uint32_t> selected;
         for (;;) {
             startup.check();
             if (p.poolWaitMs && !queue.awaitHead(state->reg, startup, until))
@@ -503,6 +530,12 @@ void Reservation::acquire(const ModelPolicy &p, const Startup &startup, Ledger &
             DeviceSample device;
             if (p.gpuLayers) {
                 device = probe();
+                startup.check();
+                if (selected && *selected != device.key) {
+                    why = Limit::Device;
+                    break;
+                }
+                selected = device.key;
                 if (p.poolVramMiB && p.poolVramMiB * mib <= Footprint::scratch) {
                     why = Limit::Device;
                     break;
@@ -518,13 +551,18 @@ void Reservation::acquire(const ModelPolicy &p, const Startup &startup, Ledger &
                     break;
                 const auto line = queue.inspect(now);
                 if (!line.first || line.first == queue.slot) {
-                    if (l.update(p, usage, now)) {
-                        why = l.limit;
-                        break;
-                    }
                     auto trial = l;
                     trial.deviceKey = device.key;
-                    why = state->reconcile(p, usage, trial, now, p.gpuLayers ? &device : nullptr);
+                    if (trial.update(p, usage, now)) {
+                        why = trial.limit;
+                        if (!queue.slot || (why != Limit::Host && why != Limit::Commit &&
+                                            why != Limit::Cgroup)) {
+                            l = trial;
+                            break;
+                        }
+                    } else {
+                        why = state->reconcile(p, usage, trial, now, p.gpuLayers ? &device : nullptr);
+                    }
                     if (why == Limit::None) {
                         // A grant can race an external startup stop or deadline.
                         // Never enter model allocation with a cancelled grant.
@@ -622,15 +660,29 @@ bool Reservation::valid() noexcept {
         return false;
     }
 }
-bool Reservation::consumeReceipt() noexcept {
-    // Called only by the connection owner after worker retirement and EOF.
-    // Retain the kernel charge through model destruction, even on failure.
-    const bool live = valid();
+void Reservation::retireForReceipt(Id turn) noexcept {
+    // The single connection owner has joined the worker and destroyed its model.
+    // No successor can renew or revoke this turn by reusing its old slot.
+    if (turn && valid()) {
+        receiptTurn = turn;
+        receiptOwner = state->creator;
+        receiptExpiry = state->mine.expiry;
+        retired = true;
+        state.reset();
+    } else {
+        retire();
+    }
+}
+bool Reservation::consumeReceipt(Id turn) noexcept {
     if (state)
-        state->revoked = true;
-    return live;
+        state->revoked = true; // A premature receipt fails closed without releasing a live charge.
+    const bool ok = retired && turn && turn == receiptTurn && receiptOwner == State::process() &&
+                    clockMs() < receiptExpiry;
+    receiptTurn = receiptOwner = receiptExpiry = 0;
+    return ok;
 }
 void Reservation::retire() noexcept {
+    receiptTurn = receiptOwner = receiptExpiry = 0;
     retired = true;
     state.reset(); // Close our own handle. Never clear a row by PID or slot number.
 }

@@ -56,8 +56,33 @@ int main() {
         CHECK_POOL(first.context == 2048 && second.context == 1024 && second.reduced);
         CHECK_POOL(*first.deviceEstimate + *second.deviceEstimate == 136 * mb);
         CHECK_POOL(a.valid() && b.valid());
-        a.retire();
+        a.retireForReceipt(42);
+        CHECK_POOL(a.consumeReceipt(42) && !a.consumeReceipt(42));
         CHECK_POOL(!a.valid() && b.valid() && a.sample(policy, u, first) == Limit::Buffers);
+        b.retireForReceipt(43);
+        CHECK_POOL(!b.consumeReceipt(44) && !b.consumeReceipt(43));
+        // Transient PCI pressure must be retried without sticking a reduced
+        // plan or switching to another device while waiting.
+        for (bool changed : {false, true}) {
+            Ledger trial;
+            trial.context = trial.requested = 2048;
+            trial.cost = {mb, 4 * mb, 2048, 2};
+            unsigned calls = 0;
+            Reservation next;
+            const auto outcome = attempt([&] {
+                next.acquire(policy, Startup{UINT64_MAX, {}}, trial, [&] {
+                    auto sample = probe();
+                    if (!calls++)
+                        sample.available = mb;
+                    else if (changed)
+                        sample.key = pciKey("0000:02:00.0");
+                    return sample;
+                });
+            });
+            CHECK_POOL(calls == 2 && trial.context == 2048);
+            CHECK_POOL(changed ? outcome == Start::DeviceBudget && !next.valid()
+                               : outcome == Start::Ready && next.valid());
+        }
         auto impossible = policy;
         impossible.poolVramMiB = 65;
         Reservation no;
@@ -78,7 +103,7 @@ int main() {
         const auto pid = fork();
         CHECK_POOL(pid >= 0);
         if (!pid) {
-            if (a.valid() || a.sample(p, u, l) != Limit::Buffers || a.consumeReceipt())
+            if (a.valid() || a.sample(p, u, l) != Limit::Buffers || a.consumeReceipt(7))
                 _exit(1);
             a.withdraw(u, {});
             a.retire();
@@ -159,7 +184,7 @@ int main() {
         Reservation overflow;
         CHECK_POOL(overflow.sample(cpu, u, host) == Limit::Buffers);
         u.rss = 104 * mb;
-        CHECK_POOL(holders[1]->consumeReceipt() && !holders[1]->consumeReceipt());
+        CHECK_POOL(!holders[1]->consumeReceipt(1)); // no authority before retirement
         CHECK_POOL(holders[1]->sample(cpu, u, host) == Limit::Buffers);
         holders[0]->withdraw(u, {});
         CHECK_POOL(!holders[0]->valid() && holders[0]->sample(cpu, u, host) == Limit::Buffers);

@@ -121,11 +121,26 @@ Bytes Store::load(const std::string &name) const {
                     n == b.size());
     return b;
 }
+void Store::discardPending(const std::string &name) const {
+    const auto stage = directory + leaf(name) + L".pending";
+    Handle file(CreateFileW(stage.c_str(), DELETE | GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                            FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!file) {
+        NSH_LOCAL_CHECK(GetLastError() == ERROR_FILE_NOT_FOUND);
+        return;
+    }
+    inspect(file.get(), false, true);
+    LARGE_INTEGER size{};
+    NSH_LOCAL_CHECK(GetFileSizeEx(file.get(), &size) && size.QuadPart <= 72 * 1024);
+    FILE_DISPOSITION_INFO disposition{TRUE};
+    NSH_LOCAL_CHECK(SetFileInformationByHandle(file.get(), FileDispositionInfo, &disposition,
+                                               sizeof disposition));
+}
 void Store::publish(const std::string &name, Id id, const Bytes &bytes,
                     const std::function<bool()> &authorize) const {
     NSH_LOCAL_CHECK(id && !bytes.empty() && bytes.size() <= 72 * 1024);
     auto path = directory + leaf(name);
-    auto tmp = path + L"." + wide(token());
+    auto tmp = path + L".pending";
     Security sec(false);
     Handle file(CreateFileW(tmp.c_str(), GENERIC_READ | GENERIC_WRITE, 0, sec.attributes(), CREATE_NEW,
                             FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr));
@@ -135,6 +150,11 @@ void Store::publish(const std::string &name, Id id, const Bytes &bytes,
         DWORD n = 0;
         NSH_LOCAL_CHECK(WriteFile(file.get(), bytes.data(), static_cast<DWORD>(bytes.size()), &n, nullptr) &&
                         n == bytes.size() && FlushFileBuffers(file.get()));
+        LARGE_INTEGER start{};
+        Bytes check(bytes.size());
+        NSH_LOCAL_CHECK(SetFilePointerEx(file.get(), start, nullptr, FILE_BEGIN) &&
+                        ReadFile(file.get(), check.data(), static_cast<DWORD>(check.size()), &n, nullptr) &&
+                        n == check.size() && check == bytes);
         file = Handle{};
         NSH_LOCAL_CHECK(authorize());
         NSH_LOCAL_CHECK(

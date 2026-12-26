@@ -161,16 +161,17 @@ class Monitor {
         return retired && retired < limit;
     }
 };
-void serve(const Link &link, Worker &worker, History &history, Turn &turn, const std::string &conversation) {
+void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, Turn &turn,
+           const std::string &conversation) {
     auto d = p1::TurnDeadlines::at_connect(now());
     auto hello = link.read(d.hello);
     const auto limits = negotiate(hello);
     require(!link.ready(0));
     const auto nonce = random16();
     auto session = random16();
-    require(session != nonce && worker.instance());
+    require(session != nonce && worker->instance());
     session.insert(session.end(), nonce.begin(), nonce.end());
-    put(session, worker.instance(), 8);
+    put(session, worker->instance(), 8);
     put(session, selfPid(), 4);
     put(session, 0, 4);
     const Id id = correlate(session, conversation, static_cast<unsigned>(turn.mode));
@@ -195,6 +196,10 @@ void serve(const Link &link, Worker &worker, History &history, Turn &turn, const
         link.write(Final, 2, 0, refusal(admission.diagnostic), d.accepted);
         d.final_written(now());
         link.finish();
+        // No ticket was submitted. A refused peer cannot retain the pool
+        // slot by delaying its terminal acknowledgement.
+        worker.reset();
+        turn.reservation.retire();
         const auto receipt = link.read(d.receipt);
         require(receipt.type == Ack && receipt.request == 2 && receipt.sequence == 1 &&
                 receipt.payload.empty());
@@ -208,11 +213,11 @@ void serve(const Link &link, Worker &worker, History &history, Turn &turn, const
     opts.client_max_body_bytes = limits.body;
     if (turn.mode != Mode::Chat)
         opts.intent = core::TaskIntent::Research;
-    const auto t = worker.submit(user, opts);
-    require(t.id && t.instance == worker.instance() && t.result.valid());
+    const auto t = worker->submit(user, opts);
+    require(t.id && t.instance == worker->instance() && t.result.valid());
     std::optional<Monitor> monitor;
     try {
-        monitor.emplace(worker, t);
+        monitor.emplace(*worker, t);
         Bytes accepted;
         put(accepted, t.id, 8);
         put(accepted, 0, 4);
@@ -231,7 +236,7 @@ void serve(const Link &link, Worker &worker, History &history, Turn &turn, const
             const auto control = link.read(d.settlement);
             validateCancel(control, nonce, t.id, input);
             d.settlement_trigger(now());
-            const auto observation = worker.cancel_observe(t.instance, t.id);
+            const auto observation = worker->cancel_observe(t.instance, t.id);
             const auto ack = cancelReply(observation, input++);
             link.write(CancelAck, 2, output++, ack, std::min(d.settlement, d.delivery));
         }
@@ -259,6 +264,16 @@ void serve(const Link &link, Worker &worker, History &history, Turn &turn, const
         link.write(Final, 2, output, final, d.delivery);
         d.final_written(now());
         link.finish();
+        // A slow or absent Ack must not hold a loaded model or FIFO capacity.
+        // The shared result remains owned by t after destruction of the worker.
+        require(monitor->retirement(d.settlement));
+        monitor.reset();
+        worker.reset();
+        const bool completed = final[0] == static_cast<unsigned>(core::TurnOutcome::Completed);
+        if (completed && !turn.fixture && !(final[36] & 8))
+            turn.reservation.retireForReceipt(id);
+        else
+            turn.reservation.retire();
         for (;;) {
             const auto receipt = link.read(d.receipt);
             if (receipt.type == Cancel) {
@@ -270,19 +285,22 @@ void serve(const Link &link, Worker &worker, History &history, Turn &turn, const
             break;
         }
         link.read(d.receipt, true);
-        require(monitor->retirement(d.settlement));
         require(!(final[36] & 8));
-        if (final[0] == static_cast<unsigned>(core::TurnOutcome::Completed)) {
-            require(turn.fixture || turn.reservation.valid());
+        if (completed) {
             history.commit(id, user, answer, final, input, [&]() noexcept {
-                return (turn.fixture || turn.reservation.consumeReceipt()) && now() < d.receipt;
+                return (turn.fixture || turn.reservation.consumeReceipt(id)) && now() < d.receipt;
             });
         }
     } catch (...) {
-        link.abandon();
+        if (!worker) {
+            turn.reservation.retire();
+            link.abandon();
+            throw;
+        }
         d.settlement_trigger(now());
         if (t.result.wait_for(0ms) != std::future_status::ready)
-            worker.cancel(t);
+            worker->cancel(t);
+        link.abandon();
         // A disconnected controller has no receipt authority. Give the
         // cancelled worker a bounded cooperative retirement window, but do
         // not treat the timeout as proof of retirement or release its model
@@ -290,7 +308,12 @@ void serve(const Link &link, Worker &worker, History &history, Turn &turn, const
         // retains its existing join/quarantine semantics.
         const Id observed = now();
         const Id retirementLimit = observed > UINT64_MAX - 10000 ? UINT64_MAX : observed + 10000;
-        if (!monitor || !monitor->retirement(std::min(d.settlement, retirementLimit)))
+        const auto limit = std::min(d.settlement, retirementLimit);
+        bool confirmed = monitor && monitor->retirement(limit);
+        // Monitor construction can itself fail under resource pressure.
+        while (!monitor && !confirmed && now() < limit)
+            confirmed = worker->wait_retired(t, 5ms);
+        if (!confirmed)
             std::fputs("QUARANTINED: worker retirement unconfirmed, no reuse\n", stderr);
         throw;
     }
@@ -461,7 +484,7 @@ int launch(int argc, char **argv) {
     link.bootstrap();
 #endif
     try {
-        serve(link, *worker, history, turn, argv[3]);
+        serve(link, worker, history, turn, argv[3]);
     } catch (...) {
         retire();
         throw;

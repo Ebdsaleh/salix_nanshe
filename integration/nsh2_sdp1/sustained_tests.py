@@ -78,7 +78,11 @@ def controller():
         if kind == "cancel":
             client.cancel()
         result = client.result()
-        if kind == "duplicate":
+        if kind in ("hold", "hold_duplicate"):
+            send(state="awaiting_ack", result=result)
+            if not sys.stdin.readline():
+                return
+        if kind in ("duplicate", "hold_duplicate"):
             client.send(frame(6, 2, 1))
             client.send(frame(6, 2, 1))
             client.s.shutdown(socket.SHUT_WR)
@@ -162,7 +166,7 @@ class Sustained(unittest.TestCase):
         self.assertTrue(raw, (name, child.poll()))
         reply = json.loads(raw)
         self.assertEqual(reply["state"], state, (name, reply))
-        if state not in ("admitted", "accepted"):
+        if state not in ("admitted", "accepted", "awaiting_ack"):
             self.assertEqual(child.wait(timeout=4), 0)
             self.assertEqual(child.stdout.read(), "")
             if state not in ("retired", "disconnected"):
@@ -198,6 +202,53 @@ class Sustained(unittest.TestCase):
     def settle(self, job):
         self.submit(job)
         return self.verify(job)
+
+    def test_reuse_before_receipt_and_restart(self):
+        # The old controller is alive with an outstanding receipt while a
+        # different endpoint reuses its memory and the next waiter queues.
+        cap, wait = "--pool-mib=96", "--pool-wait-ms=5000"
+        self.settle(self.start("origin", cap))
+        saved = self.root / "origin" / (A + ".sdp")
+        for action in ("ack", "duplicate", "crash"):
+            trusted = self.pins["origin"]
+            kind = "hold_duplicate" if action == "duplicate" else "hold"
+            old = self.start("origin", cap, kind=kind)
+            first = self.launch("first", cap, wait, kind="cancel")
+            self.depth(1)
+            next_job = self.launch("next", "--pool-mib=128", wait)
+            self.depth(2)
+            self.submit(old)
+            self.assertEqual(self.receive(old, "awaiting_ack")["result"], 1)
+            grant = self.receive(first)
+            self.depth(1)
+            self.assertIsNone(old[1].poll())
+            self.assertEqual(hashlib.sha256(saved.read_bytes()).hexdigest(), trusted)
+            before = status("pool")
+            self.assertEqual(before["active"], 1)
+            self.assertEqual(before["ram_cap_bytes"], 96 * MIB)
+            if action == "crash":
+                old[1].kill()
+                self.assertEqual(old[1].wait(timeout=4), -9)
+            else:
+                self.submit(old)
+                self.verify(old, duplicate=action == "duplicate")
+            self.assertEqual(status("pool")["active"], 1)
+            self.submit(first, "x" * 850)
+            self.verify(first, 5)
+            successor = self.receive(next_job)
+            self.depth(0)
+            after = status("pool")
+            self.assertEqual(after["ram_cap_bytes"], 128 * MIB)
+            self.assertEqual(after["active"], 1)
+            self.settle(next_job)
+            self.idle()
+            self.assertEqual(hashlib.sha256(saved.read_bytes()).hexdigest(), self.pins["origin"])
+            self.assertEqual(self.pins["origin"] == trusted, action != "ack")
+            self.settle(self.start("origin", cap))
+            self.idle()
+            print("HANDOFF", json.dumps(dict(action=action, before=before, after=after,
+                                             waits=[grant["wait_ms"], successor["wait_ms"]],
+                                             retired=status("pool")["active"])))
 
     def test_two_slot_waves_with_cancellation_and_replay(self):
         cap = "--pool-mib=180"
