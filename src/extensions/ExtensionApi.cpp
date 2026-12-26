@@ -827,7 +827,9 @@ constexpr std::size_t kGitMaxOutput = 65536;
 constexpr std::size_t kGitMaxLog = 8;
 constexpr std::size_t kGitMaxPaths = 32;
 constexpr std::size_t kGitMaxDiffLines = 80;
+#ifdef _WIN32
 constexpr DWORD kGitTimeoutMs = 8000;
+#endif
 
 bool append_git_bounded(std::ostringstream& payload, const std::string& line, bool& truncated) {
     if (payload.tellp() >= 0 && static_cast<std::size_t>(payload.tellp()) + line.size() + 1 > kGitMaxPayload) {
