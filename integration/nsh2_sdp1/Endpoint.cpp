@@ -240,6 +240,7 @@ void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, 
     }
     Worker::SubmitOptions opts;
     opts.adaptive = true;
+    opts.preview = warm ? &turn.preview : nullptr;
     opts.token_ceiling = turn.policy.tokens;
     opts.client_deadline_ms = d.turn;
     opts.client_max_body_bytes = limits.body;

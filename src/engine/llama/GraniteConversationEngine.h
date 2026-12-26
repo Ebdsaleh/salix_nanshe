@@ -30,6 +30,7 @@ struct ConversationTurnOptions {
     const std::atomic<bool>* cancel = nullptr;
     const std::function<bool()>* pressure = nullptr;
     std::string* plan_description = nullptr;     // receives describe_plan() of the admitted plan
+    const std::function<void(std::string_view)>* preview = nullptr;
 };
 
 class GraniteConversationEngine final : public nanshe::core::IEngine, public nanshe::core::ITypedEngine {

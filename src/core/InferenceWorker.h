@@ -145,6 +145,9 @@ public:
         std::uint64_t client_deadline_ms = 0;             // absolute SteadyMonoClock ms
         const std::function<bool()>* pressure = nullptr;  // must outlive the request
         std::uint32_t token_ceiling = 0;                  // generated-token ceiling, 0 = none
+        // Provisional UTF-8 prefix on the worker thread. The view expires
+        // on return. The callback must outlive settlement, like pressure.
+        const std::function<void(std::string_view)>* preview = nullptr;
     };
     Ticket submit(std::string_view prompt);
     Ticket submit(std::string_view prompt, const SubmitOptions& options);

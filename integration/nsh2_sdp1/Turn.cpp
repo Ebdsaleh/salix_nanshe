@@ -237,7 +237,6 @@ class Engine final : public IEngine, public ITypedEngine {
         if (model) {
             poll(true);
             limits.pressure = &probe;
-            limits.preview = &turn.preview;
             limits.max_total_tokens = turn.ledger.tokenLimit(opts.max_total_tokens);
             turn.ledger.tokens = limits.max_total_tokens;
         }

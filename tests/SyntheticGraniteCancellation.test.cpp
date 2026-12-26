@@ -15,6 +15,7 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -67,22 +68,30 @@ int main(int argc, char** argv) {
           "model resident before: " + residency(before));
 
     W::Ticket a;
-    std::atomic<int> calls{0};
+    std::promise<void> published;
+    auto bound = published.get_future();
     std::atomic<int> seen{-1};
-    std::function<bool()> pressure = [&] {
-        if (++calls == 21) seen = static_cast<int>(w.cancel(a));
-        return false;
+    // This cycle fixture emits one complete ASCII word per token. Pressure
+    // also runs around prefill batches and cannot count generated output.
+    unsigned emitted = 0;
+    std::string prefix;
+    std::function<void(std::string_view)> preview = [&](std::string_view body) {
+        if (++emitted == 21) {
+            prefix.assign(body);
+            bound.wait();  // publish the ticket before cancellation, even on a fast worker
+            seen = static_cast<int>(w.cancel(a));
+        }
     };
-    W::SubmitOptions code; code.adaptive = true; code.intent = TaskIntent::Code; code.pressure = &pressure;
+    W::SubmitOptions code; code.adaptive = true; code.intent = TaskIntent::Code; code.preview = &preview;
     a = w.submit("Write a C++ program that counts from one to seven forever.", code);
-    // `a` is assigned before the worker can reach checkpoint 21: the first 20 boundaries alone
-    // take far longer than this assignment.
+    published.set_value();
     const auto ra = a.result.get();
     check(seen.load() == static_cast<int>(W::CancelResult::CancelRequested), "cancel accepted from the worker callback");
     check(ra.code == W::ResultCode::Cancelled && ra.has_typed && ra.typed.outcome == TurnOutcome::Cancelled &&
               ra.typed.stop == StopReason::Cancelled,
           "mid-decode request Cancelled: " + describe_result(ra.typed));
-    check(ra.typed.counters.accepted == 21 && !ra.typed.body.empty() && ra.typed.counters.body_bytes == ra.typed.body.size(),
+    check(emitted == 21 && ra.typed.counters.accepted == 21 && ra.typed.body == prefix &&
+              !ra.typed.body.empty() && ra.typed.counters.body_bytes == ra.typed.body.size(),
           "exact partial output retained (21 tokens, " + std::to_string(ra.typed.body.size()) + " bytes)");
     const auto sa = w.status(a);
     check(sa.phase == W::RequestPhase::Finished && sa.cancel_requested && sa.outcome == W::FinalOutcome::Cancelled,

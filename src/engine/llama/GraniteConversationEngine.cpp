@@ -49,6 +49,7 @@ nanshe::core::GenerationResult GraniteConversationEngine::generate(
     request.intent = options.intent;
     request.cancel = options.cancel;
     request.pressure = options.pressure;
+    request.preview = options.preview;
     // Adaptive: prefer leaving older exchanges out of this prompt over starving the answer
     // (e.g. a complete C++ program) of output room. Legacy keeps the first admitted window.
     if (options.adaptive)
@@ -139,6 +140,7 @@ nanshe::core::GenerationResult GraniteConversationEngine::generate_turn(
     options.client_deadline_ms = typed.client_deadline_ms;
     options.cancel = typed.cancel;
     options.pressure = typed.pressure;
+    options.preview = typed.preview;
     return generate(std::string(prompt), options);
 }
 

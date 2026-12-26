@@ -283,6 +283,7 @@ void InferenceWorker::run() noexcept {
                 turn.client_deadline_ms = options.client_deadline_ms;
                 turn.cancel = cancel_flag.get();
                 turn.pressure = options.pressure;
+                turn.preview = options.preview;
                 turn.max_total_tokens = options.token_ceiling;
                 outcome.typed = job.kind == InferenceDispatchQueue::Job::Kind::Stage
                                     ? typed->generate_stage(job.system, job.prompt, turn)
