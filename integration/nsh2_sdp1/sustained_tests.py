@@ -365,6 +365,45 @@ class Sustained(unittest.TestCase):
             self.settle(self.start("loaded", "--pool-mib=96"))
             self.idle()
 
+    def test_staggered_active_crash_with_waiter_and_restarted_conversation(self):
+        # Preserve a committed pin, then kill the active controller after
+        # admission while another model child waits for its memory. The
+        # kernel lease must disappear with the crashed endpoint, not by PID
+        # timeout or by treating the old Final as a receipt.
+        self.settle(self.start("primary", "--pool-mib=96"))
+        trusted = self.pins["primary"]
+        active = self.start("primary", "--pool-mib=96", kind="partial")
+        waiting = self.launch("secondary", "--pool-mib=96", "--pool-wait-ms=5000")
+        self.depth(1)
+        self.submit(active, "x" * 850)
+        active[1].kill()
+        active[1].wait(timeout=4)
+        self.receive(waiting)
+        self.depth(0)
+        self.settle(waiting)
+        self.idle()
+        self.assertEqual(self.pins["primary"], trusted)
+        self.settle(self.start("primary", "--pool-mib=96"))
+        self.assertNotEqual(self.pins["primary"], trusted)
+        self.idle()
+
+    def test_stale_live_lease_does_not_grant_on_expiry(self):
+        holder = self.start("holder", "--pool-mib=96", "--lease-ms=500")
+        self.wait_for(lambda: status("pool")["expired"] == 1)
+        waiting = self.launch("waiting", "--pool-mib=96", "--pool-wait-ms=5000")
+        self.depth(1)
+        # A live process with an expired lease is still charged. Expiry
+        # revokes its right to commit, but cannot prove process retirement.
+        self.assertEqual(status("pool")["active"], 1)
+        self.submit(holder)
+        refused = self.verify(holder, 4)
+        self.assertEqual(refused["stop"], 9)
+        self.receive(waiting)
+        self.settle(waiting)
+        self.idle()
+        self.settle(self.start("holder", "--pool-mib=96"))
+        self.idle()
+
     def test_pressure_restart_and_isolated_receipts(self):
         for key in ("west", "east"):
             self.settle(self.start(key))
