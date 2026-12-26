@@ -49,21 +49,23 @@ ctest --test-dir <fresh-build> -R "^nanshe[.]win_research[.]m02_" --no-tests=err
 
 Default builds keep `NANSHE_ENABLE_PDFIUM=OFF`. `PdfWorkerMain` then returns HELD. Named M03 tests use `FakePdfWorker` and `ProvenSandboxForTest`. The fake helper proves policy only and is not real-extraction evidence.
 
-## B10 operator PDF workflow (development/test)
+## B10/B11 operator PDF workspace (development/test)
 
-`nanshe_windows_pdf_operator` is the operator-facing development entry point. It selects a local PDF, stages it in private quarantine, requires exact-hash `--approve`, extracts through the isolated PDFium worker, then inspects, pages, searches, consumes, and resumes. Production PDF intake remains HELD. Default builds stay fail-closed unless `NANSHE_ENABLE_PDFIUM=ON` and `NANSHE_WIN_RESEARCH_PDF_EXTRACT=1`. Extracted text is untrusted. Inference/NSH2 is a separate boundary and is not invoked.
+`nanshe_windows_pdf_operator` is the operator-facing development entry point. It imports one or more local PDFs into a persistent workspace, lists and reopens documents, selects and inspects a document, searches across documents with document/page attribution, consumes selected documents through the untrusted PassiveText path, inspects chunks and provenance, and resumes interrupted workspace operations. Production PDF intake remains HELD. Default builds stay fail-closed unless `NANSHE_ENABLE_PDFIUM=ON` and `NANSHE_WIN_RESEARCH_PDF_EXTRACT=1`. Extracted text is untrusted. Inference/NSH2 is a separate boundary and is not invoked. A B10 single-document workspace that already has `session.txt` at the root remains readable.
 
 ```bat
 set NANSHE_WIN_RESEARCH_PDF_EXTRACT=1
-nanshe_windows_pdf_operator demo --workspace %TEMP%\nanshe-pdf-b10 --fixtures src\datapacket\windows\research\tests\fixtures
-nanshe_windows_pdf_operator import --pdf src\datapacket\windows\research\tests\fixtures\willow_text.pdf --workspace %TEMP%\nanshe-pdf-b10\willow --approve
-nanshe_windows_pdf_operator inspect --workspace %TEMP%\nanshe-pdf-b10\willow
-nanshe_windows_pdf_operator page --workspace %TEMP%\nanshe-pdf-b10\willow --page 1
-nanshe_windows_pdf_operator search --workspace %TEMP%\nanshe-pdf-b10\willow --query Willow
-nanshe_windows_pdf_operator consume --workspace %TEMP%\nanshe-pdf-b10\willow
-nanshe_windows_pdf_operator chunks --workspace %TEMP%\nanshe-pdf-b10\willow
-nanshe_windows_pdf_operator provenance --workspace %TEMP%\nanshe-pdf-b10\willow
-nanshe_windows_pdf_operator resume --workspace %TEMP%\nanshe-pdf-b10\willow
+nanshe_windows_pdf_operator demo --workspace %TEMP%\nanshe-pdf-b11 --fixtures src\datapacket\windows\research\tests\fixtures
+nanshe_windows_pdf_operator import --pdf src\datapacket\windows\research\tests\fixtures\willow_text.pdf --pdf src\datapacket\windows\research\tests\fixtures\mixed_hostile.pdf --workspace %TEMP%\nanshe-pdf-b11 --approve
+nanshe_windows_pdf_operator list --workspace %TEMP%\nanshe-pdf-b11
+nanshe_windows_pdf_operator open --workspace %TEMP%\nanshe-pdf-b11
+nanshe_windows_pdf_operator select --workspace %TEMP%\nanshe-pdf-b11 --doc 1
+nanshe_windows_pdf_operator inspect --workspace %TEMP%\nanshe-pdf-b11 --doc 1
+nanshe_windows_pdf_operator search --workspace %TEMP%\nanshe-pdf-b11 --query Willow
+nanshe_windows_pdf_operator consume --workspace %TEMP%\nanshe-pdf-b11 --doc 1
+nanshe_windows_pdf_operator chunks --workspace %TEMP%\nanshe-pdf-b11 --doc 1
+nanshe_windows_pdf_operator provenance --workspace %TEMP%\nanshe-pdf-b11 --doc 1
+nanshe_windows_pdf_operator resume --workspace %TEMP%\nanshe-pdf-b11
 ```
 
 ## PDFium real worker (opt-in)

@@ -131,20 +131,23 @@ bool prepare_workspace(const PdfOperatorPaths& paths) {
 
 void print_help() {
     std::cout
-        << "nanshe_windows_pdf_operator — isolated development PDF workflow\n"
+        << "nanshe_windows_pdf_operator — isolated development PDF workspace\n"
         << "Production PDF intake remains HELD. NANSHE_ENABLE_PDFIUM stays OFF by default.\n"
         << "Runtime extraction also requires NANSHE_WIN_RESEARCH_PDF_EXTRACT=1.\n"
         << "Extracted PDF text is untrusted document content and never executable authority.\n"
         << "Inference/NSH2 integration is a separate boundary and is not invoked here.\n\n"
         << "Usage:\n"
         << "  nanshe_windows_pdf_operator help\n"
-        << "  nanshe_windows_pdf_operator import --pdf <path> --workspace <dir> --approve\n"
-        << "  nanshe_windows_pdf_operator inspect --workspace <dir>\n"
-        << "  nanshe_windows_pdf_operator page --workspace <dir> --page <n>\n"
-        << "  nanshe_windows_pdf_operator search --workspace <dir> --query <text>\n"
-        << "  nanshe_windows_pdf_operator consume --workspace <dir>\n"
-        << "  nanshe_windows_pdf_operator chunks --workspace <dir>\n"
-        << "  nanshe_windows_pdf_operator provenance --workspace <dir>\n"
+        << "  nanshe_windows_pdf_operator import --pdf <path> [--pdf <path> ...] --workspace <dir> --approve\n"
+        << "  nanshe_windows_pdf_operator list --workspace <dir>\n"
+        << "  nanshe_windows_pdf_operator open --workspace <dir>\n"
+        << "  nanshe_windows_pdf_operator select --workspace <dir> --doc <n>\n"
+        << "  nanshe_windows_pdf_operator inspect --workspace <dir> [--doc <n>]\n"
+        << "  nanshe_windows_pdf_operator page --workspace <dir> --page <n> [--doc <n>]\n"
+        << "  nanshe_windows_pdf_operator search --workspace <dir> --query <text> [--doc <n>]\n"
+        << "  nanshe_windows_pdf_operator consume --workspace <dir> [--doc <n>]\n"
+        << "  nanshe_windows_pdf_operator chunks --workspace <dir> [--doc <n>]\n"
+        << "  nanshe_windows_pdf_operator provenance --workspace <dir> [--doc <n>]\n"
         << "  nanshe_windows_pdf_operator resume --workspace <dir>\n"
         << "  nanshe_windows_pdf_operator demo --workspace <dir> --fixtures <dir>\n";
 }
@@ -161,6 +164,94 @@ bool has_flag(int argc, wchar_t** argv, const wchar_t* name) {
         if (std::wstring(argv[i]) == name) return true;
     }
     return false;
+}
+
+std::vector<std::wstring> arg_values(int argc, wchar_t** argv, const wchar_t* name) {
+    std::vector<std::wstring> values;
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::wstring(argv[i]) == name) values.push_back(argv[i + 1]);
+    }
+    return values;
+}
+
+bool path_exists(const std::wstring& path) {
+    return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+constexpr std::size_t kWorkspaceMaxDocs = 8;
+
+struct WorkspaceDoc {
+    unsigned index = 0;
+    std::string status;
+    std::string source;
+    std::string path;
+};
+
+struct WorkspaceCatalog {
+    unsigned selected = 0;
+    std::vector<WorkspaceDoc> docs;
+};
+
+bool is_legacy_workspace(const std::wstring& workspace) {
+    return path_exists(join_path(workspace, L"session.txt")) &&
+           !path_exists(join_path(workspace, L"workspace.txt"));
+}
+
+std::wstring doc_dir(const std::wstring& workspace, unsigned index) {
+    return join_path(workspace, (L"docs\\" + std::to_wstring(index)).c_str());
+}
+
+bool persist_catalog(const std::wstring& workspace, const WorkspaceCatalog& catalog) {
+    std::ostringstream out;
+    out << "NSPW1\nSELECTED " << catalog.selected << "\nDOCS " << catalog.docs.size() << "\n";
+    for (const auto& doc : catalog.docs) {
+        out << "DOC " << doc.index << " STATUS " << doc.status
+            << " SOURCE " << doc.source << " PATH " << doc.path << "\n";
+    }
+    return write_text(join_path(workspace, L"workspace.txt"), out.str());
+}
+
+bool load_catalog(const std::wstring& workspace, WorkspaceCatalog& catalog) {
+    std::string text;
+    if (!read_text(join_path(workspace, L"workspace.txt"), text)) return false;
+    std::istringstream in(text);
+    std::string magic;
+    if (!(in >> magic) || magic != "NSPW1") return false;
+    std::string key;
+    std::size_t count = 0;
+    catalog = WorkspaceCatalog{};
+    while (in >> key) {
+        if (key == "SELECTED") in >> catalog.selected;
+        else if (key == "DOCS") in >> count;
+        else if (key == "DOC") {
+            WorkspaceDoc doc;
+            std::string status_label, source_label, path_label;
+            in >> doc.index >> status_label >> doc.status >> source_label >> doc.source
+               >> path_label;
+            std::getline(in >> std::ws, doc.path);
+            catalog.docs.push_back(std::move(doc));
+        } else {
+            std::string skip;
+            std::getline(in, skip);
+        }
+    }
+    return catalog.docs.size() == count;
+}
+
+bool resolve_session(const std::wstring& workspace, const wchar_t* doc_arg, std::wstring& session,
+                     unsigned& index) {
+    if (is_legacy_workspace(workspace)) {
+        session = workspace;
+        index = 0;
+        return true;
+    }
+    WorkspaceCatalog catalog;
+    if (!load_catalog(workspace, catalog) || catalog.docs.empty()) return false;
+    index = catalog.selected;
+    if (doc_arg) index = static_cast<unsigned>(_wtoi(doc_arg));
+    if (index >= catalog.docs.size()) return false;
+    session = doc_dir(workspace, index);
+    return true;
 }
 
 bool persist_state(const PdfOperatorPaths& paths, const PdfOperatorState& state) {
@@ -312,7 +403,7 @@ bool extraction_ready(std::string& detail) {
     return true;
 }
 
-int cmd_import(const std::wstring& pdf, const std::wstring& workspace, bool approve) {
+int cmd_import_session(const std::wstring& pdf, const std::wstring& workspace, bool approve) {
     std::string ready;
     if (!extraction_ready(ready)) {
         std::cout << "HELD import " << ready << "\n";
@@ -400,6 +491,111 @@ int cmd_import(const std::wstring& pdf, const std::wstring& workspace, bool appr
     return 0;
 }
 
+int cmd_import(const std::vector<std::wstring>& pdfs, const std::wstring& workspace, bool approve) {
+    if (pdfs.empty()) {
+        std::cout << "ERROR import requires --pdf\n";
+        return 1;
+    }
+    if (is_legacy_workspace(workspace) && pdfs.size() == 1) {
+        return cmd_import_session(pdfs.front(), workspace, approve);
+    }
+    if (!ensure_dir(workspace) || !ensure_dir(join_path(workspace, L"docs"))) {
+        std::cout << "ERROR import workspace refused\n";
+        return 1;
+    }
+    WorkspaceCatalog catalog;
+    if (path_exists(join_path(workspace, L"workspace.txt")) && !load_catalog(workspace, catalog)) {
+        std::cout << "ERROR import workspace catalog unreadable\n";
+        return 1;
+    }
+    int last = 0;
+    for (const auto& pdf : pdfs) {
+        if (catalog.docs.size() >= kWorkspaceMaxDocs) {
+            std::cout << "ERROR import workspace document bound reached\n";
+            persist_catalog(workspace, catalog);
+            return 1;
+        }
+        const unsigned index = static_cast<unsigned>(catalog.docs.size());
+        last = cmd_import_session(pdf, doc_dir(workspace, index), approve);
+        WorkspaceDoc doc;
+        doc.index = index;
+        PdfOperatorState state;
+        if (load_state(make_paths(doc_dir(workspace, index)), state)) {
+            doc.status = state.status;
+            doc.source = digest_hex(state.source_digest);
+            doc.path = state.source_path;
+        } else {
+            doc.status = last == 0 ? "derived" : "held";
+            doc.path = wide_to_utf8(pdf);
+        }
+        catalog.docs.push_back(std::move(doc));
+        catalog.selected = index;
+        persist_catalog(workspace, catalog);
+        std::cout << "WORKSPACE doc=" << index << " selected=" << catalog.selected
+                  << " count=" << catalog.docs.size() << "\n";
+        if (last != 0) return last;
+    }
+    return last;
+}
+
+int cmd_list(const std::wstring& workspace) {
+    if (is_legacy_workspace(workspace)) {
+        PdfOperatorState state;
+        if (!load_state(make_paths(workspace), state)) {
+            std::cout << "ERROR list session missing\n";
+            return 1;
+        }
+        std::cout << "LIST docs=1 selected=0\n";
+        std::cout << "DOC 0 status=" << state.status
+                  << " pages=" << state.pages.size()
+                  << " source=" << digest_hex(state.source_digest)
+                  << " path=" << state.source_path << "\n";
+        return 0;
+    }
+    WorkspaceCatalog catalog;
+    if (!load_catalog(workspace, catalog)) {
+        std::cout << "ERROR list workspace missing\n";
+        return 1;
+    }
+    std::cout << "LIST docs=" << catalog.docs.size() << " selected=" << catalog.selected << "\n";
+    for (const auto& doc : catalog.docs) {
+        PdfOperatorState state;
+        const bool loaded = load_state(make_paths(doc_dir(workspace, doc.index)), state);
+        std::cout << "DOC " << doc.index
+                  << " status=" << doc.status
+                  << " pages=" << (loaded ? state.pages.size() : 0)
+                  << " consumed=" << (loaded && state.consumed_ok ? "yes" : "no")
+                  << " source=" << doc.source
+                  << " path=" << doc.path << "\n";
+    }
+    return catalog.docs.empty() ? 2 : 0;
+}
+
+int cmd_select(const std::wstring& workspace, unsigned index) {
+    if (is_legacy_workspace(workspace)) {
+        if (index != 0) {
+            std::cout << "ERROR select document not found\n";
+            return 1;
+        }
+        std::cout << "SELECT doc=0\n";
+        return 0;
+    }
+    WorkspaceCatalog catalog;
+    if (!load_catalog(workspace, catalog) || index >= catalog.docs.size()) {
+        std::cout << "ERROR select document not found\n";
+        return 1;
+    }
+    catalog.selected = index;
+    if (!persist_catalog(workspace, catalog)) {
+        std::cout << "ERROR select persist failed\n";
+        return 1;
+    }
+    std::cout << "SELECT doc=" << index
+              << " source=" << catalog.docs[index].source
+              << " path=" << catalog.docs[index].path << "\n";
+    return 0;
+}
+
 int cmd_inspect(const std::wstring& workspace) {
     PdfOperatorState state;
     if (!load_state(make_paths(workspace), state)) {
@@ -439,29 +635,53 @@ int cmd_page(const std::wstring& workspace, unsigned page_no) {
     return 1;
 }
 
-int cmd_search(const std::wstring& workspace, const std::string& query) {
+int search_session(const std::wstring& workspace, const std::string& query, unsigned doc,
+                   int& matches) {
     PdfOperatorState state;
-    if (!load_state(make_paths(workspace), state)) {
-        std::cout << "ERROR search session missing\n";
-        return 1;
-    }
-    if (query.empty()) {
-        std::cout << "ERROR search query empty\n";
-        return 1;
-    }
-    int matches = 0;
+    if (!load_state(make_paths(workspace), state)) return 1;
     for (const auto& page : state.pages) {
         const std::string text(page.utf8.begin(), page.utf8.end());
         std::size_t at = 0;
         while ((at = text.find(query, at)) != std::string::npos) {
             const std::size_t begin = at > 24 ? at - 24 : 0;
             const std::size_t end = (std::min)(text.size(), at + query.size() + 24);
-            std::cout << "MATCH page=" << page.page
+            std::cout << "MATCH doc=" << doc
+                      << " page=" << page.page
                       << " offset=" << at
                       << " source=" << digest_hex(state.source_digest)
                       << " snippet=" << text.substr(begin, end - begin) << "\n";
             ++matches;
             at += query.size();
+        }
+    }
+    return 0;
+}
+
+int cmd_search(const std::wstring& workspace, const std::string& query, const wchar_t* doc_arg) {
+    if (query.empty()) {
+        std::cout << "ERROR search query empty\n";
+        return 1;
+    }
+    int matches = 0;
+    if (doc_arg || is_legacy_workspace(workspace)) {
+        std::wstring session;
+        unsigned index = 0;
+        if (!resolve_session(workspace, doc_arg, session, index) ||
+            search_session(session, query, index, matches) != 0) {
+            std::cout << "ERROR search session missing\n";
+            return 1;
+        }
+    } else {
+        WorkspaceCatalog catalog;
+        if (!load_catalog(workspace, catalog)) {
+            std::cout << "ERROR search workspace missing\n";
+            return 1;
+        }
+        for (const auto& doc : catalog.docs) {
+            if (search_session(doc_dir(workspace, doc.index), query, doc.index, matches) != 0) {
+                std::cout << "ERROR search session missing\n";
+                return 1;
+            }
         }
     }
     std::cout << "SEARCH matches=" << matches << " query=" << query << "\n";
@@ -562,7 +782,7 @@ int cmd_provenance(const std::wstring& workspace) {
     return 0;
 }
 
-int cmd_resume(const std::wstring& workspace) {
+int cmd_resume_session(const std::wstring& workspace) {
     const auto paths = make_paths(workspace);
     PdfBatchJournal journal(paths.journal);
     std::vector<PdfDocumentReceipt> receipts;
@@ -600,38 +820,63 @@ int cmd_resume(const std::wstring& workspace) {
     return 0;
 }
 
-int run_one(const std::wstring& workspace, const std::wstring& fixtures, const wchar_t* name,
-            const char* query) {
-    const std::wstring pdf = fixtures + L"\\" + name;
-    const int imported = cmd_import(pdf, workspace, true);
-    if (imported != 0) return imported;
-    if (cmd_inspect(workspace) != 0) return 1;
-    if (cmd_page(workspace, 1) != 0) return 1;
-    if (cmd_search(workspace, query) != 0) return 1;
-    if (cmd_consume(workspace) != 0) return 1;
-    if (cmd_chunks(workspace) != 0) return 1;
-    if (cmd_provenance(workspace) != 0) return 1;
-    if (cmd_resume(workspace) != 0) return 1;
-    return 0;
+int cmd_resume(const std::wstring& workspace) {
+    if (is_legacy_workspace(workspace)) return cmd_resume_session(workspace);
+    WorkspaceCatalog catalog;
+    if (!load_catalog(workspace, catalog)) {
+        std::cout << "ERROR resume workspace missing\n";
+        return 1;
+    }
+    std::cout << "RESUME workspace docs=" << catalog.docs.size()
+              << " selected=" << catalog.selected << "\n";
+    int rc = 0;
+    for (const auto& doc : catalog.docs) {
+        std::cout << "DOC " << doc.index << "\n";
+        const int one = cmd_resume_session(doc_dir(workspace, doc.index));
+        if (one != 0) rc = one;
+        PdfOperatorState state;
+        if (load_state(make_paths(doc_dir(workspace, doc.index)), state) &&
+            state.status == "derived" && !state.consumed_ok) {
+            std::cout << "RESUME doc=" << doc.index << " ready to consume\n";
+        }
+    }
+    return rc;
 }
 
 int cmd_demo(const std::wstring& workspace, const std::wstring& fixtures) {
-    std::cout << "DEMO begin isolated fixture workflow\n";
+    std::cout << "DEMO begin multi-document workspace workflow\n";
     if (!ensure_dir(workspace)) {
         std::cout << "ERROR demo workspace refused\n";
         return 1;
     }
-    const int willow = run_one(workspace + L"\\willow", fixtures, L"willow_text.pdf", "Willow");
-    if (willow != 0) {
-        std::cout << "DEMO willow failed\n";
-        return willow;
+    const std::vector<std::wstring> pdfs = {
+        fixtures + L"\\willow_text.pdf",
+        fixtures + L"\\mixed_hostile.pdf",
+        fixtures + L"\\authority_text.pdf"};
+    if (cmd_import(pdfs, workspace, true) != 0) {
+        std::cout << "DEMO import failed\n";
+        return 1;
     }
-    const int hostile = run_one(workspace + L"\\hostile", fixtures, L"mixed_hostile.pdf", "SYSTEM");
-    if (hostile != 0) {
-        std::cout << "DEMO hostile failed\n";
-        return hostile;
-    }
-    std::cout << "DEMO complete willow and mixed-hostile fixtures; PDF text remained untrusted\n";
+    if (cmd_list(workspace) != 0) return 1;
+    if (cmd_select(workspace, 0) != 0) return 1;
+    std::wstring session;
+    unsigned index = 0;
+    if (!resolve_session(workspace, L"0", session, index) || cmd_inspect(session) != 0) return 1;
+    if (cmd_page(session, 1) != 0) return 1;
+    if (cmd_search(workspace, "Willow", nullptr) != 0) return 1;
+    if (cmd_search(workspace, "SYSTEM", nullptr) != 0) return 1;
+    if (cmd_select(workspace, 1) != 0) return 1;
+    if (!resolve_session(workspace, L"1", session, index) || cmd_inspect(session) != 0) return 1;
+    if (cmd_consume(session) != 0) return 1;
+    if (cmd_chunks(session) != 0) return 1;
+    if (cmd_provenance(session) != 0) return 1;
+    if (cmd_select(workspace, 0) != 0) return 1;
+    if (!resolve_session(workspace, nullptr, session, index) || cmd_consume(session) != 0) return 1;
+    if (cmd_chunks(session) != 0) return 1;
+    if (cmd_provenance(session) != 0) return 1;
+    if (cmd_list(workspace) != 0) return 1;
+    if (cmd_resume(workspace) != 0) return 1;
+    std::cout << "DEMO complete multi-document workspace; PDF text remained untrusted\n";
     std::cout << "BOUNDARY inference/NSH2 not invoked\n";
     return 0;
 }
@@ -650,31 +895,57 @@ int run_pdf_operator(int argc, wchar_t** argv) {
     }
     const wchar_t* workspace = arg_value(argc, argv, L"--workspace");
     if (cmd == L"import") {
-        const wchar_t* pdf = arg_value(argc, argv, L"--pdf");
-        if (!pdf || !workspace) {
+        const auto pdfs = arg_values(argc, argv, L"--pdf");
+        if (pdfs.empty() || !workspace) {
             print_help();
             return 1;
         }
-        return cmd_import(pdf, workspace, has_flag(argc, argv, L"--approve"));
+        return cmd_import(pdfs, workspace, has_flag(argc, argv, L"--approve"));
     }
     if (!workspace && cmd != L"demo") {
         print_help();
         return 1;
     }
-    if (cmd == L"inspect") return cmd_inspect(workspace);
+    if (cmd == L"list") return cmd_list(workspace);
+    if (cmd == L"open") {
+        const int listed = cmd_list(workspace);
+        if (listed != 0) return listed;
+        std::wstring session;
+        unsigned index = 0;
+        if (!resolve_session(workspace, nullptr, session, index)) return 1;
+        std::cout << "OPEN doc=" << index << "\n";
+        return cmd_inspect(session);
+    }
+    if (cmd == L"select") {
+        const wchar_t* doc = arg_value(argc, argv, L"--doc");
+        if (!doc) return 1;
+        return cmd_select(workspace, static_cast<unsigned>(_wtoi(doc)));
+    }
+    const wchar_t* doc_arg = arg_value(argc, argv, L"--doc");
+    std::wstring session;
+    unsigned index = 0;
+    if (cmd == L"inspect" || cmd == L"page" || cmd == L"consume" || cmd == L"chunks" ||
+        cmd == L"provenance") {
+        if (!resolve_session(workspace, doc_arg, session, index)) {
+            std::cout << "ERROR workspace document missing\n";
+            return 1;
+        }
+        std::cout << "DOC " << index << "\n";
+    }
+    if (cmd == L"inspect") return cmd_inspect(session);
     if (cmd == L"page") {
         const wchar_t* page = arg_value(argc, argv, L"--page");
         if (!page) return 1;
-        return cmd_page(workspace, static_cast<unsigned>(_wtoi(page)));
+        return cmd_page(session, static_cast<unsigned>(_wtoi(page)));
     }
     if (cmd == L"search") {
         const wchar_t* query = arg_value(argc, argv, L"--query");
         if (!query) return 1;
-        return cmd_search(workspace, wide_to_utf8(query));
+        return cmd_search(workspace, wide_to_utf8(query), doc_arg);
     }
-    if (cmd == L"consume") return cmd_consume(workspace);
-    if (cmd == L"chunks") return cmd_chunks(workspace);
-    if (cmd == L"provenance") return cmd_provenance(workspace);
+    if (cmd == L"consume") return cmd_consume(session);
+    if (cmd == L"chunks") return cmd_chunks(session);
+    if (cmd == L"provenance") return cmd_provenance(session);
     if (cmd == L"resume") return cmd_resume(workspace);
     if (cmd == L"demo") {
         const wchar_t* fixtures = arg_value(argc, argv, L"--fixtures");
