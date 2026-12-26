@@ -365,6 +365,32 @@ class Sustained(unittest.TestCase):
             self.settle(self.start("loaded", "--pool-mib=96"))
             self.idle()
 
+    def test_cancelled_waiter_then_crashed_holder_releases_next(self):
+        # Three independent controller processes: a loaded model, a cancelled
+        # FIFO head and a surviving waiter. Cancellation must not retain a
+        # ticket; subsequent process death must release the kernel reservation.
+        holder = self.start("holder", "--pool-mib=96")
+        cancelled = self.launch("cancelled", "--pool-mib=96", "--pool-wait-ms=5000")
+        self.depth(1)
+        survivor = self.launch("survivor", "--pool-mib=96", "--pool-wait-ms=5000")
+        self.depth(2)
+        (self.root / "cancelled" / "stop").touch()
+        rejected = self.receive(cancelled, "load_cancelled")
+        self.assertEqual(rejected["code"], 54)
+        self.depth(1)
+        self.assertEqual(status("pool")["active"], 1)
+        holder[1].kill()
+        holder[1].wait(timeout=4)
+        self.receive(survivor)
+        self.depth(0)
+        self.settle(survivor)
+        self.idle()
+        self.assertFalse((self.root / "cancelled" / (A + ".sdp")).exists())
+        self.assertFalse((self.root / "holder" / (A + ".sdp")).exists())
+        self.settle(self.start("cancelled", "--pool-mib=96"))
+        self.settle(self.start("holder", "--pool-mib=96"))
+        self.idle()
+
     def test_staggered_active_crash_with_waiter_and_restarted_conversation(self):
         # Preserve a committed pin, then kill the active controller after
         # admission while another model child waits for its memory. The
