@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 
+from model_catalog import Catalog
 from resident import Session, arguments
 from witness import STARTUP_CODES, check, safe_literal
 
@@ -89,6 +90,7 @@ class Connection(Session):
 
     def __init__(self, owner):
         self.client = owner
+        self.used = 0
         self.wake = owner.wake
         self.stop_on_preview = False
         super().__init__(owner.args)
@@ -179,6 +181,7 @@ class Bridge:
         self.args = args
         args.endpoint = args.endpoint.absolute()
         args.model = args.model.absolute()
+        self.catalog = Catalog(args, unique) if args.catalog else None
         self.inbox = queue.Queue(16)
         self.wake = self.signal = None
         if os.name != "nt":
@@ -202,12 +205,14 @@ class Bridge:
         print(json.dumps(row, ensure_ascii=True, separators=(",", ":")), flush=True)
 
     def status(self, event="status"):
-        self.send(event, capabilities=self.capabilities, key=self.args.key,
+        extra = {"catalog": self.catalog.status()} if self.catalog else {}
+        self.send(event, capabilities=self.capabilities, key=self.args.key, **extra,
                   accounting=self.book.status(bool(self.conn)) if self.book else None,
                   pid=self.conn.proc.pid if self.conn else None,
                   remaining=self.remaining, last=self.last, pin=self.args.pin)
 
     def connect(self):
+        self.args.transition = False
         self.phase = "connecting"
         self.send("connecting")
         self.capabilities = discover(self.args.endpoint, self.args.profile)
@@ -215,6 +220,10 @@ class Bridge:
         self.conn = Connection(self)
         self.book = self.conn.book
         check(self.conn.notice(125) == b"\0")
+        if self.catalog:
+            self.catalog.loaded()
+            self.book.bind(self.catalog.entries[self.catalog.current], "answer", self.catalog.generation,
+                           "loaded", self.catalog.pool)
         self.remaining = len(self.conn.channels)
         self.phase = "ready"
         self.deadline = time.monotonic() + 59
@@ -245,6 +254,13 @@ class Bridge:
         if self.phase == "delivery":
             reason = "receipt_missing"
         self.phase = "held" if uncertain or (old and code is None) else "offline"
+        if self.catalog and old:
+            if self.phase == "held" and code is None:
+                self.catalog.pending = True
+            else:
+                self.catalog.retired()
+        if self.catalog:
+            self.catalog.target = None
         self.send("disconnected", reason=STARTUP_CODES.get(code, reason), exit=code,
                   uncertain=uncertain, recoverable=self.phase == "offline",
                   pin=self.args.pin)
@@ -261,10 +277,109 @@ class Bridge:
             return
         self.dispatch(msg)
 
+    def switch(self, mid):
+        """Only called between settled turns. Never start a successor on uncertain retirement."""
+        catalog = self.catalog
+        self.phase = "transition"
+        self.ticket = "load-" + secrets.token_hex(12)
+        old, self.conn = self.conn, None
+        self.cancel_load = False
+        if old:
+            try:
+                old.command(b"Q")
+            except ERRORS:
+                pass
+            try:
+                code = old.close()
+            except ERRORS:
+                code = None
+            if code != 0:
+                catalog.pending = True
+                self.phase = "held"
+                self.exit_error = True
+                self.send("transition_failed", reason="retirement_unconfirmed")
+                self.active = self.ticket = None
+                return False
+            catalog.retired()
+        self.capabilities = None
+        self.book.serial = None
+        self.book.resources = dict(rss_bytes=None, peak_bytes=None, sampled_at=None)
+        catalog.configure(self.args, mid)
+        candidate = None
+        code = None
+        try:
+            caps = discover(self.args.endpoint, self.args.profile)
+            self.args.transition = True
+            candidate = Connection(self)
+            if not candidate.port:
+                check(candidate.notice(5) == b"L")
+            self.send("loading", model=mid, pid=candidate.proc.pid, catalog=catalog.status())
+            deadline = time.monotonic() + 125
+            while time.monotonic() < deadline:
+                self.controls()
+                if self.cancel_load or self.closing:
+                    break
+                if candidate.port:
+                    ready = candidate.port.io(b"C")
+                    if not ready:
+                        time.sleep(.002)
+                else:
+                    ready = select.select([candidate.control], [], [], .002)[0]
+                if not ready:
+                    continue
+                check(candidate.notice(1) == b"\0")
+                catalog.loaded()
+                self.controls()
+                if self.cancel_load or self.closing:
+                    break
+                self.capabilities = caps
+                candidate.book = self.book
+                self.conn = candidate
+                self.ticket = None
+                self.send("loaded", model=mid, generation=catalog.generation)
+                return True
+        except ERRORS:
+            pass
+        if candidate:
+            try:
+                candidate.command(b"Q")
+            except ERRORS:
+                pass
+            try:
+                if not candidate.port:
+                    # Keep the controller alive while startup consumes the Stop.
+                    candidate.proc.wait(timeout=12)
+                    if not catalog.current and select.select([candidate.control], [], [], 0)[0]:
+                        try:
+                            if candidate.notice(1) == b"\0":
+                                catalog.loaded()
+                        except ERRORS:
+                            pass
+                code = candidate.close()
+            except ERRORS:
+                pass
+            if code is None or (candidate.port and code == -1):
+                catalog.pending = True
+                self.exit_error = True
+            else:
+                catalog.retired()
+        catalog.target = None
+        self.phase = "held" if catalog.pending else "ready"
+        reason = "retirement_unconfirmed" if catalog.pending else STARTUP_CODES.get(code, "load_failed")
+        cancelled = (self.cancel_load or self.closing) and not catalog.pending and code in (0, 54)
+        if reason in ("profile_mismatch", "gguf_header", "gguf_metadata", "context_size", "asset_changed"):
+            catalog.faults[mid] = reason
+        self.send("transition_cancelled" if cancelled else "transition_failed", model=mid,
+                  reason="cancelled" if cancelled else reason, exit=code, committed=False,
+                  pin=self.args.pin, catalog=catalog.status())
+        self.active = self.ticket = None
+        self.deadline = time.monotonic() + 59
+        return False
+
     def dispatch(self, msg):
         if msg is None:
             self.closing = True
-            if self.active:
+            if self.active and self.conn:
                 self.conn.stop = True
             return
         if msg.get("session") != self.epoch:
@@ -272,6 +387,8 @@ class Bridge:
         op = msg.get("op")
         required = {"diag": {"turn"}, "status": set(), "close": set(), "recover": set(),
                     "submit": {"request", "text"}, "cancel": {"request", "ticket"}}
+        if op == "submit" and self.catalog and "selection" in msg:
+            required["submit"].add("selection")
         if op == "submit" and "settings" in msg:
             required["submit"].add("settings")
         if type(op) is not str or op not in required or set(msg) != required[op] | {"op", "session"}:
@@ -285,18 +402,27 @@ class Bridge:
             return self.status()
         if op == "close":
             self.closing = True
-            if self.active:
+            if self.active and self.conn:
                 self.conn.stop = True
             return
         if op == "recover":
             if self.phase != "offline":
                 return self.reject("recovery_unavailable")
+            if self.catalog:
+                mid = self.catalog.initial
+                why = self.catalog.reason(mid)
+                if why or self.catalog.attempts >= 16:
+                    return self.reject(why or "transition_limit")
+                self.catalog.configure(self.args, mid)
             self.epoch = secrets.token_hex(16)
             return self.connect()
         rid = msg["request"]
         if type(rid) is not int or not 1 <= rid <= 2147483647:
             return self.reject("request_id")
         if op == "cancel":
+            if self.phase == "transition" and rid == self.active and msg["ticket"] == self.ticket and not self.cancel_load:
+                self.cancel_load = True
+                return self.send("stop_requested")
             if (self.phase != "running" or rid != self.active or msg["ticket"] != self.ticket
                     or self.conn.stop):
                 return self.reject("not_active")
@@ -322,11 +448,35 @@ class Bridge:
                     or any(type(policy[k]) is not bool for k in flags)):
                 return self.reject("settings")
             permissions = 16 + sum(1 << i for i, k in enumerate(flags) if policy[k])
+        if self.catalog:
+            try:
+                operation = self.catalog.operation(self.args.endpoint, text, permissions)
+            except ERRORS:
+                return self.reject("plan_unavailable")
+            if ((operation in ("list", "search") and not permissions & 1) or
+                    (operation == "research" and permissions & 6 != 6)):
+                return self.reject("operation_disabled")
+            selection = msg.get("selection", {"role": self.catalog.routes.get(operation, "answer")})
+            mid, why = self.catalog.select(selection)
+            if why:
+                return self.reject(why)
+            reuse = mid == self.catalog.current
+            if not reuse and self.catalog.attempts >= 16:
+                return self.reject("transition_limit")
+            self.active = self.last = rid
+            if reuse:
+                self.catalog.entries[mid]["reuses"] += 1
+            elif not self.switch(mid):
+                return
+            self.book.meta["plan"] = operation
+            self.book.bind(self.catalog.entries[mid], selection["role"], self.catalog.generation,
+                           "reuse" if reuse else "loaded", self.catalog.pool)
         self.conn.permissions = permissions
         self.active = self.last = rid
         self.phase = "negotiating"
         self.conn.stop = False
-        channel = self.conn.channels[-self.remaining]
+        channel = self.conn.channels[self.conn.used]
+        self.conn.used += 1
         self.remaining -= 1
         self.conn.exchange(channel, text)
         self.deadline = time.monotonic() + 59
@@ -346,6 +496,8 @@ class Bridge:
                             self.disconnect("yielded")
                         elif time.monotonic() >= self.deadline:
                             self.disconnect("idle_timeout", True)
+                    elif self.phase == "ready" and time.monotonic() >= self.deadline:
+                        self.disconnect("idle_timeout")
                     try:
                         msg = self.inbox.get(timeout=.025)
                     except queue.Empty:
@@ -359,9 +511,13 @@ class Bridge:
         finally:
             if self.conn:
                 self.disconnect("closed", True)
-        self.send("closed")
+        self.send("closed", **({"catalog": self.catalog.status()} if self.catalog else {}))
         return 2 if self.phase == "held" or self.exit_error else 0
 
 
 if __name__ == "__main__":
-    sys.exit(Bridge(arguments()).run())
+    try:
+        bridge = Bridge(arguments(catalog=True))
+    except (ValueError, OSError, RecursionError):
+        sys.exit("Invalid or unavailable launch configuration")
+    sys.exit(bridge.run())

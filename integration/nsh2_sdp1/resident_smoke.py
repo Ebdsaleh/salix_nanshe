@@ -18,14 +18,14 @@ KEY = "f" * 32
 
 
 class Client:
-    def __init__(self, root, model, pin="new", profile="granite"):
+    def __init__(self, root, model, pin="new", profile="granite", extra=()):
         self.events = queue.Queue(128)
         self.expected_exit = 0
         self.seq = 0
         self.session = None
         self.proc = subprocess.Popen([
             sys.executable, "-B", Path(__file__).with_name("resident_client.py"), EXE,
-            root, KEY, profile, model, "--threads", "1", "--tokens", "512", "--pin", pin
+            root, KEY, profile, model, "--threads", "1", "--tokens", "512", "--pin", pin, *extra
         ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
         def read():

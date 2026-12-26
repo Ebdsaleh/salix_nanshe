@@ -152,7 +152,8 @@ class Session:
         self.control, child = pair()
         self.channels, ends = zip(*(pair() for _ in range(16)))
         fds = tuple(x.fileno() for x in ends)
-        argv = [args.endpoint, "--resident", args.store, args.key, args.pin, "chat", "offline",
+        launch = "--resident-switch" if getattr(args, "transition", False) else "--resident"
+        argv = [args.endpoint, launch, args.store, args.key, args.pin, "chat", "offline",
                 args.profile, args.model, ",".join(map(str, fds)), "--startup-v1",
                 "--threads=" + str(args.threads), "--tokens=" + str(args.tokens)]
         if args.pool_mib:
@@ -310,7 +311,7 @@ class Session:
         return self.proc.wait(timeout=12)
 
 
-def arguments():
+def arguments(*, catalog=False):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("endpoint", type=Path)
     p.add_argument("store", type=Path)
@@ -321,6 +322,8 @@ def arguments():
     p.add_argument("--threads", type=int, default=2)
     p.add_argument("--tokens", type=int, default=128)
     p.add_argument("--pool-mib", type=int)
+    if catalog:
+        p.add_argument("--catalog", type=Path)
     args = p.parse_args()
     check(re.fullmatch("[a-f0-9]{32}", args.key) and int(args.key, 16))
     check(args.pin == "new" or re.fullmatch("[a-f0-9]{64}", args.pin))

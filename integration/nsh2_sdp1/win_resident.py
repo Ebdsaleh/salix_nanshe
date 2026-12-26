@@ -13,14 +13,15 @@ class WindowsPort:
         self.handle = c.c_void_p()
         u = c.c_uint32
         pid = u()
-        self.dll.resident_start.argtypes = [
+        launch = self.dll.resident_begin if getattr(args, "transition", False) else self.dll.resident_start
+        launch.argtypes = [
             c.POINTER(c.c_void_p), c.c_wchar_p, c.c_wchar_p, c.c_char_p, c.c_char_p,
             c.c_wchar_p, u, u, u, u, c.POINTER(u)]
         self.dll.resident_io.argtypes = [c.c_void_p, c.c_char, c.c_void_p, u, u]
         self.dll.resident_close.argtypes = [c.c_void_p]
         values = (args.threads, args.tokens, args.pool_mib or 0)
         check(all(0 <= v < 2**32 for v in values) and args.tokens > 0)
-        if self.dll.resident_start(c.byref(self.handle), str(exe), str(args.store.absolute()),
+        if launch(c.byref(self.handle), str(exe), str(args.store.absolute()),
                                    args.key.encode(), args.pin.encode(), str(args.model.absolute()),
                                    args.profile == "qwen4", *values, c.byref(pid)):
             raise RuntimeError("Windows resident startup failed")

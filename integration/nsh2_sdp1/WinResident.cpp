@@ -3,6 +3,7 @@
 #include "WinLaunch.h"
 #include <algorithm>
 #include <cstdio>
+#include <future>
 
 namespace {
 using namespace interop;
@@ -11,9 +12,32 @@ struct Operator {
     std::string path, file;
     Child child;
     std::unique_ptr<Link> turn;
-    explicit Operator(const Options &o)
+    std::atomic<bool> stopping{false};
+    bool startupFailed = false;
+    std::future<void> connecting;
+    Operator(const Options &o, bool defer)
         : path(o.residentPath), file(o.key + ".sdp"), child(o) {
-        child.connect(now() + o.policy.loadMs);
+        const auto limit = now() + o.policy.loadMs;
+        if (defer) {
+            connecting = std::async(std::launch::async, [this, limit] {
+                child.connect(limit, &stopping);
+            });
+        } else {
+            child.connect(limit);
+        }
+    }
+    void settle() {
+        if (!connecting.valid()) return;
+        try {
+            connecting.get();
+        } catch (...) {
+            startupFailed = true;
+            throw;
+        }
+    }
+    ~Operator() {
+        stopping.store(true);
+        if (connecting.valid()) connecting.wait();
     }
 };
 template<class F> int checked(F f) noexcept {
@@ -28,7 +52,7 @@ template<class F> int checked(F f) noexcept {
 }
 }
 #define API_FN extern "C" __declspec(dllexport) int __cdecl
-API_FN resident_start(Operator **out, const wchar_t *exe, const wchar_t *path, const char *key,
+static int start(bool defer, Operator **out, const wchar_t *exe, const wchar_t *path, const char *key,
                       const char *pin, const wchar_t *model, unsigned qwen, unsigned threads,
                       unsigned tokens, unsigned pool, DWORD *pid) noexcept {
     return checked([&] {
@@ -45,17 +69,38 @@ API_FN resident_start(Operator **out, const wchar_t *exe, const wchar_t *path, c
         o.policy.tokens = tokens;
         o.policy.poolMiB = pool;
         o.policy.poolWaitMs = pool ? 5000 : 0;
-        auto instance = std::make_unique<Operator>(o);
-        *pid = instance->child.link().identity();
+        auto instance = std::make_unique<Operator>(o, defer);
+        *pid = defer ? GetProcessId(instance->child.process()) : instance->child.link().identity();
         *out = instance.release();
         return 0;
     });
+}
+API_FN resident_start(Operator **out, const wchar_t *exe, const wchar_t *path, const char *key,
+                      const char *pin, const wchar_t *model, unsigned qwen, unsigned threads,
+                      unsigned tokens, unsigned pool, DWORD *pid) noexcept {
+    return start(false, out, exe, path, key, pin, model, qwen, threads, tokens, pool, pid);
+}
+API_FN resident_begin(Operator **out, const wchar_t *exe, const wchar_t *path, const char *key,
+                      const char *pin, const wchar_t *model, unsigned qwen, unsigned threads,
+                      unsigned tokens, unsigned pool, DWORD *pid) noexcept {
+    return start(true, out, exe, path, key, pin, model, qwen, threads, tokens, pool, pid);
 }
 // Buffer length is either input length or output capacity. Never share
 // ownership of a C++ object or a pending kernel buffer with Python.
 API_FN resident_io(Operator *op, char action, unsigned char *data, unsigned size, unsigned ms) noexcept {
     return checked([&]() -> int {
         NSH_LOCAL_CHECK(op && data && size && size <= maxMessage && ms && ms <= 250000);
+        if (op->connecting.valid()) {
+            if (action == 'Q') {
+                op->stopping.store(true);
+                return 0;
+            }
+            NSH_LOCAL_CHECK(action == 'C');
+            if (op->connecting.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+                return 0;
+            op->settle();
+        }
+        NSH_LOCAL_CHECK(!op->startupFailed);
         auto &control = op->child.link();
         const Id limit = now() + ms;
         auto deliver = [&](const Bytes &b) {
@@ -98,6 +143,19 @@ API_FN resident_close(Operator *op) noexcept {
     return checked([&] {
         NSH_LOCAL_CHECK(op);
         op->turn.reset();
+        const bool interrupted = op->connecting.valid();
+        op->stopping.store(true);
+        try { op->settle(); } catch (...) { /* Require positive process retirement below. */ }
+        if (op->startupFailed || interrupted) {
+            // Wait for an observed exit rather than inferring success from a pipe close.
+            op->child.disconnect();
+            const auto process = op->child.process();
+            NSH_LOCAL_CHECK(WaitForSingleObject(process, 12000) == WAIT_OBJECT_0);
+            DWORD code = 0;
+            NSH_LOCAL_CHECK(GetExitCodeProcess(process, &code) && code <= 255);
+            op->child.retire(now() + 12000, code);
+            return static_cast<int>(code);
+        }
         op->child.disconnect();
         op->child.retire(now() + 12000);
         return 0;

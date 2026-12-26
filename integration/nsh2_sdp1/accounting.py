@@ -28,10 +28,14 @@ class Accounting:
         self.resources = dict(rss_bytes=None, peak_bytes=None, sampled_at=None)
         self.serial = None
 
+    def bind(self, spec, role, generation, decision, pool):
+        self.meta.update(model=spec["id"], profile=spec["profile"], tokenizer=spec["tokenizer"],
+                         role=role, generation=generation, admission=decision, pool_mib=pool)
+
     def start(self, request):
         if self.active or request in self.turns or len(self.turns) >= 16:
             raise ValueError("invalid accounting lifecycle")
-        self.active = self.turns[request] = dict(request=request, correlation=None, ticket=None,
+        self.active = self.turns[request] = dict(self.meta, request=request, correlation=None, ticket=None,
             result="active", committed=False, operations=[], complete=False)
         self.seq = 0
         self.lost = self.ended = False
@@ -75,7 +79,7 @@ class Accounting:
                 raise ValueError()
             if calls:
                 calls[-1]["retried"] = True
-            calls.append(dict(id=len(calls)+1, model=self.meta["model"], result="active",
+            calls.append(dict(id=len(calls)+1, model=self.meta["model"], tokenizer=self.meta["tokenizer"], result="active",
                               provisional=ops[-1]["operation"] == "draft", superseded=False,
                               retried=False, input=None, output=None, complete=False, provenance="unknown"))
             ops[-1]["result"] = "active"
@@ -131,10 +135,16 @@ class Accounting:
         turns = [self.detail(i) for i in self.turns]
         combined = totals((c for t in turns for op in t["operations"] for c in op["calls"]),
                           all(t["complete"] for t in turns))
+        groups = {}
+        for t in turns:
+            groups.setdefault(t["model"], []).append(t)
+        groups.setdefault(self.meta["model"], [])
+        by_model = {mid: totals((c for t in rows for op in t["operations"] for c in op["calls"]),
+                                all(t["complete"] for t in rows)) for mid, rows in groups.items()}
         active = self.active
         return dict(self.meta, resident=resident, load_serial=self.serial, resources=self.resources,
                     active_request=active["request"] if active else None,
                     operation=active["operations"][-1]["operation"] if active and active["operations"] else None,
                     readiness="busy" if active else "ready" if resident else "offline",
-                    tokens=combined, by_model={self.meta["model"]: combined},
-                    by_turn=[dict(request=t["request"], result=t["result"], tokens=t["tokens"]) for t in turns])
+                    tokens=combined, by_model=by_model,
+                    by_turn=[dict(request=t["request"], model=t["model"], result=t["result"], tokens=t["tokens"]) for t in turns])

@@ -494,6 +494,24 @@ int launch(int argc, char **argv) {
         std::puts("}}");
         return 0;
     }
+    // Optional role preflight uses the same pure planner as the worker. No model or extension loads.
+    if (argc == 2 && std::string(argv[1]) == "--resident-plan") {
+        char data[maxPrompt + 2]{};
+        const auto count = std::fread(data, 1, sizeof(data), stdin);
+        require(count > 1 && count <= maxPrompt + 1 && !std::ferror(stdin));
+        const unsigned mask = static_cast<unsigned char>(data[0]) - 64u;
+        require(mask >= 16 && mask < 32);
+        const std::string prompt(data + 1, count - 1);
+        require(literal(prompt));
+        switch (plan(mask, prompt)) {
+        case Route::Chat: std::puts("chat"); break;
+        case Route::Research: std::puts("research"); break;
+        case Route::Inspect: std::puts("inspect"); break;
+        case Route::List: std::puts("list"); break;
+        case Route::Search: std::puts("search"); break;
+        }
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--describe-resident-research") {
 #ifdef CORE_ROUTE_FIXTURE
         std::puts("scripted");
@@ -536,7 +554,8 @@ int launch(int argc, char **argv) {
     auto parent = win::launcher(argv[9]);
     constexpr int modelIndex = 10;
 #else
-    const bool resident = argc >= 10 && std::string(argv[1]) == "--resident";
+    const bool switching = argc >= 10 && std::string(argv[1]) == "--resident-switch";
+    const bool resident = switching || (argc >= 10 && std::string(argv[1]) == "--resident");
     require(argc >= 8 && argc <= 24 && (resident || std::string(argv[1]) == "--inherited"));
     constexpr int modelIndex = 8;
 #endif
@@ -596,6 +615,7 @@ int launch(int argc, char **argv) {
     turn.startup.deadline = now() + turn.policy.loadMs;
 #ifndef _WIN32
     Link link;
+    if (switching) link.notify(Bytes{'L'});
     turn.startup.cancelled = [&link] { return link.ready(0); };
 #endif
     turn.extensionDir = std::string(argv[2]) + "/extensions";

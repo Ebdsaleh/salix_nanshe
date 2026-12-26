@@ -124,3 +124,43 @@ Run the CPU demonstration with a scripted research build from Resident.md to exe
 ```bash
 python3 -B integration/nsh2_sdp1/diag_demo.py build/scripted/nanshe-packet
 ```
+
+## M04 single-slot model scheduling
+
+This opt-in bridge feature uses the existing resident CPU executable, private history and governor. From a built Linux checkout run the two-role demonstration without model downloads.
+
+```bash
+python3 -B integration/nsh2_sdp1/multiplex_demo.py build/chat/nanshe-packet
+```
+
+The demo creates two synthetic GGUFs in temporary private storage. For real weights create a trusted local models.json. Adjust absolute paths and the memory budget for the host. The positional profile and model must match the answer binding. The catalog supplies per-model thread limits and the shared pool ceiling. Only use trusted local model storage, restrict writers, and restart after changing the configuration or weights.
+
+```json
+{
+  "contract":"nanshe.models/1",
+  "pool_mib":8192,
+  "roles":{"answer":"general","analysis":"reviewer"},
+  "routes":{"list":"analysis","search":"analysis"},
+  "models":[
+    {"id":"general","path":"/models/granite.gguf","profile":"granite","roles":["answer"],"backend":"cpu","enabled":true,"threads":2,"min_ram_mib":2048},
+    {"id":"reviewer","path":"/models/qwen.gguf","profile":"qwen4","roles":["analysis"],"backend":"cpu","enabled":true,"threads":2,"min_ram_mib":4096}
+  ]
+}
+```
+
+```bash
+python3 -B integration/nsh2_sdp1/resident_client.py build/chat/nanshe-packet "$HOME/.nanshe-mux" 1a2b3c4d5e6f708192a3b4c5d6e7f809 granite /models/granite.gguf --catalog models.json
+```
+
+Use a fresh key and private directory, or supply the retained --pin to reopen an existing conversation. Replace SESSION with the ready session. Continue using the ordinary staged receipt protocol. An explicit selection overrides the route binding, subject to enabled state and compatible role. The optional model field must name a compatible stable catalog ID. A submit cannot provide a path, thread limit or backend.
+
+```json
+{"op":"status","session":"SESSION"}
+{"op":"submit","session":"SESSION","request":1,"selection":{"role":"analysis","model":"reviewer"},"text":"Explain this algorithm."}
+```
+
+With settings present the bridge runs the same pure Core planner in a short-lived model-free endpoint process over private stdin. Optional routes map chat, list, search, research and inspect to either role. Without settings the planned route is chat. The default binding is answer. Selection governs the entire request, including retries and fallback. Research and other extension permissions stay separate. Changing an enable flag does not preload a model. CPU only. CUDA entries report backend_unavailable, with no CPU fallback.
+
+Catalog size is bounded to 16 KiB and two to eight local entries. Availability is preflight eligibility, not proof of a load. The per-entry RAM hint and file size must fit the configured pool. The engine checks actual GGUF metadata, host capacity and reservations. One model slot, one active turn, up to 16 launch attempts per bridge lifetime including recovery and 16 submitted inference turns per service session. Same-ID requests reuse the worker. A change positively retires the previous process, then opens the next with the last confirmed conversation pin. No simultaneous inference. A failed switch leaves the slot empty. Another valid submit can refill it. Unconfirmed retirement holds the bridge.
+
+Status includes a redacted catalog, resident and loading IDs, attempts, confirmed loads, reuses, process retirements and generation. The per-worker terminal load_serial and unloads remain local to the child. Use catalog counters across transitions. Before negotiation a loading event issues a scoped load ticket. Cancel with the existing cancel shape and that request/ticket. transition_cancelled or transition_failed ends the pre-inference request without a receipt or committed turn. After loaded, wait for accepted and use its distinct worker ticket for NSH2 cancellation. Load tickets cannot stop inference. Status and diag retain historical per-model attribution, role, planned operation, generation and admission decision. Token counts use each selected model's own vocabulary. Combined counts are arithmetic only and do not imply equivalent compute. Transition-only attempts have no inference record. The Windows private DLL must match this launcher. Windows runtime qualification is pending.
