@@ -76,7 +76,8 @@ int main(int argc, char** argv) {
                        text.find("id=local_files") != std::string::npos &&
                        text.find("id=project_context") != std::string::npos &&
                        text.find("id=git_workspace") != std::string::npos &&
-                       text.find("id=build_evidence") != std::string::npos
+                       text.find("id=build_evidence") != std::string::npos &&
+                       text.find("id=evidence_integrity") != std::string::npos
                    ? 0
                    : 1;
     }
@@ -279,6 +280,32 @@ int main(int argc, char** argv) {
         const auto disabled = set_extension_enabled(state, kBuildEvidence, false);
         const auto refused = invoke_extension(request);
         const auto enabled = set_extension_enabled(state, kBuildEvidence, true);
+        fs::remove_all(state);
+        return disabled.ok && refused.status == "refused" && enabled.ok ? 0 : 1;
+    }
+    if (name == "adapter_integrity_demo") {
+        const auto state = make_root();
+        const auto workspace = (fs::path(state) / "work").string();
+        fs::create_directories(workspace);
+        char* args[] = {const_cast<char*>("nanshe_extension_adapter"), const_cast<char*>("integrity-demo"),
+                        const_cast<char*>("--state"), const_cast<char*>(state.c_str()),
+                        const_cast<char*>("--workspace"), const_cast<char*>(workspace.c_str())};
+        const int rc = run_extension_adapter(6, args);
+        fs::remove_all(state);
+        return rc == 0 ? 0 : 1;
+    }
+    if (name == "adapter_integrity_disable") {
+        const auto state = make_root();
+        const auto workspace = (fs::path(state) / "work").string();
+        fs::create_directories(workspace);
+        ExtensionRequest request;
+        request.id = kEvidenceIntegrity;
+        request.op = "discover";
+        request.state_dir = state;
+        request.args["root"] = workspace;
+        const auto disabled = set_extension_enabled(state, kEvidenceIntegrity, false);
+        const auto refused = invoke_extension(request);
+        const auto enabled = set_extension_enabled(state, kEvidenceIntegrity, true);
         fs::remove_all(state);
         return disabled.ok && refused.status == "refused" && enabled.ok ? 0 : 1;
     }

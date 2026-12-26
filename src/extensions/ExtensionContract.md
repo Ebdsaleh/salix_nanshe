@@ -15,6 +15,7 @@ Trusted built-in identifiers:
 | `project_context` | Grok | yes | always available |
 | `git_workspace` | Grok | yes | always available |
 | `build_evidence` | Grok | yes | always available |
+| `evidence_integrity` | Grok | yes | always available |
 
 Unknown identifiers return `status=error` and `detail=unknown extension`.
 
@@ -31,6 +32,7 @@ local_files 1
 project_context 1
 git_workspace 1
 build_evidence 1
+evidence_integrity 1
 ```
 
 `1` means enabled, `0` means disabled. Missing file means the defaults above. Enable/disable persist immediately and do not load or restart an inference model. One writer at a time. Concurrent writers are not coordinated.
@@ -48,6 +50,7 @@ id=local_files available=yes enabled=yes availability=available
 id=project_context available=yes enabled=yes availability=available
 id=git_workspace available=yes enabled=yes availability=available
 id=build_evidence available=yes enabled=yes availability=available
+id=evidence_integrity available=yes enabled=yes availability=available
 ```
 
 VCCC can treat `enabled` as the ON/OFF boolean and `available` as whether the switch is usable.
@@ -106,6 +109,15 @@ Payload lines use `REPO`, `BRANCH`, `HEAD`, `DETACHED`, `SHALLOW`, `CLEAN`, `STA
 - `diagnostics`: bounded compiler errors and warnings with source file and line when parseable
 
 Payload lines use `DISCOVER`, `EVIDENCE`, `SOURCE`, `SKIP`, `FAIL`, `DIAG`, `COUNTS`, `STATE`, `BUILD` and `TRUNCATED`. XML DTDs and external entities are refused. Incomplete logs never produce `BUILD observed=succeeded` merely because no errors were visible. Missing evidence returns `status=held`.
+
+`evidence_integrity` is read-only. Required argument: `root`. Optional `path`.
+
+- `discover`: bounded inventory of evidence ZIPs, SHA-256 sidecars, manifests and receipts
+- `verify`: stream SHA-256 of archive bytes, compare the declared sidecar digest, and inspect ZIP central-directory structure
+- `receipt`: report local receipt/manifest identities and whether referenced local bytes can be verified
+- `summary`: return `VERIFIED`, `MISMATCH`, `INCOMPLETE` or `UNSUPPORTED` with explicit reasons
+
+Payload lines use `DISCOVER`, `PACKAGE`, `HASH`, `SIDECAR`, `ZIP`, `ENTRY`, `RECEIPT`, `CLAIMED`, `STATE`, `NOTE` and `TRUNCATED`. A matching SHA-256 proves byte consistency with that checksum, not authorship or remote publication. Claimed commit/tree values are reported as unverified assertions. Unsafe paths, duplicate entries, encrypted entries, truncated archives and oversized declarations are refused. Archives are not extracted.
 
 CLI equivalent:
 
