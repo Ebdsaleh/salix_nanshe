@@ -370,7 +370,13 @@ void peer() {
     for (DWORD access : {DWORD(GENERIC_WRITE), DWORD(FILE_CREATE_PIPE_INSTANCE)}) {
         Handle denied(
             CreateFileW(name.c_str(), access, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
-        NSH_LOCAL_CHECK(!denied && GetLastError() == ERROR_ACCESS_DENIED);
+        // Capture the outcome before Handle destruction or any diagnostic
+        // call changes the thread-local last-error value. A successful open
+        // is a security failure even when GetLastError() happens to be zero.
+        const DWORD status = denied ? ERROR_SUCCESS : GetLastError();
+        if (denied)
+            fail(__FILE__, __LINE__, ERROR_INVALID_ACCESS);
+        NSH_LOCAL_CHECK(status == ERROR_ACCESS_DENIED);
     }
     // A second server instance and a pre-existing receiver name both fail closed.
     Handle clash(CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
@@ -458,7 +464,17 @@ void crash(const std::wstring &self) {
         if (info.ActiveProcesses)
             Sleep(5);
     } while (info.ActiveProcesses);
-    NSH_LOCAL_CHECK(info.TotalProcesses == 2);
+    // Job accounting is eventually consistent. Wait for both child exits
+    // and their accounting records, not just ActiveProcesses reaching zero.
+    const auto accountedUntil = now() + 3000;
+    while (info.TotalProcesses < 2 && now() < accountedUntil) {
+        Sleep(5);
+        const BOOL ok = QueryInformationJobObject(job.get(), JobObjectBasicAccountingInformation,
+                                                  &info, sizeof info, nullptr);
+        NSH_LOCAL_CHECK(ok != 0);
+    }
+    if (info.TotalProcesses != 2)
+        fail(__FILE__, __LINE__, ERROR_INVALID_DATA);
     unsigned count = 0;
     for (auto &entry : fs::directory_iterator(root)) {
         NSH_LOCAL_CHECK(++count == 1 && entry.path().filename().wstring().find(L"Nanshe-") == 0);
