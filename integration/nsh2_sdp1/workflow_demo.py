@@ -11,6 +11,13 @@ compare = ("Compare SDL2 and SDL3, explain their important API differences, and 
 
 def demo(root):
     store, a, config, flags, head, path, state, project, _git = setup(root)
+    # Mixed commit must retain source candidates without passing private values
+    # into the resident response, diagnostics or acknowledged conversation.
+    secret = "R04_PRIVATE_RESIDENT_SENTINEL"
+    (project/".env").write_text(secret+"=fixture\n")
+    _git("add",".env")
+    _git("commit","--amend","--no-edit","-q")
+    head = _git("rev-parse","HEAD")
     with Client(store, a, extra=("--catalog", config)) as c:
         mode = c.ready()["capabilities"]["resident_research"]
 
@@ -51,6 +58,8 @@ def demo(root):
             print("preflight", reason)
         flags["evidence_integrity"] = True
         body, d = turn(1, review, "local-b")
+        check(secret not in body and secret not in json.dumps(d) and secret.encode() not in path.read_bytes())
+        print("PASS mixed-commit resident response, diagnostic and history sentinel check")
         flags["evidence_integrity"] = False
         check("HELD: checksum not verified" in body and d["operations"][-2]["reason"]=="unavailable")
         check(d["model"] == "local-b" and d["plan"] == "review")
