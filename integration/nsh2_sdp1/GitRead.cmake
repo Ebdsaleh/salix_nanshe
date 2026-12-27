@@ -20,6 +20,8 @@ set(source "${prefix}#endif\n#include \"GitRead.inc\"\n${suffix}")
 string(REPLACE "constexpr DWORD kGitTimeoutMs = 8000;" "" source "${source}")
 string(REPLACE "git.available = [] { return true; };" "git.available = interop::git_provider::available;" source "${source}")
 # Wrap only the generated adapter, never edit the shared registry source.
+# Reserve space inside the original 6144-byte payload for the source and scope.
+string(REPLACE "kGitMaxPayload = 6144;" "kGitMaxPayload = 6144 - 192;" source "${source}")
 set(signature "ExtensionResponse git_workspace_invoke(const ExtensionRequest& request) {")
 string(FIND "${source}" "${signature}" invoke_pos)
 if(invoke_pos EQUAL -1)
@@ -38,7 +40,7 @@ ExtensionResponse git_workspace_invoke(const ExtensionRequest& request) {
         if(!view.live() || !provider::available() || !(view.session=provider::openSession()))
             return files_error(request.id,"git provider held or unavailable");
         auto response=git_inspect_snapshot(request);
-        if(!view.failed && view.live()) return response;
+        if(!view.failed && view.live() && attributeGitResult(request,response)) return response;
     } catch(...) {}
     return files_error(request.id,"git inspection failed or refused");
 }

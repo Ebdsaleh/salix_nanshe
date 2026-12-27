@@ -4,7 +4,7 @@
 #include <iostream>
 #include <stdexcept>
 namespace {
-enum class Mode { Good, Held, Fail, Oversize, Stop, Subject, Malformed };
+enum class Mode { Good, Held, Fail, Oversize, Stop, Subject, ChangedHead, BadNames, Malformed };
 Mode mode=Mode::Good;
 bool stopped=false;
 int opened=0,closed=0;
@@ -15,6 +15,7 @@ namespace interop {
 bool gitStop() { return stopped; }
 namespace git_provider {
 struct Fixture final : Session {
+    unsigned resolves=0;
     ~Fixture() override { ++closed; }
     bool read(const std::filesystem::path& root,const std::vector<std::string>& a,
               Budget b,std::string& out,int& code) override {
@@ -23,9 +24,13 @@ struct Fixture final : Session {
         if(a.back()=="--show-toplevel") out=root.string()+"\n";
         else if(a.back()=="--is-shallow-repository") out="false\n";
         else if(a[0]=="symbolic-ref") out="refs/heads/main\n";
-        else if(a[0]=="rev-parse") out=oid+"\n";
+        else if(a[0]=="rev-parse") {
+            if(a[1]=="--verify") ++resolves;
+            out=(mode==Mode::ChangedHead && resolves>1 ? std::string(40,'b') : oid)+"\n";
+        }
         else if(a[0]=="status") out=mode==Mode::Malformed?"broken\n":"## main\n";
-        else if(a[0]=="diff-tree") out="A\tcode.cpp\n";
+        else if(a[0]=="diff-tree") out=mode==Mode::BadNames ? "malformed\n" :
+            "A\tcode.cpp\nR100\tserver.pem\tvisible.cpp\nA\tsecrets.yaml\n";
         else if(a[0]=="log") out=oid+"\taaaaaaa\tPRIVATE\n";
         else if(a[0]=="show") {
             check(a.back()==oid);
@@ -52,14 +57,19 @@ int main(int argc,char** argv) {
     for(auto& e:list_extensions(req.state_dir)) count+=e.id==req.id;
     check(count==1);
     check(set_extension_enabled(req.state_dir,req.id,true).ok);
-    for(auto m:{Mode::Good,Mode::Fail,Mode::Oversize,Mode::Stop,Mode::Subject,Mode::Malformed,Mode::Held,Mode::Good}) {
+    for(auto m:{Mode::Good,Mode::Fail,Mode::Oversize,Mode::Stop,Mode::Subject,Mode::ChangedHead,Mode::BadNames,Mode::Malformed,Mode::Held,Mode::Good}) {
         mode=m;
         stopped=false;
         req.op=m==Mode::Subject?"log":"show";
         int prior=opened;
         auto r=invoke_extension(req);
         check(closed==opened && (r.payload+r.detail).find("PRIVATE")==std::string::npos);
-        if(m==Mode::Good) check(r.ok && r.payload.find("Found")!=std::string::npos && r.payload.find(oid)!=std::string::npos);
+        if(m==Mode::Good) {
+            check(r.ok && r.payload.find("Found")!=std::string::npos);
+            check(r.payload.find("SOURCE git_workspace op=show head="+oid+"\nSCOPE COMMIT id="+oid+"\n")!=std::string::npos);
+            check(r.payload.find("server.pem")==std::string::npos && r.payload.find("secrets.yaml")==std::string::npos);
+            check(r.payload.find("R100\tREDACTED\tvisible.cpp")!=std::string::npos && r.payload.size()<=6144);
+        }
         else check(!r.ok);
         if(m==Mode::Held) check(prior==opened);
     }

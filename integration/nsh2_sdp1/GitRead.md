@@ -67,3 +67,22 @@ time. A newer copy invalidates Git's same-tick content check. Linux verifies
 descriptor timestamps and sizes and refuses unrepresentable copies.
 Run ctest --test-dir cpu -R '^sdp1.git[.]' --output-on-failure. The test-only
 provider exercises the actual generated registry without spawning a process.
+
+### M08-R3 source and scope
+
+The first payload line remains compatible with existing consumers. Core adds
+`SOURCE git_workspace op=<operation> head=<snapshot HEAD>` and one scope
+line inside 6144 bytes. SCOPE STATUS covers staged and worktree observations,
+SCOPE HISTORY identifies the log, and SCOPE STAGED or SCOPE WORKTREE
+identifies mutable comparisons. SCOPE COMMIT id=<resolved object ID>
+identifies immutable evidence, including a historical revision different
+from HEAD. The snapshot HEAD is a reference point, never proof of worktree
+contents. A second resolution of HEAD must agree with the first.
+
+Provider implementers must return porcelain v1 with branch header, tab-separated
+name-status records (both paths for renames/copies), canonical object IDs and
+log ID pairs. Do not preformat registry output. Core replaces private or
+ambiguous path fields with REDACTED before registry parsing. This includes
+quoted paths and paths with spaces. Counts remain visible. This is a
+conservative filename policy, not detection of secrets hidden in safe-looking
+identifiers. Linux stays CORE_LINUX and Windows stays HELD.

@@ -18,7 +18,7 @@ with tempfile.TemporaryDirectory() as base:
     git('init','-q')
     (root/'a.txt').write_text('first\n')
     (root/'tree.cpp').write_text('int OrchardCount() {return 37;}\n')
-    for name in ['.env','.ENV.local','credentials.json','id_rsa','prod.pem']:
+    for name in ['.env','.ENV.local','credentials.json','id_rsa','prod.pem','server.pem','secrets.yaml']:
         (root/name).write_text(secret+'=sample\n')
     git('add','.')
     git('commit','-qm','base')
@@ -38,15 +38,35 @@ with tempfile.TemporaryDirectory() as base:
     assert 'a.txt' in status[1]
     assert not rc and 'OrchardCount' in out and secret not in out,out
     assert not (t/'trace').exists()
+    private=['.env','.ENV.local','credentials.json','id_rsa','prod.pem','server.pem','secrets.yaml']
+    def identity():
+        return sp.check_output(['git','rev-parse','HEAD'],cwd=root,text=True).strip()
+    first=identity()
+    def projected(op,output,rev='HEAD'):
+        assert not any(name in output for name in private), 'sensitive filename surfaced'
+        assert f'SOURCE git_workspace op={op} head={identity()}\n' in output,op
+        scope='STATUS'
+        if op=='log': scope='HISTORY'
+        if op in ('show','diff'):
+            scope=rev if rev in ('STAGED','WORKTREE') else 'COMMIT id='+(first if rev=='HEAD~1' else identity())
+        assert 'SCOPE '+scope+'\n' in output,(scope,output)
+    projected('show',out)
+    assert 'REDACTED' in out
+    (root/'server.pem').write_text(secret+'=next\n')
+    (root/'tokens.key').write_text(secret+'=other\n')
+    private.append('tokens.key')
     def good(op,needle,**kw):
         rc,out=call(op,**kw)
         assert not rc and needle in out and secret not in out,(op,out)
+        projected(op,out,kw.get('rev','HEAD'))
         print('PASS',op,needle)
     def bad(op,**kw):
         rc,out=call(op,**kw)
         assert rc and secret not in out and 'status=ok' not in out,(op,out)
         print('PASS refused',op)
     good('status','a.txt')
+    good('changes','REDACTED')
+    good('identify','REDACTED')
     good('log','LOG')
     good('diff','a.txt',rev='WORKTREE')
     # Repository settings, includes, attributes and inherited Git variables have no authority.
@@ -74,7 +94,7 @@ with tempfile.TemporaryDirectory() as base:
     del os.environ['R04_FIXTURE_STOP']
     good('status','a.txt')
     git('mv','.env','public.cpp')
-    git('add','a.txt')
+    git('add','a.txt','server.pem')
     good('diff','a.txt',rev='STAGED')
     git('commit','-qm','rename')
     good('show','public.cpp')

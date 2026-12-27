@@ -5,6 +5,7 @@ struct GitInvocation {
     provider::Budget budget{provider::Clock::now()+std::chrono::seconds(6), interop::gitStop};
     std::unique_ptr<provider::Session> session;
     fs::path root;
+    std::string head, resolved;
     bool failed=false;
     bool live() const {return budget.live();}
 };
@@ -23,6 +24,51 @@ bool privateGitPath(const std::string& path) {
         if(keys.count(fs::path(s).extension().string())) return true;
     }
     return false;
+}
+// Projection precedes registry parsing. Preserve counts even for private paths.
+std::string publicGitPath(const std::string& path) {
+    return privateGitPath(path) ? "REDACTED" : path;
+}
+bool projectGitNames(const std::string& bytes, std::string& output) {
+    std::istringstream rows(bytes);
+    std::string row;
+    while(std::getline(rows,row)) {
+        const auto tab=row.find('\t');
+        if(tab==row.npos || tab==0 || tab>4 || tab+1==row.size()) return false;
+        const bool pair=row.front()=='R' || row.front()=='C';
+        if(pair) {
+            if(tab<2 || row.substr(1,tab-1).find_first_not_of("0123456789")!=row.npos) return false;
+        } else if(tab!=1 || std::string("ADMTUXB").find(row.front())==row.npos) return false;
+        const auto next=row.find('\t',tab+1);
+        if(pair!=(next!=row.npos)) return false;
+        output+=row.substr(0,tab+1)+publicGitPath(row.substr(tab+1,next-tab-1));
+        if(pair) {
+            if(next==tab+1 || next+1==row.size() || row.find('\t',next+1)!=row.npos) return false;
+            output+="\t"+publicGitPath(row.substr(next+1));
+        }
+        output+='\n';
+    }
+    return true;
+}
+bool attributeGitResult(const ExtensionRequest& req, ExtensionResponse& response) {
+    if(!response.ok) return true;
+    if(gitView->head.empty()) return false;
+    const auto end=response.payload.find('\n');
+    if(end==response.payload.npos) return false;
+    const auto first=response.payload.substr(0,end);
+    std::string scope;
+    if(req.op=="show" || req.op=="diff") {
+        if(first=="INSPECT rev=STAGED" || first=="INSPECT rev=WORKTREE") scope=first.substr(12);
+        else if(!gitView->resolved.empty() && first=="INSPECT rev="+gitView->resolved)
+            scope="COMMIT id="+gitView->resolved;
+        else return false;
+    } else if(req.op=="log") scope="HISTORY";
+    else if(req.op=="identify" || req.op=="changes" || req.op=="status") scope="STATUS";
+    else return false;
+    const auto tag="SOURCE git_workspace op="+req.op+" head="+gitView->head+"\nSCOPE "+scope+"\n";
+    if(response.payload.size()+tag.size()>6144) return false;
+    response.payload.insert(end+1,tag);
+    return true;
 }
 // Return change counts and candidate identifiers, never patch text, literals,
 // context, hunk headings, deleted lines or commit messages.
@@ -99,7 +145,8 @@ bool inspectGit(const fs::path& root, std::vector<std::string> args, std::string
     if(args[0]=="log") args.back()="--format=%H%x09%h";
     if(args[0]=="status") args.emplace_back("--ignore-submodules=all");
     if(patch) args.insert(args.begin()+1,{"--find-renames","--ignore-submodules=all"});
-    if(args==Args{"rev-parse","HEAD"}) args={"rev-parse","--verify","HEAD^{commit}"};
+    const bool headQuery=args==Args{"rev-parse","HEAD"};
+    if(headQuery) args={"rev-parse","--verify","HEAD^{commit}"};
     truncated=false;
     auto budget=gitView->budget;
     budget.deadline=std::min(budget.deadline,provider::Clock::now()+std::chrono::seconds(2));
@@ -112,10 +159,14 @@ bool inspectGit(const fs::path& root, std::vector<std::string> args, std::string
         std::istringstream rows(bytes);
         std::string row;
         if(!std::getline(rows,row) || row.rfind("## ",0)!=0 || row.size()<4) return false;
-        while(std::getline(rows,row))
+        output="## HEAD\n";
+        while(std::getline(rows,row)) {
             if(row.size()<4 || row[2]!=' ' || row.substr(0,2)=="  " ||
                row.substr(0,2).find_first_not_of(" MADRCUT?")!=row.npos) return false;
-        output=std::move(bytes);
+            output+=row.substr(0,3)+publicGitPath(row.substr(3))+"\n";
+        }
+    } else if(args[0]=="diff-tree" || (args[0]=="diff" && !patch)) {
+        if(!projectGitNames(bytes,output)) return false;
     } else if(args[0]=="log") {
         if(bytes.empty()) return false;
         // Accept only full and abbreviated object IDs, never provider subjects.
@@ -133,7 +184,19 @@ bool inspectGit(const fs::path& root, std::vector<std::string> args, std::string
         output=projectGitPatch(bytes);
         if(scoped) output.resize(output.find(char(10))+1);
     } else {
-        if(args[0]=="rev-parse" && args[1]=="--verify" && !revision(trim_copy(bytes))) return false;
+        if(args[0]=="rev-parse" && args[1]=="--verify") {
+            const auto id=trim_copy(bytes);
+            if(!revision(id)) return false;
+            if(headQuery) gitView->head=id;
+            else {
+                if(args.back()=="HEAD^{commit}" && gitView->head!=id) return false;
+                gitView->resolved=id;
+            }
+        } else if(args[0]=="symbolic-ref") {
+            auto branch=trim_copy(bytes);
+            if(branch.rfind("refs/heads/",0)!=0) return false;
+            bytes="refs/heads/"+publicGitPath(branch.substr(11))+"\n";
+        }
         output=std::move(bytes);
     }
     error.clear();
