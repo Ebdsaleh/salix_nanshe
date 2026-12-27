@@ -233,8 +233,8 @@ The short form is "Review latest commit". Configure models/1 routes with
 default to answer. Explicit selection still works. Enable all three IDs
 in extensions.txt and authorise the workspace as above.
 
-1. git_workspace/show uses HEAD and records the resolved commit. Only the first
-   candidate identifier from a signature-like added line can feed lookup.
+1. git_workspace/show uses HEAD and records the resolved commit. Up to three distinct
+   candidate identifiers from a signature-like added line can feed lookup.
 2. project_context/lookup searches the working tree. A match must reference
    the changed path. This is a textual hint, not a semantic impact analysis.
 3. build_evidence/summary reports available local counts independently of lookup.
@@ -249,12 +249,17 @@ registered detail result. Comparisons starting with "Compare " mentioning
 "latest ", "current " or "API differences" select the same plan. Both online
 and online_research must be true and the extension enabled. Only the user's
 question goes to research. No workspace data is forwarded. The model sees the
-bounded cited extract. Full JSON from the same call's detail_ref is appended
-as untrusted evidence after generation, with a 12000-byte cap. Oversized or
-unavailable detail is marked partial, never clipped into malformed JSON.
-The existing short research route is unchanged.
+bounded cited extract. Core M07 calls detail with view=records, max_bytes=8192,
+following both cursor and byte offset. Up to six pages (49152 bytes) and 128
+records share the workflow deadline. The same server-created session from the
+authenticated handshake scopes ask and detail. The caller cannot set the scope
+or supply a reference. The appendix preserves source metadata, numbered claim
+links, conflicts, unknowns, failures and incomplete states. It omits duplicate
+passages and search queries. The 12000-byte output budget applies to that
+projection only. Inconsistent, oversized or incomplete page chains are marked
+partial rather than spliced across sessions. The existing short research route is unchanged.
 
-Workflow prompts are capped at 200 UTF-8 bytes. Up to four registered calls,
+Workflow prompts are capped at 200 UTF-8 bytes. Up to seven registered calls,
 no extension retries, 15-second cooperative workflow budget, 1024-byte composed
 input limit before history, one synthesis stage with at most four history
 reductions. Synchronous adapters can finish their bounded call before Stop
@@ -268,3 +273,19 @@ Run the M05 fixture build above and then
     python3 -B integration/nsh2_sdp1/workflow_demo.py build/chat/nanshe-packet
 
 Only scripted mode runs the research cancellation and comparison example.
+
+### M07 capability boundary
+
+Optional boolean setting `evidence_integrity` on review requests reserves
+the registered summary operation for the authorised project root. Capability
+is currently held. No archive is opened. Diagnostics report refusal and the
+response explicitly states that the checksum is unverified. Future checksum
+agreement establishes byte consistency only. Neither report counts nor local
+checksums prove authorship, commit binding or remote publication.
+
+The scripted workflow demo checks two changed functions, a missing report,
+the held capability, Stop and recovery, and multi-page comparison. It adds
+two artificial pagination boundary sources to four scripted research sources
+to exercise continuation inside a JSON-escaped excerpt. No additional claims
+are attributed to those boundary records. The fixture also tries the reference
+from a different session and requires unknown-ref before accepting the response.

@@ -198,6 +198,12 @@ void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, 
     put(session, 0, 4);
     const Id id = correlate(session, conversation, static_cast<unsigned>(turn.mode));
     turn.correlation = id;
+    turn.researchSession.clear();
+    for (auto byte : nonce) {
+        constexpr char hexDigits[] = "0123456789abcdef";
+        turn.researchSession += hexDigits[byte >> 4];
+        turn.researchSession += hexDigits[byte & 15];
+    }
     link.write(Caps, 1, 0, hello.payload, d.hello);
     link.write(Session, 1, 1, session, d.hello);
     const bool supplied = history.supplied();
@@ -384,7 +390,7 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
             break;
         require(turn.reservation.valid() && (command == Bytes{'N'} ||
                 ((command.size() == 2 || (command.size() == 3 && command[2] > 0 &&
-                  command[2] <= 15 && (command[1] & 48) == 48)) && command[0] == 'N' && command[1] >= 16 && command[1] < 64 &&
+                  command[2] <= 31 && (command[1] & 48) == 48)) && command[0] == 'N' && command[1] >= 16 && command[1] < 64 &&
                  (command[1] == 32 || (command[1] & 16)))));
         turn.permissions = command.size() >= 2 ? command[1] & 31u : 0;
         if (command.size() == 3) turn.permissions |= unsigned(command[2]) << 5;

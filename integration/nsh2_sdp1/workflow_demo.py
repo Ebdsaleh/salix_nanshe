@@ -49,16 +49,19 @@ def demo(root):
             c.send("submit", request=1, text=text, settings=dict(flags, **overrides))
             check(c.next("rejected")["reason"] == reason)
             print("preflight", reason)
+        flags["evidence_integrity"] = True
         body, d = turn(1, review, "local-b")
+        flags["evidence_integrity"] = False
+        check("HELD: checksum not verified" in body and d["operations"][-2]["reason"]=="unavailable")
         check(d["model"] == "local-b" and d["plan"] == "review")
-        check([op["operation"] for op in d["operations"]] == ["route","show","lookup","summary","failures","answer"])
-        check(all(s in body for s in [head,"src/tree.cpp","OrchardCount","fail.junit.xml","failed=1","orchard.fail"]))
-        check([op["depends_on"] for op in d["operations"]] == [[],[],[2],[2],[4],[2,3,4,5]])
+        check([op["operation"] for op in d["operations"]] == ["route","show","lookup","lookup","summary","failures","integrity","answer"])
+        check(all(s in body for s in [head,"src/tree.cpp","OrchardCount","CountSeeds","fail.junit.xml","failed=1","orchard.fail"]))
+        check([op["depends_on"] for op in d["operations"]] == [[],[],[2],[2],[2],[5],[2,3,4,5,6],[2,3,4,5,6,7]])
         check(d["tokens"]["calls"] == 1)
         (project/"fail.junit.xml").unlink()
         partial, missing = turn(2, "Review latest commit")
         check("partial: test results unavailable" in partial)
-        check(missing["operations"][3]["result"] == "refused")
+        check(missing["operations"][4]["result"] == "refused")
         saved = path.read_bytes()
         config_file = state/"extensions.txt"
         old = config_file.read_text()
@@ -85,12 +88,21 @@ def demo(root):
             answer, d = turn(7, compare)
             check("online_research/detail" in answer and "https://" in answer)
             payload = json.loads(answer.split(" untrusted]\n",1)[1])
-            check(payload["mode"] == "multi" and payload["synthetic"] and len(payload["sources"]) >= 2)
+            check(payload["contract"] == "nanshe.research-detail/1" and payload["synthetic"] and len(payload["sources"]) >= 2)
             check(all(src["url"].startswith("https://") and len(src["sha256"]) == 64
                       for src in payload["sources"]))
             granite += d["tokens"]["calls"]
             print("detail", len(payload["sources"]), "sources")
-            check(d["operations"][2]["evidence_bytes"] > 768)
+            pages = [o["evidence_bytes"] for o in d["operations"] if o["operation"]=="detail"]
+            check(len(pages)==payload["pages"] and 3<=len(pages)<=6 and max(pages)<=8192)
+            check(sum(pages)==payload["bytes"])
+            refs = {s["n"]:s["id"] for s in payload["sources"]}
+            claims = {c["id"]:c["n"] for c in payload["claims"]}
+            check(claims and all(refs[c["n"]]==c["source"] for c in payload["claims"]))
+            check(payload["conflicts"] and all(claims[side["claim"]]==side["n"]
+                  for conflict in payload["conflicts"] for side in conflict["sides"]))
+            print("same-session records received, fixture cross-session denial gate passed")
+            print("pages",pages,"claims",len(claims),"conflicts",len(payload["conflicts"]))
         rows = snapshot_rows(path.read_bytes(), KEY, False)
         check(rows[0][3] == review.encode() and len(rows) == 3 + int(mode=="scripted"))
         c.send("status")

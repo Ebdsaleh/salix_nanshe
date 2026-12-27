@@ -81,7 +81,7 @@ def discover(exe, profile):
                           stderr=subprocess.DEVNULL, timeout=5, check=True).stdout.strip()
     check(mode in (b"live", b"scripted", b"unavailable"))
     return dict(resident_research=mode.decode("ascii"), service=caps["contract"], mask=48, experimental=True, profile=profile,
-                backend="cpu", online=False, max_prompt=1024, max_body=16384,
+                backend="cpu", online=False, evidence_integrity="held", max_prompt=1024, max_body=16384,
                 max_pairs=caps.get("max_pairs"), preview="SDP1", cancel=True, parallel=1)
 
 
@@ -443,7 +443,7 @@ class Bridge:
         permissions = 0
         if "settings" in msg:
             flags = ("local_notes", "online_research", "online", "fallback")
-            workspace = ("local_files", "project_context", "git_workspace", "build_evidence")
+            workspace = ("local_files", "project_context", "git_workspace", "build_evidence", "evidence_integrity")
             policy = msg["settings"]
             if (type(policy) is not dict or not set(flags) <= set(policy) <= set(flags + workspace)
                     or any(type(policy[k]) is not bool for k in policy)):

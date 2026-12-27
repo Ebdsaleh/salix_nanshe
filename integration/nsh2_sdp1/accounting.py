@@ -63,13 +63,15 @@ class Accounting:
         if self.ended or int(seq) != self.seq or self.seq > 40:
             raise ValueError()
         ops = self.active["operations"]
-        if name in ("route", "research", "list", "search", "draft", "answer", "synthesis","overview","lookup","read","status","log","summary","failures","show","detail"):
-            if len(ops) >= 6:
+        if name in ("route", "research", "list", "search", "draft", "answer", "synthesis","overview","lookup","read","status","log","summary","failures","show","detail","integrity"):
+            if len(ops) >= 10:
                 raise ValueError()
             deps = [op["id"] for op in ops if op["operation"] != "route"]
             if name == "summary" and deps:
                 deps = deps[:1]
-            elif name in ("lookup","detail","failures") and deps:
+            elif name == "lookup" and deps:
+                deps = deps[:1]
+            elif name in ("detail","failures") and deps:
                 deps = deps[-1:]
             ops.append(dict(depends_on=deps, id=len(ops)+1, operation=name, calls=[],
                             result="completed" if name == "route" else "active"))

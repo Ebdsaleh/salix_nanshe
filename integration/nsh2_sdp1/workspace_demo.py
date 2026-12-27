@@ -42,7 +42,7 @@ def setup(root):
     git("init","-q")
     (project/"README.md").write_text("Orchard guide\n")
     (project/"src").mkdir()
-    (project/"src/tree.cpp").write_text("int OrchardCount() { return 37; }\n")
+    (project/"src/tree.cpp").write_text("int OrchardCount() { return 37; }\nint CountSeeds() { return 11; }\n")
     git("remote","add","origin","https://example.invalid/fixture.git")
     git("add",".")
     git("commit","-qm","Plant trees")

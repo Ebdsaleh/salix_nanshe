@@ -1,11 +1,13 @@
 #ifdef PACKET_NET
 #include <extensions/online_research/Registration.h>
+#include "ResearchPages.h"
 #ifdef CORE_ROUTE_FIXTURE
 #include "OnlineResearchFixtureRunner.h"
 #endif
 #endif
 #include "Turn.h"
 #include <chrono>
+#include <algorithm>
 #include <extensions/ExtensionApi.h>
 #include <filesystem>
 #include <fstream>
@@ -209,7 +211,7 @@ std::string dispatchRoute(const Turn &turn, Route route, const std::string &prom
     if (!record.available) return deny("unavailable");
     if (web) {
         req.op = "ask";
-        req.args = {{"question", prompt}, {"online", "1"}, {"deadline_ms", "12000"}};
+        req.args = {{"question", prompt}, {"online", "1"},{"session",turn.researchSession}, {"deadline_ms", "12000"}};
     } else if (!workspace) {
         if (!bounded(fs::path(req.state_dir) / "notes.txt")) return {};
         req.args["workspace"] = req.state_dir;
@@ -253,7 +255,9 @@ bool permitted(const ext::ExtensionRequest &req) {
 
 // Only identifiers from added signature-like lines can become lookup arguments.
 // Neither paths nor arbitrary diff lines can become commands.
-std::pair<std::string,std::string> changedSymbol(const std::string &patch) {
+using Candidate=std::pair<std::string,std::string>;
+std::vector<Candidate> changedSymbols(const std::string &patch) {
+    std::vector<Candidate> found;
     std::istringstream lines(patch);
     std::string line, path;
     while (std::getline(lines,line)) {
@@ -272,9 +276,13 @@ std::pair<std::string,std::string> changedSymbol(const std::string &patch) {
             "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_",open-1);
         if (start==line.npos || start<6 || open<=start+1 || open-start>97) continue;
         auto id=line.substr(start+1,open-start-1);
-        if (id!="if" && id!="for" && id!="while" && id!="switch") return {path,id};
+        if (id=="if" || id=="for" || id=="while" || id=="switch" || id=="catch" ||
+            id=="return" || id=="sizeof" || line.find(')',open)==line.npos) continue;
+        Candidate item{path,id};
+        if (std::find(found.begin(),found.end(),item)==found.end()) found.push_back(item);
+        if (found.size()==3) break;
     }
-    return {};
+    return found;
 }
 std::string excerpt(const std::string &s, std::size_t cap) {
     if (s.size()<=cap) return s;
@@ -316,7 +324,7 @@ Workflow executeWorkflow(const Turn &turn, Route route, const std::string &promp
         req.op="ask";
         const auto question=fold(prompt).rfind("research in detail: ",0)==0 ? prompt.substr(20) : prompt;
         if (question.empty()) return {};
-        req.args={{"question",question},{"online","1"},{"deadline_ms","12000"},
+        req.args={{"question",question},{"online","1"},{"session",turn.researchSession},{"deadline_ms","12000"},
                   {"mode","auto"},{"text_bytes","690"},{"prompt_bytes","1024"}};
         const nanshe::online_research_extension::ScopedStopCheck stop([] {return gitStop();});
         auto shortResult=run("research",req,768);
@@ -324,15 +332,41 @@ Workflow executeWorkflow(const Turn &turn, Route route, const std::string &promp
         const std::string label="cited excerpts; detail_ref=";
         if (shortResult.detail.rfind(label,0)!=0) return {};
         auto ref=shortResult.detail.substr(label.size());
-        if (ref.empty() || ref.size()>7 || ref.find_first_not_of("0123456789")!=ref.npos) return {};
+        if (ref.empty() || ref.size()>64 || ref.find_first_not_of(
+            "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_.-")!=ref.npos) return {};
         req.op="detail";
-        req.args={{"ref",ref}};
-        auto full=run("detail",req,12000);
+        req.args={{"ref",ref},{"view","records"},{"max_bytes","8192"},{"session",turn.researchSession}};
+#ifdef CORE_ROUTE_FIXTURE
+        // A guessed reference in the same state directory must fail under another session.
+        auto other=req;
+        other.args["session"]="different-session";
+        auto denied=ext::invoke_extension(other);
+        if (denied.ok || denied.status!="held" || denied.payload.find("unknown-ref")==std::string::npos)
+            return {};
+#endif
+        ResearchPages pages;
+        std::string detail, signals;
+        try {
+            for (unsigned i=0; i<ResearchPages::pageLimit && !gitStop(); ++i) {
+                req.args["cursor"]=std::to_string(pages.cursor);
+                req.args["offset"]=std::to_string(pages.offset);
+                auto page=run("detail",req,ResearchPages::pageBytes);
+                if (page.payload.empty()) break;
+                pages.consume(page.payload,ref);
+                if (pages.complete()) {
+                    detail=pages.render(shortResult.payload);
+                    signals=pages.guidance();
+                    break;
+                }
+            }
+        } catch (const std::exception &) { detail.clear(); }
         if (gitStop()) return {};
         turn.researchStatus("cited");
-        return {"[online_research/ask]\n"+shortResult.payload,
-                full.payload.empty() ? "\n[partial: detail unavailable or over budget]" :
-                "\n[online_research/detail "+ref+" untrusted]\n"+full.payload};
+        if (detail.empty()) signals="Partial detail. ";
+        if (signals.size()+shortResult.payload.size()+prompt.size()+64>maxPrompt) signals.clear();
+        return {"[online_research/ask]\n"+signals+shortResult.payload,
+                detail.empty() ? "\n[partial: detail unavailable, inconsistent or over budget]" :
+                "\n[online_research/detail untrusted]\n"+detail};
 #else
         return {};
 #endif
@@ -350,18 +384,26 @@ Workflow executeWorkflow(const Turn &turn, Route route, const std::string &promp
     if (gitStop() || patch.rfind("INSPECT rev=",0)!=0) return {};
     const auto rev=patch.substr(12,patch.find('\n')-12);
     if ((rev.size()!=40 && rev.size()!=64) || rev.find_first_not_of("0123456789abcdef")!=rev.npos) return {};
-    const auto candidate=changedSymbol(patch);
+    const auto candidates=changedSymbols(patch);
+    std::string body="[git_workspace/show] "+rev+"\n[project_context/lookup] working-tree candidates, not semantic proof\n";
     lookup.op="lookup";
-    lookup.args["query"]=candidate.second;
-    auto matches=run("lookup",lookup,16384,candidate.second.empty()).payload;
-    if (gitStop()) return {};
+    if (candidates.empty()) {
+        run("lookup",lookup,16384,true);
+        body+="[partial: no added signature identified]\n";
+    }
+    for (const auto &candidate: candidates) {
+        lookup.args["query"]=candidate.second;
+        const auto matches=run("lookup",lookup,16384).payload;
+        if (gitStop()) return {};
+        const auto at=matches.find("EXCERPT path="+candidate.first+" line=");
+        if (at==matches.npos) body+="[partial: no matching path]\n";
+        else {
+            const auto row=matches.substr(at,matches.find('\n',at)-at);
+            body+=excerpt(candidate.second+" "+row,90)+"\n";
+        }
+    }
     auto tests=run("summary",summary,16384).payload;
     if (gitStop()) return {};
-    std::string body="[git_workspace/show] "+rev+"\n";
-    const auto at=matches.find("EXCERPT path="+candidate.first+" line=");
-    if (at==matches.npos) body+="[partial: no matching changed function confirmed]\n";
-    else body+="[project_context/lookup] first textual candidate "+candidate.second+
-               " in working tree\n"+excerpt(matches.substr(at),190)+"\n";
     const auto counts=tests.find("COUNTS ");
     body+="[build_evidence/summary] local reports, commit binding unverified\n";
     if (counts==tests.npos) body+="[partial: test results unavailable]";
@@ -382,20 +424,51 @@ Workflow executeWorkflow(const Turn &turn, Route route, const std::string &promp
                 errors.substr(line,errors.find('\n',line)-line),120);
         }
     }
-    if (body.size()+prompt.size()+32 > maxPrompt) {
+    std::string note;
+    if (turn.permissions & 512) {
+        // Reserve the typed request without enabling a feature-branch implementation.
+        ext::ExtensionRequest integrity;
+        integrity.id="evidence_integrity";
+        integrity.state_dir=turn.extensionDir;
+        integrity.op="summary";
+        integrity.args["root"]=req.args.at("root");
+        turn.report("integrity");
+        turn.report("result 0 0 refused unavailable");
+        note="\n["+integrity.id+"/"+integrity.op+"] HELD: checksum not verified";
+    }
+    if (body.size()+note.size()+prompt.size()+32 > maxPrompt) {
         // Prefer preserving the counts over an optional long diagnostic.
         const auto extra=body.find("\n[build_evidence/failures]");
         if (extra!=body.npos) body.resize(extra);
         body+="\n[excerpt clipped]";
     }
-    return {body,{}};
+    if (body.size()+note.size()+prompt.size()+32 <= maxPrompt) return {body+note,{}};
+    return {body,note};
 } catch (const std::exception &) { return {}; }
 
 #ifdef PACKET_NET
 void registerResearch(Turn &turn) {
     namespace online = nanshe::online_research_extension;
 #ifdef CORE_ROUTE_FIXTURE
-    online::Runner runner = nanshe::research_test::fixture_run;
+    online::Runner runner = [](const auto &request, const auto &cancelled, const auto &progress) {
+        auto response = nanshe::research_test::fixture_run(request, cancelled, progress);
+        // Exercise the real record pager with long synthetic passages. No additional claims.
+        if (response.evidence && response.evidence->synthetic && request.question.rfind("Compare SDL2",0)==0) {
+            auto expanded=std::make_shared<online::Evidence>(*response.evidence);
+            for (unsigned i=0;i<2;++i) {
+                nanshe::research::Citation extra;
+                extra.number=static_cast<unsigned>(expanded->sources.size()+1);
+                extra.title="Synthetic pagination boundary";
+                extra.url="https://fixture.invalid/page-"+std::to_string(i);
+                extra.passage=std::string(4060,i ? 'x' : '"');
+                extra.digest_hex=nanshe::research::hex_digest(dp::sha256(
+                    reinterpret_cast<const std::uint8_t*>(extra.passage.data()),extra.passage.size()));
+                expanded->sources.push_back(extra);
+            }
+            response.evidence=expanded;
+        }
+        return response;
+    };
 #else
     auto runner = online::live_runner();
 #endif

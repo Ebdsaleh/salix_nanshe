@@ -11,6 +11,7 @@ struct Turn {
     }
     unsigned permissions = 0;
     std::string extensionDir;
+    std::string researchSession;
     std::function<void(std::string_view)> preview;
     Id correlation = 0;
     Mode mode = Mode::Chat;
