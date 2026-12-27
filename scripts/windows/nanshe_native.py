@@ -1,4 +1,4 @@
-"""Canonical local Windows x64 CPU evidence. Never fetch, checkout or load owner weights."""
+"""Windows x64 evidence. Only the explicit backend profile uses local model settings."""
 
 import contextlib
 import hashlib
@@ -56,6 +56,8 @@ class NativeGate(Gate):
 
     def run(self, stage, *argv, **kwargs):
         command = sanitize(subprocess.list2cmdline([str(v) for v in argv]))
+        if stage.startswith(("C0-", "C1-", "C2-")):
+            command = "isolated local model smoke " + stage
         try:
             return super().run(stage, *argv, **kwargs)
         finally:
@@ -70,6 +72,9 @@ class NativeGate(Gate):
             )
 
     def output(self, stream, raw):
+        if os.getenv("NANSHE_EVIDENCE_PROFILE") == "backend" and len(raw) > 512 * 1024:
+            print("Bounded transcript, original bytes", len(raw), hashlib.sha256(raw).hexdigest())
+            raw = raw[-512 * 1024:]
         super().output(stream, raw)
         for file, line, code in COMPILER.findall(raw.decode("utf-8", "replace"))[:8]:
             self.tail.append(
@@ -127,17 +132,21 @@ def inspect_config(build, record):
     )
 
 
+def verify_pe(p):
+    require(p.is_file() and local(p), "missing or unsafe expected executable")
+    with p.open("rb") as f:
+        header = f.read(64)
+        require(len(header) == 64 and header[:2] == b"MZ", "invalid executable")
+        offset = int.from_bytes(header[60:64], "little")
+        require(64 <= offset < 1 << 20, "invalid PE offset")
+        f.seek(offset)
+        require(f.read(6) == b"PE\0\0\x64\x86", "target is not x64 PE")
+
+
 def inventory(build, record):
     for target in TARGETS:
         p = build / (target + (".dll" if target == "packet_resident" else ".exe"))
-        require(p.is_file() and local(p), "missing or unsafe expected executable")
-        with p.open("rb") as f:
-            header = f.read(64)
-            require(len(header) == 64 and header[:2] == b"MZ", "invalid executable")
-            offset = int.from_bytes(header[60:64], "little")
-            require(64 <= offset < 1 << 20, "invalid PE offset")
-            f.seek(offset)
-            require(f.read(6) == b"PE\0\0\x64\x86", "target is not x64 PE")
+        verify_pe(p)
         record.meta["artifacts"][p.name] = {"bytes": p.stat().st_size, "sha256": digest(p)}
 
 
@@ -424,7 +433,12 @@ def main():
                     "Need local TEMP outside the checkout.",
                 )
                 r.meta["build_directory"] = str(work)
-                campaign(r, work)
+                if os.getenv("NANSHE_EVIDENCE_PROFILE") == "backend":
+                    sys.modules.setdefault("nanshe_native", sys.modules[__name__])
+                    from nanshe_backend_evidence import run_backend_profile
+                    run_backend_profile(r, work)
+                else:
+                    campaign(r, work)
         with r.stage("postflight"):
             try:
                 r.identity_check(True)

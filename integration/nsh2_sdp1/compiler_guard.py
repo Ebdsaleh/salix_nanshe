@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-code = (ROOT / "src/engine/llama/Llama_Engine.cpp").read_text()
+code = (ROOT / "src/engine/llama/LlamaDevicePolicy.h").read_text()
 first = code.index("ggml_backend_dev_t selected_cuda()")
 body = code[first : code.index("\n}", first) + 2]
 if "if (!NANSHE_WITH_CUDA" in body or "#if NANSHE_WITH_CUDA" not in body:

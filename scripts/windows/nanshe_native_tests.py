@@ -23,6 +23,12 @@ if scenario=="folder":
     def desktop():raise Missing("unavailable")
 if scenario=="collision":
     gate_evidence.uuid.uuid4=lambda:types.SimpleNamespace(hex="0000000000")
+if scenario=="sidecar":
+    save=gate_evidence.write_new
+    def fail_sidecar(path,data,rollback):
+        if path.suffix==".sha256":raise OSError("sidecar failed")
+        save(path,data,rollback)
+    gate_evidence.write_new=fail_sidecar
 if scenario=="disk":
     def bad(*a,**k):raise OSError("test disk error")
     gate_evidence.write_pair=bad
@@ -125,6 +131,10 @@ class NativeLauncher(unittest.TestCase):
             WIN / "nanshe_evidence.py",
             WIN / "nanshe_evidence_inputs.py",
             WIN / "nanshe_native.py",
+            WIN / "nanshe_backend_evidence.py",
+            WIN / "nanshe_model_profiles.py",
+            WIN / "nanshe_cuda_root.py",
+            WIN / "nanshe_cuda_smoke.py",
             *(
                 INT / (name + ".py")
                 for name in (
@@ -170,7 +180,7 @@ class NativeLauncher(unittest.TestCase):
         self.assertIn("NANSHE EVIDENCE " + result, out)
         self.assertNotIn("fixtureprivate", out)
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.pin)
-        if case in {"disk", "corrupt"}:
+        if case in {"disk", "corrupt", "sidecar"}:
             self.assertNotIn("Attach only", out)
             self.assertNotIn("Verified ZIP:", out)
             return out
@@ -196,6 +206,32 @@ class NativeLauncher(unittest.TestCase):
             if case == "test" or expected == 0:
                 self.assertIn("ctest.xml", z.namelist())
         return out
+
+    def test_backend_explicit_only(self):
+        self.env["NANSHE_EVIDENCE_PROFILE"] = "backend"
+        self.env["NANSHE_GRANITE_MODEL"] = "invalid"
+        self.run_case("success", 0)
+        self.assertNotIn("backend", self.info)
+        self.run_case("success", 2, "BaCkEnD")
+        self.assertEqual(self.info["rows"]["cpu-model"], "BLOCKED")
+        self.assertIn("PASS 15/15", self.info["rows"]["Native compile / CTest"])
+        self.assertEqual(self.info["rows"]["C2-granite"], "NOT_RUN")
+        self.run_case("success", 2, "backend", "extra")
+        self.assertNotIn("backend", self.info)
+
+    def test_backend_preflight_and_drift(self):
+        self.env["NANSHE_GRANITE_MODEL"] = "invalid"
+        self.run_case("drift", 1, "backend")
+        self.assertTrue(self.info["postflight"]["dirty"])
+        self.run_case("dirty", 2, "backend")
+        self.assertNotIn("backend", self.info)
+        git(self.repo, "branch", "-m", "elsewhere")
+        self.run_case("wrong", 2, "backend")
+        self.assertNotIn("backend", self.info)
+
+    def test_backend_sidecar_failure(self):
+        self.run_case("sidecar", 1, "backend")
+        self.assertFalse(list(self.dest.iterdir()))
 
     def test_both_commands_and_no_weights(self):
         self.run_case("success", 0, self.pin)

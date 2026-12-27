@@ -69,6 +69,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
 :help
  echo Salix Nanshe - ERIDU native Windows workflow
  echo   nanshe.bat qualify-b03 DRIVER_SHA  Isolated B03 Windows fixture. No pull or model.
+ echo   nanshe.bat evidence backend  Local Granite and Qwen4 CPU and CUDA Debug comparison
  echo   nanshe.bat evidence [commit-SHA]  Validate clean test HEAD with x64 MSVC and deliver Desktop ZIP
  echo   Optional full SHA must equal HEAD. CPU fixture only. No model downloads.
  echo   nanshe.bat collect-evidence [commit-SHA]  Only collect previous local evidence
@@ -122,7 +123,10 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  exit /b 2
 
 :native_evidence
+ set "NANSHE_EVIDENCE_PROFILE="
  set "NANSHE_EVIDENCE_REV=%~2"
+ if /I "%~2"=="backend" set "NANSHE_EVIDENCE_PROFILE=backend"
+ if defined NANSHE_EVIDENCE_PROFILE set "NANSHE_EVIDENCE_REV="
  if not "%~3"=="" set "NANSHE_EVIDENCE_REV=invalid-extra-argument"
  set "NANSHE_B03_DRIVER=%~dp0nanshe_native.py"
  goto :evidence_boot

@@ -1,4 +1,4 @@
-// Llama.cpp bridge: bounded single-turn CPU inference (no agent tools).
+// Shared llama.cpp facade for bounded CPU and CUDA inference.
 #include <engine/llama/Llama_Engine.h>
 #include <engine/llama/Granite33TextChat.h>
 #include <core/GenerationTurn.h>
@@ -12,6 +12,9 @@
 #ifndef NANSHE_WITH_CUDA
 #define NANSHE_WITH_CUDA 0
 #endif
+
+#include "LlamaDecodePort.h"
+#include "LlamaDevicePolicy.h"
 
 #include <algorithm>
 #include <atomic>
@@ -34,75 +37,6 @@ constexpr int32_t BatchTokens = 512;
 constexpr int32_t MaxGeneratedTokens = 128;   // legacy per-request budget (core::legacy_plan)
 static_assert(MaxGeneratedTokens == 128, "legacy_plan hard-codes the historical 128-token budget");
 constexpr std::size_t MaxOutputBytes = 65536;
-
-// Backend has one process lifetime, not one init/free pair per engine instance.
-struct BackendLifetime {
-    BackendLifetime() { llama_backend_init(); }
-    ~BackendLifetime() { llama_backend_free(); }
-};
-void ensure_backend() {
-    static BackendLifetime backend;
-    (void) backend;
-}
-
-struct Batch {
-    explicit Batch(int32_t capacity) : value(llama_batch_init(capacity, 0, 1)) {}
-    ~Batch() { llama_batch_free(value); }
-    Batch(const Batch&) = delete;
-    Batch& operator=(const Batch&) = delete;
-    llama_batch value;
-    bool valid() const {
-        return value.token != nullptr && value.pos != nullptr &&
-               value.n_seq_id != nullptr && value.seq_id != nullptr &&
-               value.logits != nullptr;
-    }
-};
-
-using Sampler = std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)>;
-
-std::string token_piece(const llama_vocab* vocab, llama_token token) {
-    char small[256];
-    const int32_t written = llama_token_to_piece(
-        vocab, token, small, static_cast<int32_t>(sizeof(small)), 0, false);
-    if (written >= 0) {
-        return std::string(small, static_cast<std::size_t>(written));
-    }
-    const auto needed = static_cast<std::size_t>(-static_cast<std::int64_t>(written));
-    if (needed == 0 || needed > MaxOutputBytes) return {};
-    std::vector<char> buffer(needed);
-    const int32_t count = llama_token_to_piece(
-        vocab, token, buffer.data(), static_cast<int32_t>(buffer.size()), 0, false);
-    if (count < 0 || static_cast<std::size_t>(count) > buffer.size()) return {};
-    return std::string(buffer.data(), static_cast<std::size_t>(count));
-}
-
-// llama.cpp adapter for the portable GenerationTurn loop (adaptive checkpoint 01).
-struct LlamaTokenBackend final : nanshe::core::ITokenBackend {
-    LlamaTokenBackend(llama_context* c, const llama_vocab* v, llama_sampler* s, Batch& b)
-        : context(c), vocab(v), sampler(s), batch(b) {}
-    llama_context* context;
-    const llama_vocab* vocab;
-    llama_sampler* sampler;
-    Batch& batch;
-    bool sample_failed = false;
-    bool sample(std::int32_t& token) override {
-        const llama_token t = llama_sampler_sample(sampler, context, -1);
-        if (t < 0) { sample_failed = true; return false; }
-        token = t;
-        return true;
-    }
-    bool end_of_generation(std::int32_t token) const override { return llama_vocab_is_eog(vocab, token); }
-    bool piece(std::int32_t token, std::string& out) override { out = token_piece(vocab, token); return true; }
-    bool decode(std::int32_t token, std::uint32_t position) override {
-        batch.value.n_tokens = 1;
-        batch.value.token[0] = token;
-        batch.value.pos[0] = static_cast<llama_pos>(position);
-        batch.value.n_seq_id[0] = 1;
-        batch.value.seq_id[0][0] = 0;
-        batch.value.logits[0] = 1;
-        return llama_decode(context, batch.value) == 0;
-    }
-};
 
 EngineTurn refused_turn(const char* legacy, nanshe::core::InferenceFailureCode failure,
                         nanshe::core::DiagnosticCode diagnostic, nanshe::core::TaskIntent intent,
@@ -152,7 +86,7 @@ struct Llama_Engine::Pimpl {
 };
 
 Llama_Engine::Llama_Engine() : pimpl(std::make_unique<Pimpl>()) {
-    ensure_backend();
+    detail::ensure_backend();
 }
 
 Llama_Engine::~Llama_Engine() {
@@ -206,29 +140,13 @@ bool Llama_Engine::load_model_asset(const std::string& asset_path) {
     return load_supervised(asset_path, nullptr);
 }
 
-namespace {
-ggml_backend_dev_t selected_cuda() {
-#if NANSHE_WITH_CUDA
-    if (!llama_supports_gpu_offload()) return nullptr;
-    auto reg = ggml_backend_reg_by_name("CUDA");
-    if (!reg || !ggml_backend_reg_dev_count(reg)) return nullptr;
-    auto dev = ggml_backend_reg_dev_get(reg, 0);
-    return dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU ? dev : nullptr;
-#else
-    return nullptr;
-#endif
-}
-}
 ModelUsage Llama_Engine::probe_cuda() {
     ModelUsage use;
-    ensure_backend();
-    if (auto dev = selected_cuda()) {
-        size_t available = 0, total = 0;
-        ggml_backend_dev_memory(dev, &available, &total);
-        use.device = true;
-        use.free_vram = available;
-        use.total_vram = total;
-    }
+    detail::ensure_backend();
+    const auto probe = detail::observe_device(detail::selected_cuda());
+    use.device = probe.device != nullptr;
+    use.free_vram = probe.free_bytes;
+    use.total_vram = probe.total_bytes;
     return use;
 }
 
@@ -242,14 +160,10 @@ ModelUsage Llama_Engine::usage() const {
         const auto last = llama_memory_seq_pos_max(mem, 0);
         if (last >= 0) use.kv_positions = static_cast<std::uint32_t>(last) + 1u;
     }
-    auto device = pimpl->selected[0];
-    if (device) {
-        size_t available = 0, total = 0;
-        ggml_backend_dev_memory(device, &available, &total);
-        use.free_vram = available;
-        use.total_vram = total;
-        use.device = true;
-    }
+    const auto probe = detail::observe_device(pimpl->selected[0]);
+    use.device = probe.device != nullptr;
+    use.free_vram = probe.free_bytes;
+    use.total_vram = probe.total_bytes;
 #ifdef NANSHE_PACKET_MEMORY
     // Pinned vendor extension. Report the allocated buffers separately from
     // logical tensor size and occupied sequence positions.
@@ -258,7 +172,7 @@ ModelUsage Llama_Engine::usage() const {
         use.model += mb.model;
         use.context += mb.context;
         use.compute += mb.compute;
-        if (device && ggml_backend_buft_get_device(entry.first) == device &&
+        if (probe.device && ggml_backend_buft_get_device(entry.first) == probe.device &&
             !ggml_backend_buft_is_host(entry.first)) {
             use.device_model += mb.model;
             use.device_total += mb.total();
@@ -288,22 +202,25 @@ bool Llama_Engine::load_supervised(const std::string& asset_path, LoadObserver* 
     const bool gpu_supported = pimpl->cuda_compiled && llama_supports_gpu_offload();
     // An available GPU backend is necessary but NOT evidence of actual
     // offloaded model layers; rely on llama.cpp's native per-layer logs.
-    ggml_backend_dev_t gpu = gpu_supported
+    // Legacy compatibility: retain default placement until physical comparison.
+    ggml_backend_dev_t legacy_gpu = gpu_supported
         ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)
         : nullptr;
+    auto gpu = legacy_gpu;
     pimpl->selected[0] = nullptr;
     if (observer) {
         // Pin a single real CUDA device. The generic GPU class may contain
         // non-CUDA backends. An explicit CPU request gets an empty device list.
-        gpu = pimpl->gpu_policy.layers > 0 ? selected_cuda() : nullptr;
+        gpu = pimpl->gpu_policy.layers > 0 ? detail::selected_cuda() : nullptr;
         pimpl->selected[0] = gpu;
     }
     if (gpu) {
         pimpl->gpu_runtime_available = true;
         const char* device_name = ggml_backend_dev_name(gpu);
         if (device_name) pimpl->gpu_device_name = device_name;
-        ggml_backend_dev_memory(gpu, &pimpl->gpu_free_bytes,
-                                &pimpl->gpu_total_bytes);
+        const auto probe = detail::observe_device(gpu);
+        pimpl->gpu_free_bytes = probe.free_bytes;
+        pimpl->gpu_total_bytes = probe.total_bytes;
     }
     const int requested = pimpl->gpu_policy.layers;
     if (requested > 0 && !pimpl->gpu_runtime_available &&
@@ -367,9 +284,7 @@ bool Llama_Engine::load_supervised(const std::string& asset_path, LoadObserver* 
     const bool attempt_gpu = requested > 0 && pimpl->gpu_runtime_available;
     if (try_load(attempt_gpu ? requested : 0)) {
         if (gpu) {
-            std::size_t total_after=0;
-            ggml_backend_dev_memory(gpu, &pimpl->gpu_free_after_load_bytes,
-                                    &total_after);
+            pimpl->gpu_free_after_load_bytes = detail::observe_device(gpu).free_bytes;
         }
         if (observer && !observer->proceed(LoadPoint::Ready, pimpl->gpu_free_after_load_bytes,
                                            pimpl->gpu_total_bytes)) return false;
@@ -383,9 +298,7 @@ bool Llama_Engine::load_supervised(const std::string& asset_path, LoadObserver* 
     }
     if (!observer && attempt_gpu && pimpl->gpu_policy.allow_cpu_fallback && try_load(0)) {
         if (gpu) {
-            std::size_t total_after=0;
-            ggml_backend_dev_memory(gpu, &pimpl->gpu_free_after_load_bytes,
-                                    &total_after);
+            pimpl->gpu_free_after_load_bytes = detail::observe_device(gpu).free_bytes;
         }
         pimpl->cpu_fallback_used = true;
         pimpl->load_status = "cpu_fallback_after_gpu_load_failure";
@@ -560,7 +473,7 @@ EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnReq
 
     // No history or KV state is shared across separate requests.
     llama_memory_clear(llama_get_memory(pimpl->context), true);
-    Batch batch(BatchTokens);
+    detail::Batch batch(BatchTokens);
     auto failed = [&](const char* legacy) {
         EngineTurn t;
         t.result.outcome = TurnOutcome::Failed;
@@ -623,15 +536,7 @@ EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnReq
             if (auto reason = stop(); reason != StopReason::None) return interrupted(reason);
             const auto take = std::min<std::size_t>(
                 BatchTokens, tokens.size() - offset);
-            for (std::size_t i = 0; i < take; ++i) {
-                const auto index = offset + i;
-                batch.value.token[i] = tokens[index];
-                batch.value.pos[i] = static_cast<llama_pos>(index);
-                batch.value.n_seq_id[i] = 1;
-                batch.value.seq_id[i][0] = 0;
-                batch.value.logits[i] = (index + 1 == tokens.size()) ? 1 : 0;
-            }
-            batch.value.n_tokens = static_cast<int32_t>(take);
+            detail::fill_prefill(batch, tokens, offset, take);
             const int32_t decoded = llama_decode(pimpl->context, batch.value);
             if (decoded == 0) evaluated += static_cast<std::uint32_t>(take);
             else uncertain = true;
@@ -644,12 +549,12 @@ EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnReq
     }
     const std::uint64_t prefill_done = clock.now_ms();
 
-    Sampler sampler(llama_sampler_init_greedy(), &llama_sampler_free);
+    detail::Sampler sampler(llama_sampler_init_greedy(), &llama_sampler_free);
     if (!sampler) return failed("Error: Sampler unavailable.");
 
     // Measure generated output, not prompt prefill. This is per-request wall
     // time including token sampling/decode; no GPU-only speed attribution.
-    LlamaTokenBackend port(pimpl->context, pimpl->vocab, sampler.get(), batch);
+    detail::LlamaTokenBackend port(pimpl->context, pimpl->vocab, sampler.get(), batch, MaxOutputBytes);
     const std::uint32_t capacity = std::min<std::uint32_t>(n_ctx, plan.context_tokens == 0 ? n_ctx : plan.context_tokens);
     GenerationTurn turn(port, clock, static_cast<std::uint32_t>(count), capacity, plan.limits());
     EngineTurn out;
