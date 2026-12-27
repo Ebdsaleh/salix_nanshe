@@ -48,6 +48,35 @@ class Security {
         descriptor.reset(sa.lpSecurityDescriptor);
     }
     SECURITY_ATTRIBUTES *attributes() { return &sa; }
+    void verifyPipeAccess(HANDLE h) const {
+        NSH_LOCAL_CHECK(expected == accessMask);
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        const auto status = GetSecurityInfo(h, SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, nullptr, nullptr, &sd);
+        if (status != ERROR_SUCCESS)
+            fail(__FILE__, __LINE__, status);
+        Local release(sd);
+        HANDLE primary = nullptr, impersonation = nullptr;
+        NSH_LOCAL_CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &primary));
+        Handle token(primary);
+        NSH_LOCAL_CHECK(DuplicateToken(primary, SecurityIdentification, &impersonation));
+        Handle identity(impersonation);
+        GENERIC_MAPPING mapping{FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
+        auto permits = [&](DWORD requested) {
+            alignas(PRIVILEGE_SET) BYTE storage[1024]{};
+            DWORD size = sizeof storage, granted = 0;
+            BOOL allowed = FALSE;
+            NSH_LOCAL_CHECK(AccessCheck(sd, identity.get(), requested, &mapping,
+                                        reinterpret_cast<PRIVILEGE_SET *>(storage), &size, &granted, &allowed));
+            if (allowed)
+                NSH_LOCAL_CHECK((granted & requested) == requested);
+            return allowed != FALSE;
+        };
+        NSH_LOCAL_CHECK(permits(accessMask));
+        NSH_LOCAL_CHECK(!permits(FILE_CREATE_PIPE_INSTANCE));
+        NSH_LOCAL_CHECK(!permits(accessMask | FILE_CREATE_PIPE_INSTANCE));
+    }
     void verify(HANDLE h) const {
         PACL acl = nullptr;
         PSID who = nullptr;

@@ -12,6 +12,7 @@ struct HostUse {
     Count rss, peak, commitFree, cgroupCurrent, cgroupHigh;
 };
 HostUse observe(Id now);
+std::string admissionBaseline(const ModelPolicy &, const HostUse &);
 enum class Limit { None, Unknown, Host, Commit, Cgroup, Rss, Device, Allocation, Buffers };
 const char *label(Limit) noexcept;
 
@@ -31,6 +32,8 @@ struct Ledger {
     bool blocked(Limit why) noexcept;
     bool update(const ModelPolicy &, const HostUse &, Id now);
     void choose(const ModelPolicy &, const HostUse &, const Footprint &, Id now);
+    void prepare(const ModelPolicy &, const Footprint &, const Startup &,
+                 HostUse (*sample)(Id) = observe);
     Id projectedDevice(const ModelPolicy &) const;
     bool deviceRoom(const ModelPolicy &, Id available, Id total, bool allocating);
     bool account(const ModelPolicy &, const Buffers &);

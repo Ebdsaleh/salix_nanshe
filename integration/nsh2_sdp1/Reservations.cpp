@@ -525,6 +525,10 @@ void Reservation::acquire(const ModelPolicy &p, const Startup &startup, Ledger &
         std::optional<std::uint32_t> selected;
         for (;;) {
             startup.check();
+            // Don't enter an already-expired transaction. Preserve the last
+            // measured veto instead of replacing it with a lock timeout.
+            if (queue.slot && clockMs() >= until)
+                break;
             if (p.poolWaitMs && !queue.awaitHead(state->reg, startup, until))
                 break;
             DeviceSample device;
@@ -589,7 +593,14 @@ void Reservation::acquire(const ModelPolicy &p, const Startup &startup, Ledger &
             if (now < until)
                 std::this_thread::sleep_for(std::chrono::milliseconds(std::min<Id>(10, until - now)));
         }
-    } catch (const StartupError &) {
+    } catch (const StartupError &error) {
+        if (error.code == Start::Reservation && clockMs() >= until &&
+            (why == Limit::Host || why == Limit::Commit || why == Limit::Cgroup)) {
+            state.reset();
+            startup.check();
+            l.blocked(why);
+            throw StartupError{Start::Pressure};
+        }
         // A cancelled or expired startup must release any newly acquired
         // kernel slot before the caller handles the refusal. The model has
         // not begun loading, so no resident weights need quarantine.

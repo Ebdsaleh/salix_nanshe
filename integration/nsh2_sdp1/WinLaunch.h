@@ -5,7 +5,7 @@
 namespace interop::win {
 // Launch with an explicit single-handle inheritance list, including the
 // crash-controller witness. The caller owns the inheritable handle.
-Handle launchOne(const std::wstring &exe, std::wstring command, HANDLE inherited);
+Handle launchOne(const std::wstring &exe, std::wstring command, HANDLE inherited, HANDLE job = nullptr);
 
 // Supervised launcher for the independent client. No packet supplies any
 // option. A new, private, empty readback directory belongs to each launch.
@@ -21,8 +21,9 @@ struct Options {
 struct ModelSlot;
 class Child {
     std::string path, name, key;
-    Handle child, permit;
+    Handle containment, child, permit;
     std::unique_ptr<ModelSlot> slot;
+    ModelPolicy policy;
     Id startupLimit = 0;
     std::unique_ptr<Link> channel;
     bool retired = false, measure = false, persistent = false;

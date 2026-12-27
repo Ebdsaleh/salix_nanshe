@@ -164,6 +164,13 @@ void Link::notify(const Bytes &data, bool optional) const {
     else
         raw(data, now() + 5000);
 }
+Handle openClient(const std::wstring &name, DWORD desired) {
+    if (!clientRequest(desired))
+        fail(__FILE__, __LINE__, ERROR_ACCESS_DENIED);
+    return Handle(CreateFileW(name.c_str(), desired, 0, nullptr, OPEN_EXISTING,
+                              FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                              nullptr));
+}
 Link::Link(Handle process, const std::string &name, bool endpoint, Id limit, const std::atomic<bool> *stop)
     : peer(std::move(process)), pid(GetProcessId(peer.get())) {
     authenticate(peer.get(), pid);
@@ -179,14 +186,13 @@ Link::Link(Handle process, const std::string &name, bool endpoint, Id limit, con
         maxMessage, 5000, sec.attributes()));
     NSH_LOCAL_CHECK(bool(rx));
     sec.verify(rx.get());
+    sec.verifyPipeAccess(rx.get());
     for (;;) {
         alive();
         remaining(limit);
         if (stop && stop->load())
             throw LocalFailure("startup stop requested");
-        tx = Handle(CreateFileW(writeName.c_str(), accessMask, 0, nullptr, OPEN_EXISTING,
-                                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-                                nullptr));
+        tx = openClient(writeName, accessMask);
         if (tx)
             break;
         NSH_LOCAL_CHECK(GetLastError() == ERROR_FILE_NOT_FOUND);

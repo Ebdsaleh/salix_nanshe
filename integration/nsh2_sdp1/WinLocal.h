@@ -1,6 +1,7 @@
 #pragma once
 #include <functional>
 #include "PipeTransfer.h"
+#include "WinRuntimePolicy.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -52,7 +53,10 @@ std::string utf8(const std::wstring &);
 std::string token();
 Handle launcher(const std::string &decimal);
 void authenticate(HANDLE peer, DWORD pid);
-constexpr DWORD accessMask = 0x00100083;
+constexpr DWORD accessMask = clientRights;
+static_assert(accessMask == (FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE));
+static_assert(!clientRequest(FILE_CREATE_PIPE_INSTANCE));
+Handle openClient(const std::wstring &name, DWORD desired);
 constexpr DWORD maxMessage = 24 + 72 * 1024 + 88;
 
 // One single-use pipe per receiving direction. No duplicable write handles are

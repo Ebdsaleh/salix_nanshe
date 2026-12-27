@@ -138,8 +138,7 @@ class Engine final : public IEngine, public ITypedEngine {
         const auto footprint = inspect(file, turn.policy, turn.startup);
         const auto modified = std::filesystem::last_write_time(file);
         auto &ledger = turn.ledger;
-        auto sample = observe(clock.now_ms());
-        ledger.choose(turn.policy, sample, footprint, clock.now_ms());
+        ledger.prepare(turn.policy, footprint, turn.startup);
         turn.reservation.acquire(turn.policy, turn.startup, ledger, selectedDevice);
         turn.startup.check();
         const auto profile =
@@ -153,7 +152,7 @@ class Engine final : public IEngine, public ITypedEngine {
         turn.startup.check();
         demand(pending->residency().loaded, Start::ModelLoad);
         const auto usage = pending->usage();
-        sample = observe(clock.now_ms());
+        auto sample = observe(clock.now_ms());
         ledger.loaded = sample.rss;
         if (ledger.update(turn.policy, sample, clock.now_ms())) {
             turn.reservation.withdraw(sample, usage);

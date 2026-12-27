@@ -383,7 +383,27 @@ void peer() {
     // An owner-only ACL can still be wrong for a pipe. The file grant
     // includes rights explicitly forbidden on this channel.
     refused([&] { Security(false).verify(h.get()); });
-    for (DWORD access : {DWORD(GENERIC_WRITE), DWORD(FILE_CREATE_PIPE_INSTANCE)}) {
+    // CreateFile opens the client end. Its success on bit 4 alone does
+    // not establish server creation authority. Test the actual descriptor
+    // against an impersonation token, then try a real second server.
+    sec.verifyPipeAccess(h.get());
+    refused([&] { openClient(name, FILE_CREATE_PIPE_INSTANCE); });
+    refused([&] { openClient(name, accessMask | FILE_CREATE_PIPE_INSTANCE); });
+    refused([&] { openClient(name, GENERIC_WRITE); });
+    auto spareName = name + L"-spare";
+    const DWORD mode = PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_REJECT_REMOTE_CLIENTS;
+    Handle firstServer(CreateNamedPipeW(spareName.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                       mode, 2, 4096, 4096, 5000, sec.attributes()));
+    NSH_LOCAL_CHECK(bool(firstServer));
+    sec.verify(firstServer.get());
+    // No FIRST_INSTANCE flag and capacity for another instance. Neither
+    // name collision nor a full pipe can stand in for an ACL refusal.
+    Handle secondServer(CreateNamedPipeW(spareName.c_str(), PIPE_ACCESS_DUPLEX,
+                                        mode, 2, 4096, 4096, 5000, sec.attributes()));
+    const DWORD secondStatus = secondServer ? ERROR_SUCCESS : GetLastError();
+    NSH_LOCAL_CHECK(!secondServer && secondStatus == ERROR_ACCESS_DENIED);
+    {
+        constexpr DWORD access = GENERIC_WRITE;
         HANDLE raw = CreateFileW(name.c_str(), access, 0, nullptr, OPEN_EXISTING,
                                  FILE_FLAG_OVERLAPPED, nullptr);
         const DWORD status = raw == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
@@ -462,7 +482,7 @@ void storage() {
     }
     NSH_LOCAL_CHECK(RemoveDirectoryW(wide(path).c_str()) != 0);
 }
-// Test-only observer. A job with no termination policy accounts for both
+// The outer job remains open throughout observation and accounts for both
 // processes. A dying controller cannot manufacture a receipt by closing handles.
 void crashController(const std::wstring &root) {
     NSH_LOCAL_CHECK(SetEnvironmentVariableW(L"TMP", root.c_str()) &&
@@ -488,11 +508,14 @@ void crash(const std::wstring &self) {
     NSH_LOCAL_CHECK(SetHandleInformation(gate.get(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) != 0);
     std::wstring cmd = L"\"" + self + L"\" \"" + executable + L"\" crash-child \"" + root + L"\" " +
                        std::to_wstring(reinterpret_cast<uintptr_t>(gate.get()));
-    Handle controller = launchOne(self, std::move(cmd), gate.get());
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    NSH_LOCAL_CHECK(SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation,
+                                           &limits, sizeof limits));
+    Handle controller = launchOne(self, std::move(cmd), gate.get(), job.get());
     DWORD status = 0;
     BOOL member = FALSE;
-    NSH_LOCAL_CHECK(AssignProcessToJobObject(job.get(), controller.get()) &&
-                    IsProcessInJob(controller.get(), job.get(), &member) && member &&
+    NSH_LOCAL_CHECK(IsProcessInJob(controller.get(), job.get(), &member) && member &&
                     SetEvent(gate.get()) &&
                     WaitForSingleObject(controller.get(), 20000) == WAIT_OBJECT_0 &&
                     GetExitCodeProcess(controller.get(), &status) && status == 71);
@@ -503,9 +526,10 @@ void crash(const std::wstring &self) {
     for (;;) {
         NSH_LOCAL_CHECK(QueryInformationJobObject(job.get(), JobObjectBasicAccountingInformation,
                                                   &info, sizeof info, nullptr));
-        if (info.TotalProcesses == 2 && info.ActiveProcesses == 0)
+        const auto outcome = accounting(info.TotalProcesses, info.ActiveProcesses, now() >= limit);
+        if (outcome == Retirement::Clean)
             break;
-        if (info.TotalProcesses > 2 || now() >= limit) {
+        if (outcome == Retirement::Failed) {
             std::cerr << "crash job total=" << info.TotalProcesses << " active=" << info.ActiveProcesses
                       << " terminated=" << info.TotalTerminatedProcesses << '\n';
             // Only numeric membership, never process names or command lines.
@@ -533,6 +557,11 @@ void crash(const std::wstring &self) {
         NSH_LOCAL_CHECK(RemoveDirectoryW(entry.path().c_str()) != 0);
     }
     NSH_LOCAL_CHECK(count == 1 && RemoveDirectoryW(root.c_str()));
+    // A fresh peer must complete the normal authenticated exchange after loss.
+    Exchange recovered(options());
+    recovered.prompt("after crash");
+    recovered.terminal(1);
+    NSH_LOCAL_CHECK(!recovered.commit().empty() && recovered.body == "Fixture: after crash");
 }
 #endif
 } // namespace

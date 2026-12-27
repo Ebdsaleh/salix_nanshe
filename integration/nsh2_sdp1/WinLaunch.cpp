@@ -1,5 +1,6 @@
 #include "WinLaunch.h"
-#include "Startup.h"
+#include "Resources.h"
+#include <cstdio>
 #include <mutex>
 #include <algorithm>
 #include <filesystem>
@@ -9,13 +10,13 @@ namespace {
 struct Attributes {
     Bytes data;
     LPPROC_THREAD_ATTRIBUTE_LIST list = nullptr;
-    Attributes() {
+    explicit Attributes(DWORD count) {
         SIZE_T size = 0;
-        InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+        InitializeProcThreadAttributeList(nullptr, count, 0, &size);
         NSH_LOCAL_CHECK(size > 0 && size <= 65536);
         data.resize(size);
         list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(data.data());
-        NSH_LOCAL_CHECK(InitializeProcThreadAttributeList(list, 1, 0, &size) != 0);
+        NSH_LOCAL_CHECK(InitializeProcThreadAttributeList(list, count, 0, &size) != 0);
     }
     ~Attributes() { DeleteProcThreadAttributeList(list); }
 };
@@ -42,28 +43,37 @@ constexpr DWORD rights = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
 // retains its reservation until the kernel confirms exit on that very handle.
 struct ModelSlot {
     static inline std::mutex mutex;
-    static inline Handle pending{nullptr};
+    static inline Handle pending{nullptr}, pendingJob{nullptr};
     static inline bool active = false;
     Handle &process;
-    explicit ModelSlot(Handle &value) : process(value) {
+    Handle &job;
+    ModelSlot(Handle &value, Handle &owner) : process(value), job(owner) {
         std::lock_guard<std::mutex> guard(mutex);
         if (active || (pending && WaitForSingleObject(pending.get(), 0) != WAIT_OBJECT_0))
             throw LocalFailure("Nanshe model_busy");
         pending = Handle{};
+        pendingJob = Handle{};
         active = true;
     }
     ~ModelSlot() {
         std::lock_guard<std::mutex> guard(mutex);
-        if (process && WaitForSingleObject(process.get(), 0) != WAIT_OBJECT_0)
+        if (process && WaitForSingleObject(process.get(), 0) != WAIT_OBJECT_0) {
             pending = std::move(process);
+            pendingJob = std::move(job);
+        }
         active = false;
     }
 };
-Handle launchOne(const std::wstring &exe, std::wstring command, HANDLE inherited) {
+Handle launchOne(const std::wstring &exe, std::wstring command, HANDLE inherited, HANDLE job) {
     DWORD flags = 0;
     NSH_LOCAL_CHECK(std::filesystem::path(exe).is_absolute() && !command.empty() && command.size() < 32767 &&
                     GetHandleInformation(inherited, &flags) && (flags & HANDLE_FLAG_INHERIT));
-    Attributes attrs;
+    Attributes attrs(job ? 2u : 1u);
+    // Assignment is part of creation. Neither an uncontained start nor a
+    // breakaway retry is allowed. Only the peer handle is inherited.
+    if (job)
+        NSH_LOCAL_CHECK(UpdateProcThreadAttribute(attrs.list, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                                                  &job, sizeof job, nullptr, nullptr) != 0);
     NSH_LOCAL_CHECK(UpdateProcThreadAttribute(attrs.list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &inherited,
                                               sizeof inherited, nullptr, nullptr) != 0);
     STARTUPINFOEXW si{};
@@ -71,10 +81,15 @@ Handle launchOne(const std::wstring &exe, std::wstring command, HANDLE inherited
     si.lpAttributeList = attrs.list;
     PROCESS_INFORMATION pi{};
     NSH_LOCAL_CHECK(CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE,
-                                   EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, nullptr, nullptr,
+                                   EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS, nullptr, nullptr,
                                    &si.StartupInfo, &pi) != 0);
     Handle thread(pi.hThread);
-    return Handle(pi.hProcess);
+    Handle process(pi.hProcess);
+    if (job) {
+        BOOL member = FALSE;
+        NSH_LOCAL_CHECK(IsProcessInJob(process.get(), job, &member) && member);
+    }
+    return process;
 }
 Child::Child(const Options &o) : path(o.residentPath.empty() ? fresh() : o.residentPath), name(token()), key(o.key) {
     NSH_LOCAL_CHECK(std::filesystem::path(o.executable).is_absolute() && key.size() == 32 &&
@@ -90,6 +105,7 @@ Child::Child(const Options &o) : path(o.residentPath.empty() ? fresh() : o.resid
     persistent = !o.residentPath.empty();
     NSH_LOCAL_CHECK(!persistent || (o.supervised && !o.report && !research && !o.policy.gpuLayers));
     measure = o.report;
+    policy = o.policy;
     const auto settings = o.policy.arguments(o.model.empty());
     auto parent = duplicate(GetCurrentProcess(), rights, true);
     HANDLE inherited = parent.get();
@@ -102,7 +118,7 @@ Child::Child(const Options &o) : path(o.residentPath.empty() ? fresh() : o.resid
                wide(name) + L" " + std::to_wstring(reinterpret_cast<uintptr_t>(inherited));
     if (!o.model.empty()) {
         NSH_LOCAL_CHECK(std::filesystem::path(o.model).is_absolute());
-        slot = std::make_unique<ModelSlot>(child);
+        slot = std::make_unique<ModelSlot>(child, containment);
         cmd += L" " + argument(o.model);
         if (o.supervised)
             cmd += L" --startup-v1";
@@ -121,7 +137,13 @@ Child::Child(const Options &o) : path(o.residentPath.empty() ? fresh() : o.resid
         }
         if (o.supervised)
             startupLimit = now() + o.policy.loadMs;
-        child = launchOne(o.executable, std::move(cmd), inherited);
+        containment = Handle(CreateJobObjectW(nullptr, nullptr));
+        NSH_LOCAL_CHECK(bool(containment));
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        NSH_LOCAL_CHECK(SetInformationJobObject(containment.get(), JobObjectExtendedLimitInformation,
+                                               &limits, sizeof limits));
+        child = launchOne(o.executable, std::move(cmd), inherited, containment.get());
     } catch (...) {
         permit = Handle{};
         if (created && !persistent)
@@ -167,7 +189,7 @@ Child::~Child() {
             }
         }
     }
-    // Preserve quarantined state on an inconclusive exit. Never kill a model.
+    // Preserve quarantined state on inconclusive exit. Job closure cannot confirm a receipt.
     if (retired) {
         try {
             Store store(path);
@@ -200,6 +222,14 @@ Link &Child::connect(Id limit, const std::atomic<bool> *stop) {
                 collect(Store(path));
             } catch (...) {
             }
+        if (code == 51 || code == 52) {
+            std::fprintf(stderr, "controller observation after refusal %s\n",
+                         admissionBaseline(policy, observe(now())).c_str());
+            // Never echo arbitrary text from the report file.
+            for (const auto veto : {Limit::Host, Limit::Commit, Limit::Rss, Limit::Buffers, Limit::Unknown})
+                if (metrics.find(std::string(R"("limit":")") + label(veto) + '"') != std::string::npos)
+                    std::fprintf(stderr, "worker limit=%s\n", label(veto));
+        }
         if (code < 40 || code > 61)
             throw;
         throw LocalFailure(std::string("Nanshe startup ") + reason(static_cast<Start>(code)) +

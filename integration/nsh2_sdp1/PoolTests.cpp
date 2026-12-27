@@ -1,4 +1,5 @@
 #include "Reservations.h"
+#include "WinRuntimePolicy.h"
 #include <array>
 #include <future>
 #include <iostream>
@@ -14,8 +15,34 @@ using namespace interop;
         if (!(expr))                                                                                         \
             throw std::runtime_error("pool assertion: " #expr);                                              \
     } while (false)
+namespace {
+unsigned observations = 0;
+HostUse recovering(Id t) {
+    HostUse u;
+    u.host.sampled_at_ms=t;
+    u.host.ram_total=Id{2048}<<20;
+    u.host.ram_available=Id{1800}<<20;
+    u.host.cpu_threads=2;
+    u.commitFree=++observations==1 ? 1 : Id{1024}<<20;
+    u.rss=Id{10}<<20;
+    return u;
+}
+}
 int main() try {
     constexpr Id mb = Id{1} << 20;
+    {
+        using namespace interop::win;
+        CHECK_POOL(clientRequest(0x00100083));
+        for (unsigned mask : {0u, 4u, 0x40000000u, 0x00100087u})
+            CHECK_POOL(!clientRequest(mask));
+        CHECK_POOL(accounting(4, 3, false) == Retirement::Failed);
+        CHECK_POOL(accounting(4, 0, false) == Retirement::Failed);
+        CHECK_POOL(accounting(1, 0, false) == Retirement::Pending);
+        CHECK_POOL(accounting(2, 1, false) == Retirement::Pending);
+        CHECK_POOL(accounting(2, 1, true) == Retirement::Failed);
+        CHECK_POOL(accounting(2, 0, false) == Retirement::Clean);
+        std::cout << "PASS simulated Windows client rights and crash accounting decisions" << std::endl;
+    }
     ModelPolicy p = options("granite", {"--pool-mib=192", "--pool-vram-mib=100", "--gpu-layers=2",
                                         "--lease-ms=10000", "--pool-wait-ms=1750"});
     auto roundtrip = options("granite", p.arguments(false));
@@ -40,6 +67,47 @@ int main() try {
     l.vramBefore = 2048 * mb;
     l.vramTotal = 4096 * mb;
     l.deviceEstimate = 66 * mb;
+    {
+        ModelPolicy policy;
+        std::cerr << "pool baseline " << admissionBaseline(policy,observe(1)) << " "
+                  << Reservation::snapshot() << " " << Reservation::contention() << std::endl;
+        Ledger low, host, commit, recovered, stopped;
+        auto pressure=u;
+        pressure.host.ram_available=mb;
+        pressure.host.sampled_at_ms=10;
+        policy.ramMiB=1;
+        CHECK_POOL(attempt([&]{low.choose(policy,pressure,l.cost,10);})==Start::Reservation);
+        CHECK_POOL(low.limit==Limit::Buffers);
+        policy.ramMiB=0;
+        CHECK_POOL(attempt([&]{host.choose(policy,pressure,l.cost,10);})==Start::Pressure);
+        CHECK_POOL(host.limit==Limit::Host);
+        pressure.host.ram_available=1800*mb;
+        pressure.commitFree=mb;
+        CHECK_POOL(attempt([&]{commit.choose(policy,pressure,l.cost,10);})==Start::Pressure);
+        CHECK_POOL(commit.limit==Limit::Commit);
+        recovered.prepare(policy,l.cost,Startup{UINT64_MAX,{}},recovering);
+        CHECK_POOL(observations==2 && recovered.limit==Limit::None && recovered.context==2048);
+        observations=0;
+        Startup cancel{UINT64_MAX,[]{return observations!=0;}};
+        CHECK_POOL(attempt([&]{stopped.prepare(policy,l.cost,cancel,recovering);})==Start::Cancelled);
+        CHECK_POOL(observations==1);
+        observations=0;
+        Ledger rss;
+        policy.rssMiB=1;
+        CHECK_POOL(attempt([&]{rss.prepare(policy,l.cost,Startup{UINT64_MAX,{}},recovering);})==Start::Pressure);
+        CHECK_POOL(rss.limit==Limit::Rss && observations==1);
+        policy.rssMiB=0;
+        Ledger exhausted;
+        observations=0;
+        auto sustained=[](Id t) {
+            auto usage=recovering(t);
+            usage.commitFree=1;
+            return usage;
+        };
+        CHECK_POOL(attempt([&]{exhausted.prepare(policy,l.cost,Startup{UINT64_MAX,{}},sustained);})==Start::Pressure);
+        CHECK_POOL(exhausted.limit==Limit::Commit && observations==6);
+        std::cout << "PASS hard budget precedence, host/commit pressure, recovery and Stop" << std::endl;
+    }
     // Real reservation path, injected PCI sample (no claim of CUDA execution).
     {
         auto policy = p;
@@ -51,8 +119,18 @@ int main() try {
         second = first;
         Reservation a, b;
         const auto probe = [&] { return DeviceSample{2048 * mb, 4096 * mb, pciKey("0000:01:00.0")}; };
-        a.acquire(policy, Startup{UINT64_MAX, {}}, first, probe);
-        b.acquire(policy, Startup{UINT64_MAX, {}}, second, probe);
+        auto acquire = [&](Reservation &r, Ledger &ledger) {
+            try {
+                r.acquire(policy, Startup{UINT64_MAX, {}}, ledger, probe);
+            } catch (const StartupError &) {
+                std::cerr << "pool veto=" << label(ledger.limit) << " "
+                          << admissionBaseline(policy,observe(1)) << " " << Reservation::snapshot()
+                          << " " << Reservation::contention() << std::endl;
+                throw;
+            }
+        };
+        acquire(a, first);
+        acquire(b, second);
         CHECK_POOL(first.context == 2048 && second.context == 1024 && second.reduced);
         CHECK_POOL(*first.deviceEstimate + *second.deviceEstimate == 136 * mb);
         CHECK_POOL(a.valid() && b.valid());

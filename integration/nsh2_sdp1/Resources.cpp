@@ -1,5 +1,8 @@
 #include "Resources.h"
+#include <core/GenerationTurn.h>
 #include <algorithm>
+#include <thread>
+#include <chrono>
 #include <charconv>
 #include <cstdio>
 #include <sstream>
@@ -144,10 +147,55 @@ bool Ledger::update(const ModelPolicy &p, const HostUse &u, Id now) {
     warning = warning || room < 128 * mib;
     return false;
 }
+std::string admissionBaseline(const ModelPolicy &p, const HostUse &u) {
+    const auto value = [](Count n) { return n ? std::to_string(*n) : "unknown"; };
+    const auto policy = resources(p);
+    return "ram_total=" + value(u.host.ram_total) + " available=" + value(u.host.ram_available) +
+           " reserve=" + std::to_string(core::ram_reserve(u.host,policy)) +
+           " commit_free=" + value(u.commitFree) + " commit_floor=" + std::to_string(policy.reserve_ram_floor) +
+           " rss=" + value(u.rss) + " pool_mib=" + std::to_string(p.poolMiB);
+}
+
+// Only before allocation. Re-sample transient OS pressure inside the original
+// deadline. Never retry missing telemetry, hard budgets or an RSS ceiling.
+void Ledger::prepare(const ModelPolicy &p, const Footprint &f, const Startup &startup,
+                     HostUse (*sample)(Id)) {
+    const core::SteadyMonoClock clock;
+    for (unsigned retry=0;;++retry) {
+        startup.check();
+        const auto u=sample(clock.now_ms());
+        startup.check();
+        Ledger trial=*this;
+        try {
+            trial.choose(p,u,f,clock.now_ms());
+            *this=trial;
+            return;
+        } catch (const StartupError &error) {
+            const auto t=clock.now_ms();
+            if (error.code!=Start::Pressure || (trial.limit!=Limit::Host && trial.limit!=Limit::Commit &&
+                trial.limit!=Limit::Cgroup) || retry>=5 || t>=startup.deadline || startup.deadline-t<=50) {
+                *this=trial;
+                throw;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+
 void Ledger::choose(const ModelPolicy &p, const HostUse &u, const Footprint &f, Id now) {
     p.validate(false);
     cost = f;
     requested = p.context;
+    // Even the minimum padded KV block cannot fit. This refusal is
+    // independent of transient host pressure and never admits allocation.
+    if (p.ramMiB && f.kv && f.kv % 2048 == 0 && f.training >= 64) {
+        auto minimumCost=f;
+        minimumCost.kv/=8;
+        if (minimumCost.reservation()>Id(p.ramMiB)*mib) {
+            blocked(Limit::Buffers);
+            throw StartupError{Start::Reservation};
+        }
+    }
     if (update(p, u, now))
         throw StartupError{limit == Limit::Unknown ? Start::Telemetry : Start::Pressure};
     auto room = *u.host.ram_available - core::ram_reserve(u.host, resources(p));
