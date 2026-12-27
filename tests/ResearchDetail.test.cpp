@@ -50,6 +50,8 @@ int main(int argc, char** argv) {
     std::filesystem::create_directories(dir);
     state = dir.string();
     check(ext::register_online_research(nanshe::research_test::fixture_run), "registers");
+    // The test acts as one authenticated host client; isolation is tested in ResearchSessions.
+    const ext::ScopedCaller host("test-host");
 
     const std::string question = "Compare the latest SDL2 and SDL3, explain their important API differences, "
                                  "identify which changes could affect an existing SDL2 game, and compare performance.";

@@ -15,7 +15,9 @@ inline constexpr const char* kDetailContract = "nanshe.research-detail/1";
 inline constexpr std::size_t kDetailMinBytes = 1024, kDetailDefaultBytes = 4096, kDetailMaxBytes = 8192;
 inline constexpr std::size_t kDetailTextMinBytes = 512, kDetailTextMaxBytes = 768;
 inline constexpr std::uint32_t kDefaultEvidenceTtlMs = 600000, kMaxEvidenceTtlMs = 3600000;
-inline constexpr std::size_t kEvidenceCapacity = 4;
+inline constexpr std::size_t kEvidenceCapacity = 4;            // results per scope
+inline constexpr std::size_t kEvidenceTotal = 16;              // results per process
+inline constexpr std::size_t kEvidenceTotalBytes = 1024 * 1024, kEvidenceEntryBytes = 256 * 1024;
 
 struct EvidenceClaim {
     unsigned source = 0;                // citation number [n]
@@ -37,6 +39,7 @@ struct DetailQuery {
     std::string id;                      // one record by evidence id, instead of a cursor
     std::size_t max_bytes = 0;           // 0: the default for the format
     bool text = false;                   // plain text for a 768-byte literal seam
+    std::string scope;                   // set by the handler; replies then carry `next_page`
 };
 struct DetailResult {
     bool ok = false;                     // records (or a complete empty set) were returned
@@ -52,10 +55,17 @@ struct StoredResult {
     std::string json;                    // the full research JSON (view=full)
     int exit_code = 1;
     std::uint64_t expires_in_ms = 0;
+    std::string owner;                   // the host scope that may drop it
 };
 enum class Lookup { Found, Expired, Unknown };
 // Host configuration, never a caller argument.
 void set_evidence_ttl_ms(std::uint32_t ttl_ms);
 std::string keep_evidence(const std::string& scope, StoredResult result);
+std::string unused_ref();                // a number naming nothing (no host scope)
+void drop_evidence(const std::string& owner);
+std::string page_token(const std::string& scope, const std::string& ref, std::size_t cursor, std::size_t offset);
+// False unless the token was made for exactly this scope and reference in this process.
+bool open_page_token(const std::string& token, const std::string& scope, const std::string& ref,
+                     std::size_t& cursor, std::size_t& offset);
 Lookup find_evidence(const std::string& scope, const std::string& ref, StoredResult& out);
 } // namespace nanshe::online_research_extension

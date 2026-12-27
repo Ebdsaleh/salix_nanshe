@@ -24,6 +24,25 @@ namespace nanshe::online_research_extension {
 // Runs one parsed `research` request over some DataPacket lane (live or fixture).
 using Runner = std::function<Response(const Request&, const std::atomic<bool>& cancelled,
                                       const research::ProgressFn&)>;
+// Who may retrieve evidence. Every reference is bound to state_dir, the optional `session`
+// label, and ONE of these host-created scopes (request arguments cannot set either):
+//  1. ScopedCaller: an identity the HOST has authenticated (for example one resident client
+//     connection). Evidence outlives the turn and is visible to that identity only.
+//  2. Otherwise the innermost ScopedStopCheck: evidence is visible only to calls made inside
+//     that same scope on that thread, and is dropped when the scope ends.
+//  3. Neither: nothing is kept; `detail` answers "no-caller".
+// A `session` string is a label inside a scope, never a credential on its own.
+class ScopedCaller {
+public:
+    explicit ScopedCaller(std::string host_identity);   // empty or over 128 bytes: no identity
+    ~ScopedCaller();
+    ScopedCaller(const ScopedCaller&) = delete;
+    ScopedCaller& operator=(const ScopedCaller&) = delete;
+private:
+    std::string previous_;
+};
+// Drops everything kept for an identity, e.g. when its connection closes.
+void end_caller(const std::string& host_identity);
 // Per-turn Stop for the current thread, e.g.
 //   ScopedStopCheck stop([&] { return cancel.load() || poll_controls(); });
 class ScopedStopCheck {
@@ -34,6 +53,7 @@ public:
     ScopedStopCheck& operator=(const ScopedStopCheck&) = delete;
 private:
     std::function<bool()> previous_;
+    unsigned long long previous_scope_ = 0, scope_ = 0;
 };
 bool register_online_research(Runner runner, const std::atomic<bool>* cancel = nullptr,
                               research::ProgressFn progress = {});

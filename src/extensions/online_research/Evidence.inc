@@ -155,15 +155,17 @@ DetailResult render_detail(const Evidence& e, const std::string& ref, const Deta
 
     const std::size_t first = i;
     auto envelope = [&](const std::string& body, std::size_t next, std::size_t next_offset, bool done) {
+        const std::string page = !done && !q.scope.empty() ? page_token(q.scope, ref, next, next_offset) : std::string();
         if (q.text)
             return "Research detail (untrusted) " + e.state + "; record " + std::to_string(first) + " of " +
                    std::to_string(records.size()) + (done ? "; end" : "; next " + std::to_string(next) +
-                   (next_offset ? " offset " + std::to_string(next_offset) : std::string())) + "\n" + body;
+                   (next_offset ? " offset " + std::to_string(next_offset) : std::string()) +
+                   (page.empty() ? std::string() : " page " + page)) + "\n" + body;
         return std::string("{\"contract\":\"") + kDetailContract + "\",\"state\":" + j(e.state) + ",\"ref\":" + j(ref) +
                ",\"request_id\":" + j(request_id) + ",\"expires_in_ms\":" + std::to_string(expires_in_ms) +
                ",\"total_records\":" + std::to_string(records.size()) + ",\"cursor\":" + std::to_string(first) +
                ",\"next_cursor\":" + (done ? std::string("null") : std::to_string(next)) +
-               ",\"next_offset\":" + std::to_string(next_offset) + ",\"complete\":" + (done ? "true" : "false") +
+               ",\"next_offset\":" + std::to_string(next_offset) + ",\"next_page\":" + j_or_null(page) + ",\"complete\":" + (done ? "true" : "false") +
                ",\"untrusted\":true,\"synthetic\":" + (e.synthetic ? "true" : "false") + ",\"records\":[" + body + "]}";
     };
     // Room for records: the envelope at its widest (not yet done, large next values).
@@ -213,23 +215,48 @@ namespace {
 struct Entry {
     std::string ref, scope;
     StoredResult result;
+    std::size_t bytes = 0;
     std::chrono::steady_clock::time_point expires;
 };
 struct Store {
     std::mutex mutex;
-    std::deque<Entry> live;
-    std::deque<std::pair<std::string, std::string>> gone;   // ref, scope
+    std::deque<Entry> live;                                  // oldest first
+    std::deque<std::pair<std::string, std::string>> gone;    // ref, scope
     std::uint32_t ttl_ms = kDefaultEvidenceTtlMs;
     std::uint32_t next = 0;
-    void retire(const Entry& e) {
-        if (gone.size() >= 32) gone.pop_front();
-        gone.emplace_back(e.ref, e.scope);
+    std::size_t bytes = 0;
+    std::deque<Entry>::iterator retire(std::deque<Entry>::iterator it) {
+        if (gone.size() >= 64) gone.pop_front();
+        gone.emplace_back(it->ref, it->scope);
+        bytes -= it->bytes;
+        return live.erase(it);
     }
     void sweep() {
         const auto now = std::chrono::steady_clock::now();
         for (auto it = live.begin(); it != live.end();)
-            if (now >= it->expires) { retire(*it); it = live.erase(it); }
+            if (now >= it->expires) it = retire(it);
             else ++it;
+    }
+    std::size_t held(const std::string& scope) const {
+        std::size_t n = 0;
+        for (const auto& e : live) n += e.scope == scope;
+        return n;
+    }
+    // Over a process limit, the scope holding the most gives up its oldest, so one busy
+    // caller cannot push out a quiet one's only result.
+    void make_room(const std::string& scope, std::size_t incoming) {
+        while (held(scope) >= kEvidenceCapacity)
+            for (auto it = live.begin(); it != live.end(); ++it)
+                if (it->scope == scope) { retire(it); break; }
+        while (!live.empty() && (live.size() >= kEvidenceTotal || bytes + incoming > kEvidenceTotalBytes)) {
+            auto victim = live.begin();
+            std::size_t most = 0;
+            for (auto it = live.begin(); it != live.end(); ++it) {
+                const std::size_t n = held(it->scope);
+                if (n > most) { most = n; victim = it; }
+            }
+            retire(victim);
+        }
     }
 };
 Store& store() { static Store s; return s; }
@@ -240,7 +267,48 @@ std::string new_ref(Store& s) {
     if (!s.next) s.next = 1000000 + std::random_device{}() % 8000000;
     return std::to_string(++s.next);
 }
+const std::string& page_key() {
+    static const std::string key = [] {
+        std::random_device random;
+        std::string out;
+        for (int i = 0; i < 8; ++i) out += std::to_string(random()) + ".";
+        return out;
+    }();
+    return key;
+}
+std::size_t weight(const StoredResult& r) {
+    std::size_t n = r.json.size();
+    if (!r.evidence) return n;
+    const Evidence& e = *r.evidence;
+    n += e.question.size();
+    for (const auto* list : {&e.incomplete, &e.queries, &e.unknowns, &e.failures})
+        for (const auto& s : *list) n += s.size();
+    for (const auto& s : e.sources) n += s.title.size() + s.url.size() + s.passage.size() + 128;
+    for (const auto& c : e.claims) n += c.text.size() + 64;
+    for (const auto& c : e.conflicts)
+        for (const auto& k : c.claims) n += k.quote.size() + k.value.size() + 32;
+    return n;
+}
 } // namespace
+
+std::string page_token(const std::string& scope, const std::string& ref, std::size_t cursor, std::size_t offset) {
+    const std::string at = std::to_string(cursor) + "." + std::to_string(offset);
+    return "p1." + at + "." + short_hash(page_key() + std::to_string(scope.size()) + ":" + scope + ref + "." + at);
+}
+bool open_page_token(const std::string& token, const std::string& scope, const std::string& ref,
+                     std::size_t& cursor, std::size_t& offset) {
+    const auto a = token.find('.'), b = a == std::string::npos ? a : token.find('.', a + 1);
+    const auto c = b == std::string::npos ? b : token.find('.', b + 1);
+    if (c == std::string::npos) return false;
+    const std::string first = token.substr(a + 1, b - a - 1), second = token.substr(b + 1, c - b - 1);
+    for (const auto* n : {&first, &second})
+        if (n->empty() || n->size() > 7 || n->find_first_not_of("0123456789") != std::string::npos) return false;
+    const std::size_t at_cursor = std::stoul(first), at_offset = std::stoul(second);
+    if (page_token(scope, ref, at_cursor, at_offset) != token) return false;
+    cursor = at_cursor;
+    offset = at_offset;
+    return true;
+}
 
 void set_evidence_ttl_ms(std::uint32_t ttl_ms) {
     auto& s = store();
@@ -252,10 +320,28 @@ std::string keep_evidence(const std::string& scope, StoredResult result) {
     auto& s = store();
     std::lock_guard<std::mutex> lock(s.mutex);
     s.sweep();
-    if (s.live.size() >= kEvidenceCapacity) { s.retire(s.live.front()); s.live.pop_front(); }
+    const std::size_t bytes = weight(result);
     const std::string ref = new_ref(s);
-    s.live.push_back({ref, scope, std::move(result), std::chrono::steady_clock::now() + std::chrono::milliseconds(s.ttl_ms)});
+    if (bytes > kEvidenceEntryBytes) return ref;      // too large to keep: unknown on retrieval
+    s.make_room(scope, bytes);
+    s.bytes += bytes;
+    s.live.push_back({ref, scope, std::move(result), bytes,
+                      std::chrono::steady_clock::now() + std::chrono::milliseconds(s.ttl_ms)});
     return ref;
+}
+
+std::string unused_ref() {
+    auto& s = store();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return new_ref(s);
+}
+
+void drop_evidence(const std::string& owner) {
+    auto& s = store();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    for (auto it = s.live.begin(); it != s.live.end();)
+        if (it->result.owner == owner) it = s.retire(it);
+        else ++it;
 }
 
 Lookup find_evidence(const std::string& scope, const std::string& ref, StoredResult& out) {

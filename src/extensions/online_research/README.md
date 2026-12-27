@@ -81,6 +81,36 @@ The text payload stays at most 768 bytes, and is sized so that question + text f
 1024-byte input (`text_bytes` 128..768 overrides). It leads with disagreements and `Not found:`
 lines and is a SUMMARY: it is not the complete evidence. For that, use `detail`.
 
+## Who may read evidence (required for `detail`)
+`session` is a label chosen by the caller. It is NOT authentication. References and page tokens
+are bound to `state_dir`, the label, and one scope that only host C++ code can create:
+
+| Host scope | Visible to | Lasts |
+|---|---|---|
+| `ScopedCaller("...")`, an identity the host has authenticated | that identity | 10 min; `end_caller` drops it |
+| none, but inside a `ScopedStopCheck` | calls inside that same scope and thread | until the scope ends |
+| neither | nobody: `detail` answers `no-caller` | not kept |
+
+What this does not do: it cannot verify the identity the host passes in, and it does not separate
+two clients that a host serves under one identity or one enclosing scope. It is not a boundary
+against code in the same process. A host without an authenticated identity for its clients must
+treat cross-client confidentiality as not established.
+
+## Typed interface (`ResearchEvidence.h`, header only)
+```cpp
+const ext::ScopedCaller caller(client_identity);       // set on the thread that calls
+const ext::ResearchCall call{state, session_label};
+const auto answer = ext::research_ask(call, question, authorised);
+std::string page;                                      // empty: first page
+for (int i = 0; i < kMyPageCap && !answer.ref.empty(); ++i) {
+    const auto p = ext::research_page(call, answer.ref, page, 8192);
+    if (!p.ok) break;                                  // p.state says why
+    use(p.payload);
+    if (p.complete) break;
+    page = p.next_page;
+}
+```
+
 ## Research detail: `nanshe.research-detail/1`
 In process only. After an `ask` in the default text format, `response.detail` ends with
 `detail_ref=N` (7 digits). No network and no model are used to retrieve.
@@ -95,7 +125,8 @@ req.args = {{"ref", ref}, {"id", "s-26c94f1235e64433"}};      // one record
 | Argument | Meaning |
 |---|---|
 | `ref` | required |
-| `session` | optional caller scope (1..64 of `A-Z a-z 0-9 . _ -`); give the SAME value to `ask` and `detail` |
+| `session` | optional label (1..64 of `A-Z a-z 0-9 . _ -`); give the SAME value to `ask` and `detail` |
+| `page` | the previous reply's `next_page`; not combinable with `cursor`, `offset` or `id` |
 | `cursor`, `offset` | record index, and byte offset into that record's excerpt |
 | `id` | one record by evidence id |
 | `max_bytes` | bound on the whole payload. JSON 1024..8192 (default 4096); text 512..768 |
@@ -103,7 +134,7 @@ req.args = {{"ref", ref}, {"id", "s-26c94f1235e64433"}};      // one record
 | `view` | `records` or `full`. Default: `full` for a bare `ref`, `records` once any slicing argument is given |
 
 Payload: `contract, state, ref, request_id, expires_in_ms, total_records, cursor, next_cursor
-(null at the end), next_offset, complete, untrusted, synthetic, records[]`.
+(null at the end), next_offset, next_page, complete, untrusted, synthetic, records[]`.
 
 Records, in this order so that a small budget sees problems first:
 
@@ -120,24 +151,28 @@ Records, in this order so that a small budget sees problems first:
 **Citation mapping.** `n` is the `[n]` in the short text. `claim.source` names a `source.id`.
 Ids are hashes of address and content digest (sources), plus the quotation (claims), so the same
 material gets the same id in a later request. A `ref` counts up from a random start and is not
-reused within a process. It is a handle, not a secret: scope (`state_dir`, `session`) is the limit.
+reused within a process. It is a handle, not a secret: the scope above is the limit. `next_page`
+is tied to one scope and reference; `next_cursor`/`next_offset` only index the caller's own result.
 
 `supported` means a fetched source says it. It does NOT mean it is true: claims are quotations
 chosen by keyword rules. Simple (single-question) results have sources but no claims.
 
 **Evidence states** (`state`): `ok`, `partial` (see `incomplete`), `no-evidence`, `cancelled`,
-`refused-offline`, `error`. **Retrieval refusals** (status `held`, no records): `expired`,
-`unknown-ref` (also for another scope's reference), `unknown-id`, `invalid-request`,
-`cancelled-retrieval`. A disabled extension is refused by the registry with an empty payload.
+`refused-offline`, `error`. **Retrieval refusals** (status `held`, no records): `no-caller`,
+`expired`, `unknown-ref` (missing, or another scope's: deliberately the same answer),
+`invalid-page`, `unknown-id`, `invalid-request`, `cancelled-retrieval`. A disabled extension is
+refused by the registry with an empty payload.
 
-**Lifetime.** 10 minutes (`set_evidence_ttl_ms`, host only, at most 1 hour), at most 4 results
-per process, oldest evicted first and reported `expired`. Memory only; gone at exit, after
-which old references are `unknown-ref`.
+**Lifetime and storage.** 10 minutes (`set_evidence_ttl_ms`, host only, at most 1 hour); 4
+results per scope and 16 per process; 256 KiB per result and 1 MiB in all. Over a process limit
+the scope holding the most loses its oldest (`expired`). A result over the per-entry limit is
+not kept (`unknown-ref`). Memory only: after a restart every old reference is `unknown-ref`.
 
 **Cancellation.** `ScopedStopCheck` and the registration's cancel flag are polled before each
 record; a cancelled retrieval returns no records.
 
-Demonstration: `nanshe-research-detail-demo --demo` (build tree, `tests/`; SYNTHETIC pages).
+Demonstrations: `nanshe-research-sessions-demo --demo` (two sessions) and
+`nanshe-research-detail-demo --demo` (build tree, `tests/`; SYNTHETIC pages).
 
 ## What Core does today
 `integration/nsh2_sdp1` registers `live_runner()` and calls `ask` with `question`, `online=1`

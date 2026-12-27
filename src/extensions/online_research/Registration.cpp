@@ -18,6 +18,17 @@
 namespace nanshe::online_research_extension {
 namespace {
 thread_local std::function<bool()> t_stop_check;
+thread_local std::string t_caller;                  // host-authenticated identity
+thread_local unsigned long long t_scope = 0;        // innermost ScopedStopCheck, else 0
+std::atomic<unsigned long long> g_scopes{0};
+
+std::string sized(const std::string& s) { return std::to_string(s.size()) + ":" + s; }
+// The host scope in force now; empty when there is none.
+std::string owner_now() {
+    if (!t_caller.empty()) return "C" + sized(t_caller);
+    if (t_scope) return "T" + std::to_string(t_scope);
+    return {};
+}
 
 // The runner blocks on the network, so it gets its own thread; the caller's thread watches
 // the deadline, the registration flag and its own per-turn check.
@@ -61,8 +72,19 @@ int emit(const Response& r) {
 
 ScopedStopCheck::ScopedStopCheck(std::function<bool()> check) : previous_(std::move(t_stop_check)) {
     t_stop_check = std::move(check);
+    previous_scope_ = t_scope;
+    scope_ = t_scope = ++g_scopes;
 }
-ScopedStopCheck::~ScopedStopCheck() { t_stop_check = std::move(previous_); }
+ScopedStopCheck::~ScopedStopCheck() {
+    t_stop_check = std::move(previous_);
+    t_scope = previous_scope_;
+    drop_evidence("T" + std::to_string(scope_));
+}
+ScopedCaller::ScopedCaller(std::string host_identity) : previous_(std::move(t_caller)) {
+    t_caller = host_identity.size() <= 128 ? std::move(host_identity) : std::string();
+}
+ScopedCaller::~ScopedCaller() { t_caller = std::move(previous_); }
+void end_caller(const std::string& host_identity) { drop_evidence("C" + sized(host_identity)); }
 
 bool parse_typed(const extensions::ExtensionRequest& in, Request& out, std::string& why) {
     std::vector<std::string> args{in.op == "ask" ? std::string("research") : in.op};
@@ -75,6 +97,7 @@ bool parse_typed(const extensions::ExtensionRequest& in, Request& out, std::stri
         }
         else if (key == "provider" || key == "lang" || key == "sources" || key == "mode" || key == "ref" || key == "session" ||
                  key == "id" || key == "cursor" || key == "offset" || key == "view") { args.push_back("--" + key); args.push_back(value); }
+        else if (key == "page") { if (value.size() > 64) { why = "page token too long"; return false; } }
         else if (key == "max_bytes") { args.push_back("--max-bytes"); args.push_back(value); }
         else if (key == "text_bytes") { args.push_back("--text-bytes"); args.push_back(value); }
         else if (key == "prompt_bytes") { args.push_back("--prompt-bytes"); args.push_back(value); }
@@ -101,7 +124,8 @@ bool register_online_research(Runner runner, const std::atomic<bool>* cancel, re
             Request typed;
             std::string why;
             if (!parse_typed(request, typed, why)) return to_extension(invalid_request(why), "error", why);
-            const std::string scope = request.state_dir + "\n" + typed.session;
+            const std::string owner = owner_now();
+            const std::string scope = sized(request.state_dir) + owner + "|" + typed.session;
             if (typed.op == Operation::Detail) {
                 const auto format = request.args.find("format");
                 typed.detail.text = format != request.args.end() && format->second == "text";
@@ -111,15 +135,24 @@ bool register_online_research(Runner runner, const std::atomic<bool>* cancel, re
                     out.payload = d.payload;
                     return out;
                 };
+                if (owner.empty()) return reply(detail_refusal("no-caller", typed.ref, typed.detail.text));
                 StoredResult stored;
                 const Lookup found = find_evidence(scope, typed.ref, stored);
                 if (found != Lookup::Found)
                     return reply(detail_refusal(found == Lookup::Expired ? "expired" : "unknown-ref", typed.ref, typed.detail.text));
                 if (stop()) return reply(detail_refusal("cancelled-retrieval", typed.ref, typed.detail.text));
+                const auto page = request.args.find("page");
+                if (page != request.args.end()) {
+                    if (request.args.count("cursor") || request.args.count("offset") || request.args.count("id"))
+                        return reply(detail_refusal("invalid-request", typed.ref, typed.detail.text));
+                    if (!open_page_token(page->second, scope, typed.ref, typed.detail.cursor, typed.detail.offset))
+                        return reply(detail_refusal("invalid-page", typed.ref, typed.detail.text));
+                }
+                typed.detail.scope = scope;
                 // A bare `detail ref=N` returns the whole stored result, as it did before; any
                 // slicing argument (or view=records) selects nanshe.research-detail/1.
                 bool records = false;
-                for (const char* key : {"cursor", "offset", "id", "max_bytes", "format"}) records = records || request.args.count(key);
+                for (const char* key : {"cursor", "offset", "id", "max_bytes", "format", "page"}) records = records || request.args.count(key);
                 const auto view = request.args.find("view");
                 if (view != request.args.end()) records = view->second == "records";
                 if (!records) {
@@ -135,7 +168,8 @@ bool register_online_research(Runner runner, const std::atomic<bool>* cancel, re
             const auto format = request.args.find("format");
             if (typed.op == Operation::Research && (format == request.args.end() || format->second == "text")) {
                 out.payload = r.text;
-                const std::string ref = "detail_ref=" + keep_evidence(scope, {r.evidence, r.json, r.exit_code, 0});
+                const std::string ref = "detail_ref=" + (owner.empty() ? unused_ref()
+                                        : keep_evidence(scope, {r.evidence, r.json, r.exit_code, 0, owner}));
                 out.detail = (r.exit_code == 0 ? "cited excerpts; " : "no evidence; ") + ref;
                 if (r.exit_code == 0 && r.text.empty()) {   // nothing fits beside this question
                     out.ok = false;
