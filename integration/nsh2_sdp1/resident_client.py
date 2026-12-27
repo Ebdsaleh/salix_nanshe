@@ -386,7 +386,7 @@ class Bridge:
         if msg.get("session") != self.epoch:
             return self.reject("session")
         op = msg.get("op")
-        required = {"observe": set(), "disconnect": set(), "diag": {"turn"}, "status": set(), "close": set(), "recover": set(),
+        required = {"plan": {"text","settings"}, "observe": set(), "disconnect": set(), "diag": {"turn"}, "status": set(), "close": set(), "recover": set(),
                     "submit": {"request", "text"}, "cancel": {"request", "ticket"}}
         if op == "submit" and self.catalog and "selection" in msg:
             required["submit"].add("selection")
@@ -443,7 +443,10 @@ class Bridge:
                 self.catalog.configure(self.args, mid)
             self.epoch = secrets.token_hex(16)
             return self.connect()
-        rid = msg["request"]
+        preview = op=="plan"
+        if preview and not self.watch:
+            return self.reject("observe_required")
+        rid = self.last+1 if preview else msg["request"]
         if type(rid) is not int or not 1 <= rid <= 2147483647:
             return self.reject("request_id")
         if op == "cancel":
@@ -477,16 +480,23 @@ class Bridge:
                 return self.reject("settings")
             permissions = 16 + sum(1 << i for i, k in enumerate(flags) if policy[k])
             permissions |= sum(32 << i for i, k in enumerate(workspace) if policy.get(k))
-        if self.catalog:
+        if self.catalog or self.watch:
             try:
-                operation = self.catalog.operation(self.args.endpoint, text, permissions)
+                operation = Catalog.operation(self.args.endpoint, text, permissions)
             except ERRORS:
                 return self.reject("plan_unavailable")
+            if preview:
+                return self.send("plan",operation=operation)
             need = {"read":32, "overview":64, "lookup":64, "status":128, "log":128,
                     "summary":256, "failures":256, "review":448, "detailed":6}.get(operation)
             if ((need and permissions & need != need) or (operation in ("list", "search") and not permissions & 1) or
                     (operation == "research" and permissions & 6 != 6)):
+                if self.watch:
+                    return self.send("rejected",reason="operation_disabled",operation=operation)
                 return self.reject("operation_disabled")
+            if self.watch and operation=="detailed" and len(text.encode())>200:
+                return self.reject("research_limit_200_bytes")
+        if self.catalog:
             selection = msg.get("selection", {"role": self.catalog.routes.get(operation, "answer")})
             mid, why = self.catalog.select(selection)
             if why:

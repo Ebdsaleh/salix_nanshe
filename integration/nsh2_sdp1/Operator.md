@@ -1,4 +1,4 @@
-# Interactive resident operator | Core M09
+# Interactive resident operator | Core M10
 
 From the repository root, the following Linux demonstration uses the real
 resident process and llama.cpp with disposable GGUF weights. No downloads,
@@ -128,3 +128,51 @@ workspace activates only for the matching workspace configuration digest.
 Reconnect clears workspace activation until /workspace on. Online permission
 always starts OFF even when saving while online. The demo store is temporary.
 Omit --interactive for the automated restart and refusal checks.
+
+## M10 readiness and comparison routes
+
+Use the scripted build above to try the following commands without network traffic.
+
+    /readiness
+    /plan SDL2 vs SDL3
+    /plan Review latest commit
+    /online on
+    How do SDL2 and SDL3 differ?
+    Differences between SDL2 and SDL3
+    SDL2 compared to SDL3
+    Pros and cons of SDL2 and SDL3
+    Compare and contrast SDL2 and SDL3
+    /diag
+    /online off
+
+The optional private resident-client/1 plan command takes text and settings
+after observe. It calls the same metadata-only endpoint planner used before
+submission. No turn, worker switch, fetch, model call or history mutation.
+It previews the route and intended role only. Prompt limits, model admission,
+workspace validity and file access are checked on submission. Refresh the
+registry with /readiness after external changes. A chat plan means no explicit
+extension matched. In a NET OFF build the comparison recogniser is only a
+refusal path for common forms. A live provider may access the network only
+after explicit authorisation. The scripted provider uses local fixture pages.
+
+Registered indicates a linked handler, available is the registry probe and
+enabled reflects validated local state. Effective status also applies operator
+preferences, workspace and online gates. An unregistered research placeholder
+is unavailable even with a saved enable flag. No evidence means no cited answer
+was admitted. Partial results can contain reliable source links while leaving
+the requested differences unresolved.
+
+### Pending extension compatibility
+
+At this source the Linux backend uses Core GitRead. Windows uses the existing
+built-in Git lookup. Executable presence alone does not verify repository
+access. Portable Git remains HELD. Keep the workspace root host-bound and
+the existing git_workspace status, log and show operations read-only. Hold
+the GitRead replacement until shared landing and Linux qualification.
+
+The optional review bit 512 reserves evidence_integrity summary with only
+the authorised root, matching the PR 2 request shape. Core reports refused
+unavailable and checksums unverified. The operator cannot enable it. Future
+activation requires a shared qualified handler, validated state, explicit
+permission, bounded payload and verified package attribution. A test result
+alone supplies no checksum or commit binding. No NSH2 or SDP1 wire change.

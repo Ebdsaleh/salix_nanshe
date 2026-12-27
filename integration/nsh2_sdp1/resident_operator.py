@@ -19,7 +19,7 @@ from witness import check, snapshot_rows
 
 WORK = ("local_files", "project_context", "git_workspace", "build_evidence")
 IDS = WORK + ("local_notes", "online_research")
-HELP = ("/status /models /extensions /role auto|answer|analysis /workspace on|off "
+HELP = ("/status /plan QUESTION /readiness /models /extensions /role auto|answer|analysis /workspace on|off "
         "/extension ID on|off /save /config /online on|off /diag [turn] /history /stop /disconnect /reconnect /quit")
 SECRET = re.compile(r"(?i)(?:password|secret|authorization|api[_-]?key|access[_-]?token)\s*[:=]|"
                     r"-----BEGIN .*PRIVATE KEY|(?:ghp_|github_pat_|sk-)[\w-]{12,}")
@@ -149,6 +149,36 @@ class Console:
         rec = self.records.get(name,{})
         return name not in self.denied and bool(rec.get("enabled") and rec.get("available"))
 
+    def readiness(self, name):
+        rec=self.records.get(name,{})
+        if name=="evidence_integrity" or name=="pdf_workspace" or name not in IDS:
+            return "integration HELD"
+        if not rec.get("available") or (name=="online_research" and self.mode=="unavailable"):
+            return "unavailable"
+        if not self.allowed(name):
+            return "disabled"
+        if name=="online_research" and not self.online:
+            return "offline"
+        if name in WORK and not self.workspace:
+            return "workspace OFF"
+        if name=="git_workspace":
+            if os.name=="nt":
+                return "Windows Git executable unverified"
+            if not os.access("/usr/bin/git",os.X_OK):
+                return "Git executable unavailable"
+            return "read-only, repository checked on use"
+        return "ready"
+
+    def show_readiness(self):
+        for key in sorted(set(self.records)|set(IDS)|{"evidence_integrity"}):
+            value=self.records.get(key,{})
+            registered=key in self.records and (key!="online_research" or self.mode!="unavailable")
+            say("Extension",key,"available",value.get("available",False),"enabled",value.get("enabled",False),
+                "registered",registered,"effective",self.readiness(key))
+        say("Git backend", "Windows built-in" if os.name=="nt" else "Linux Core GitRead",
+            "| portable Git HELD | evidence_integrity HELD | production PDF HELD")
+        say("Research provider",self.mode,"effective",self.readiness("online_research"))
+
     def preferences(self):
         return dict(version="nanshe.operator/1", role=self.role,
                     model=self.catalog.get("roles",{}).get(self.role),
@@ -233,10 +263,14 @@ class Console:
                 quoted(answer.decode(),240)
         elif self.state!="ready":
             say("Unavailable. Use /reconnect after confirmed retirement.")
-        elif op in ("/status","/models","/extensions","/disconnect"):
+        elif op in ("/status","/models","/extensions","/readiness","/disconnect"):
             self.waiting=True
             self.verbose=True
-            self.send({"/extensions":"observe","/disconnect":"disconnect"}.get(op,"status"))
+            self.send({"/extensions":"observe","/readiness":"observe","/disconnect":"disconnect"}.get(op,"status"))
+            return
+        elif op=="/plan" and arg:
+            self.waiting=True
+            self.send("plan",text=arg,settings=self.settings())
             return
         elif op=="/diag":
             if not arg or (arg.isascii() and arg.isdigit() and len(arg)<=10):
@@ -255,7 +289,9 @@ class Console:
             say("Preferences",self.preferences(),"effective",self.settings())
         elif op=="/extension":
             name,_,mode=arg.partition(" ")
-            if name not in IDS or mode not in ("on","off"):
+            if name=="evidence_integrity":
+                say("evidence_integrity HELD")
+            elif name not in IDS or mode not in ("on","off"):
                 say("Use /extension ID on|off")
             elif mode=="on" and not all(self.records.get(name,{}).get(k) for k in ("enabled","available")):
                 say("Extension refused by service")
@@ -353,7 +389,23 @@ class Console:
                 return
             self.prompt()
             return
-        if name=="extensions":
+        if name=="plan":
+            self.waiting=False
+            operation=e["operation"]
+            role=self.catalog.get("routes",{}).get(operation,"answer") if self.role=="auto" else self.role
+            say("Plan only", operation, role, self.catalog.get("roles",{}).get(role,"default model"))
+            dependencies={"detailed":["online_research"],"research":["online_research"],
+                "review":["git_workspace","project_context","build_evidence"],
+                "log":["git_workspace"],"status":["git_workspace"],"lookup":["project_context"],
+                "overview":["project_context"],"read":["local_files"],"list":["local_notes"],
+                "search":["local_notes"],"failures":["build_evidence"],"summary":["build_evidence"]}
+            for key in dependencies.get(operation,[]):
+                say("Requires",key,self.readiness(key))
+            if operation=="chat":
+                say("No extension matched")
+            if operation=="review":
+                say("Optional evidence_integrity HELD. Checksums unverified.")
+        elif name=="extensions":
             self.verbose=False
             check(e["store_id"]==hashlib.sha256(os.fsencode(os.path.normcase(self.log.store))).hexdigest())
             self.records=e["records"]
@@ -362,9 +414,7 @@ class Console:
                 self.restore_preferences()
             if not self.allowed("online_research"):
                 self.online=False
-            for key,value in self.records.items():
-                say("Extension",key,"available",value["available"],"enabled",value["enabled"])
-            say("evidence_integrity HELD | production PDF HELD")
+            self.show_readiness()
             say("Effective",self.settings())
         elif name=="status":
             check(e["pin"]==self.log.pin)
@@ -378,6 +428,11 @@ class Console:
                     "input",t["input"],"output",t["output"],t["provenance"],step.get("reason",""))
         elif name=="rejected":
             say("Refused",e["reason"])
+            op=e.get("operation")
+            if op in ("research","detailed"):
+                say("Research",self.readiness("online_research"))
+            elif op in ("log","status","review"):
+                self.show_readiness()
             if self.busy and e["request"]==self.rid:
                 return
             self.busy=False
@@ -400,6 +455,8 @@ class Console:
                 say("Operation",e["step"],e["operation"],e["outcome"])
             elif name=="research":
                 say("Research",e["status"])
+                if e["status"]=="no_evidence":
+                    say("Insufficient cited evidence. No answer committed.")
             elif name=="preview":
                 self.preview+=e["text"]
                 check(len(self.preview.encode())<=16384 and e["provisional"])

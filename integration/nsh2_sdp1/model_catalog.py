@@ -91,7 +91,8 @@ class Catalog:
             return "cpu_budget"
         return None
 
-    def operation(self, exe, text, permissions):
+    @staticmethod
+    def operation(exe, text, permissions):
         if not permissions:
             return "chat"
         result = subprocess.run([exe, "--resident-plan"], input=bytes([64 + (permissions & 31)]) + text.encode(),

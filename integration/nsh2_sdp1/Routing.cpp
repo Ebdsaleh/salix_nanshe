@@ -1,6 +1,7 @@
 #ifdef PACKET_NET
 #include <extensions/online_research/Registration.h>
 #include "ResearchPages.h"
+#include <research/Investigation.h>
 #ifdef CORE_ROUTE_FIXTURE
 #include "OnlineResearchFixtureRunner.h"
 #endif
@@ -164,6 +165,18 @@ const char *routeName(Route route) {
     }
     return "invalid";
 }
+static bool comparison(const std::string &question) {
+#ifdef PACKET_NET
+    return nanshe::research::plan_investigation(question).subjects.size()==2;
+#else
+    // No investigation library in this build. Recognise requests for refusal only.
+    const auto s=fold(question);
+    return s.find(" vs ")!=s.npos || s.find(" versus ")!=s.npos ||
+        s.find(" compared to ")!=s.npos || s.rfind("compare ",0)==0 ||
+        s.rfind("differences between ",0)==0 || s.rfind("pros and cons of ",0)==0 ||
+        (s.rfind("how do ",0)==0 && s.find(" differ")!=s.npos);
+#endif
+}
 Route plan(unsigned mask, const std::string &prompt) {
     if (!mask) return Route::Chat;
     auto s = fold(prompt);
@@ -184,6 +197,7 @@ Route plan(unsigned mask, const std::string &prompt) {
     if (s == "show test failures") return Route::Failures;
     if (s == "list my notes") return Route::List;
     if (s.rfind("search my notes for ", 0) == 0) return Route::Search;
+    if (comparison(prompt)) return Route::Detailed;
     for (char &c : s)
         if (c < 'a' || c > 'z') c = ' ';
     std::istringstream words(s);
@@ -341,14 +355,18 @@ Workflow executeWorkflow(const Turn &turn, Route route, const std::string &promp
                   {"mode","auto"},{"text_bytes","690"},{"prompt_bytes","1024"}};
         const nanshe::online_research_extension::ScopedStopCheck stop([] {return gitStop();});
         auto shortResult=run("research",req,768);
-        if (shortResult.payload.empty() || gitStop()) return {};
+        if (shortResult.payload.empty() || gitStop()) {
+            if (turn.researchStatus) turn.researchStatus(cancel.load() ? "cancelled" :
+                shortResult.status=="held" ? "no_evidence" : "error");
+            return {};
+        }
         const std::string label="cited excerpts; detail_ref=";
         if (shortResult.detail.rfind(label,0)!=0) return {};
         auto ref=shortResult.detail.substr(label.size());
         if (ref.empty() || ref.size()>64 || ref.find_first_not_of(
             "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_.-")!=ref.npos) return {};
         req.op="detail";
-        const bool coverage=fold(question).rfind("compare ",0)==0 && fold(question).find(" in ")!=question.npos;
+        const bool coverage=comparison(question);
         req.args={{"ref",ref},{"view","records"},{"max_bytes","8192"},{"session",turn.researchSession}};
 #ifdef CORE_ROUTE_FIXTURE
         // A guessed reference in the same state directory must fail under another session.
