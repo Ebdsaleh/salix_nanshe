@@ -16,6 +16,7 @@ inline constexpr const char* kLocalFiles = "local_files";
 inline constexpr const char* kProjectContext = "project_context";
 inline constexpr const char* kGitWorkspace = "git_workspace";
 inline constexpr const char* kBuildEvidence = "build_evidence";
+inline constexpr const char* kEvidenceIntegrity = "evidence_integrity";
 
 struct ExtensionRecord {
     std::string id;

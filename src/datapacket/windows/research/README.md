@@ -122,7 +122,7 @@ nanshe_extension_adapter enable --state %TEMP%\nanshe-ext-m04 --id project_conte
 
 ## M05 Git workspace
 
-`git_workspace` is a read-only built-in on the same registry. It inspects an explicitly authorised local Git repository and returns branch, HEAD, working-tree changes, recent commits and bounded diffs. Inspection uses a fixed allowlisted non-shell `git.exe` invocation. The extension does not fetch, commit, checkout or accept user-supplied Git arguments. Diff text remains untrusted evidence.
+`git_workspace` is a read-only built-in on the same registry. It inspects an explicitly authorised local Git repository and returns branch, HEAD, working-tree changes, recent commits and bounded diffs. Inspection uses a fixed allowlisted non-shell `git` invocation on Windows and Linux. The extension does not fetch, commit, checkout or accept user-supplied Git arguments. Diff text remains untrusted evidence.
 
 ```bat
 nanshe_extension_adapter git-demo --state %TEMP%\nanshe-ext-m05 --workspace %TEMP%\nanshe-ext-m05-work
@@ -146,6 +146,34 @@ nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m06 --id build_evidenc
 nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m06 --id build_evidence --op diagnostics --root %TEMP%\nanshe-ext-m06-work
 nanshe_extension_adapter disable --state %TEMP%\nanshe-ext-m06 --id build_evidence
 nanshe_extension_adapter enable --state %TEMP%\nanshe-ext-m06 --id build_evidence
+```
+
+## M07 evidence integrity
+
+`evidence_integrity` is a read-only built-in on the same registry. It discovers evidence ZIPs and companion checksum, manifest and receipt files inside an explicitly authorised workspace. It stream-hashes archive bytes, compares declared SHA-256 sidecars, inspects ZIP structure, and reports claimed source identities without inventing provenance. The extension does not publish, upload, extract or modify packages. A matching checksum proves byte consistency only.
+
+```bat
+nanshe_extension_adapter integrity-demo --state %TEMP%\nanshe-ext-m07 --workspace %TEMP%\nanshe-ext-m07-work
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m07 --id evidence_integrity --op discover --root %TEMP%\nanshe-ext-m07-work
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m07 --id evidence_integrity --op verify --root %TEMP%\nanshe-ext-m07-work --path valid/pkg.zip
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m07 --id evidence_integrity --op receipt --root %TEMP%\nanshe-ext-m07-work --path valid/pkg.zip
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m07 --id evidence_integrity --op summary --root %TEMP%\nanshe-ext-m07-work --path valid/pkg.zip
+nanshe_extension_adapter disable --state %TEMP%\nanshe-ext-m07 --id evidence_integrity
+nanshe_extension_adapter enable --state %TEMP%\nanshe-ext-m07 --id evidence_integrity
+```
+
+## M08 portable Git backend
+
+`git_workspace` keeps the same typed operations and payload lines on Windows and Linux. Repository discovery, authorised-root checks, branch and HEAD identification, working-tree status, bounded history, bounded diffs, detached HEAD, invalid revision and path refusal, and disable/re-enable all use the shared registry. Inspection remains strictly read-only. Core's temporary Linux Git shim must be retired by OpenAI after this backend lands; Grok does not edit Core files.
+
+```bat
+nanshe_extension_adapter git-demo --state %TEMP%\nanshe-ext-m08 --workspace %TEMP%\nanshe-ext-m08-work
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m08 --id git_workspace --op status --root %TEMP%\nanshe-ext-m08-work
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m08 --id git_workspace --op log --root %TEMP%\nanshe-ext-m08-work
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m08 --id git_workspace --op show --root %TEMP%\nanshe-ext-m08-work --rev HEAD
+nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m08 --id git_workspace --op diff --root %TEMP%\nanshe-ext-m08-work --rev WORKTREE
+nanshe_extension_adapter disable --state %TEMP%\nanshe-ext-m08 --id git_workspace
+nanshe_extension_adapter enable --state %TEMP%\nanshe-ext-m08 --id git_workspace
 ```
 
 ## PDFium real worker (opt-in)
