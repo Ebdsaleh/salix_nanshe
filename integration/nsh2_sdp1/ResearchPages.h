@@ -70,6 +70,19 @@ public:
               (done ? p.at("next_cursor").is_null() : number(p.at("next_cursor"))==cursor));
     }
 
+    void associate(const ResearchPages &extra) {
+        check(done && extra.done && count+extra.count<=pageLimit &&
+              key==extra.key && state==extra.state && synthetic==extra.synthetic &&
+              extra.rows.front().at("type")=="coverage_summary");
+        for (const auto &row: extra.rows) {
+            const auto &type=row.at("type");
+            check(type=="coverage_summary" || type=="coverage" || type=="selection");
+            rows.push_back(row);
+        }
+        count+=extra.count;
+        bytes+=extra.bytes;
+    }
+
     std::string guidance() const {
         std::string result;
         if (state=="partial" || !rows.front().at("incomplete").empty()) result="Incomplete. ";
@@ -85,8 +98,20 @@ public:
             {"conflicts",Json::array()},{"unknowns",Json::array()},{"failures",Json::array()}};
         std::map<unsigned,std::string> sources;
         std::map<std::string,unsigned> claims;
+        Json parts=Json::array(), summary;
         for (auto r: rows) {
             const auto type=r.at("type").get<std::string>();
+            if (type=="coverage_summary") {
+                check(summary.is_null() && r.at("id")==key);
+                summary=r;
+                continue;
+            }
+            if (type=="selection") continue;
+            if (type=="coverage") {
+                check(parts.size()<24);
+                parts.push_back(r);
+                continue;
+            }
             if (type=="source") {
                 auto n=number(r.at("n"));
                 check(n && sources.emplace(n,r.at("id").get<std::string>()).second);
@@ -114,6 +139,18 @@ public:
             if (end==std::string::npos || end==i+1 || end-i>4) continue;
             const auto s=shortText.substr(i+1,end-i-1);
             if (s.find_first_not_of("0123456789")==s.npos) check(sources.count(std::stoul(s))==1);
+        }
+        if (!summary.is_null() || !parts.empty()) {
+            check(number(summary.at("parts"))==parts.size() && number(summary.at("cited"))==sources.size());
+            for (const auto &part : parts) {
+                const auto &ns=part.at("n"), &ids=part.at("sources"), &status=part.at("after");
+                check(part.at("need").is_string() && ns.is_array() && ids.is_array() && ns.size()==ids.size());
+                check(status=="missing" || status=="not-checked" ||
+                      ((status=="supported-by-source" || status=="conflicting") && !ns.empty()));
+                for (std::size_t j=0;j<ns.size();++j)
+                    check(sources.at(number(ns.at(j)))==ids.at(j));
+            }
+            out["coverage"]=parts;
         }
         auto result=out.dump();
         check(result.size()<=12000);

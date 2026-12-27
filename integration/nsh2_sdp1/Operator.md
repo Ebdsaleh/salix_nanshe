@@ -1,4 +1,4 @@
-# Interactive resident operator | Core M08
+# Interactive resident operator | Core M09
 
 From the repository root, the following Linux demonstration uses the real
 resident process and llama.cpp with disposable GGUF weights. No downloads,
@@ -95,3 +95,36 @@ Keep the private store protected. Local digests are not authentication.
 For existing histories without a marker use --pin with the independently
 trusted last digest. A stale pin, uncertain commit or unexpected transport
 loss must be reconciled before reopening. No blind replay or automatic retry.
+
+## Comparison coverage and preferences
+
+In the fixture session above, enter these lines one at a time.
+
+    /role answer
+    /workspace on
+    /extension local_notes off
+    /save
+    /config
+    /online on
+    Compare SDL2 and SDL3 in rendering, input handling, API compatibility and migration requirements.
+    /diag
+
+The scripted example has conflicting API claims [2] and [3], evidence for
+input handling [5] and a migration gap. Append more aspects to see which
+ones were never searched. Associations are supplied by the research
+adapter and do not establish truth. Ordinary records and opt-in coverage
+share six 8192-byte pages and the existing deadline. Missing or inconsistent
+coverage leaves validated source records available. The terminal renders
+the verified links separately from generated text. The research workflow
+accepts up to 200 UTF-8 bytes. Comparison wording never authorises a fetch.
+
+Use /extension ID off to narrow enabled capabilities and /extension ID on
+to remove that restriction within current service permissions. /save
+atomically replaces KEY.operator.json inside the private store. Restart
+with the same key, store and catalog, omitting the create-only --enable.
+The saved role requires the same mapped model ID. To recover from a changed
+mapping, move the preferences file aside with the console closed. A saved
+workspace activates only for the matching workspace configuration digest.
+Reconnect clears workspace activation until /workspace on. Online permission
+always starts OFF even when saving while online. The demo store is temporary.
+Omit --interactive for the automated restart and refusal checks.

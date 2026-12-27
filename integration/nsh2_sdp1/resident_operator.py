@@ -20,7 +20,7 @@ from witness import check, snapshot_rows
 WORK = ("local_files", "project_context", "git_workspace", "build_evidence")
 IDS = WORK + ("local_notes", "online_research")
 HELP = ("/status /models /extensions /role auto|answer|analysis /workspace on|off "
-        "/online on|off /diag [turn] /history /stop /disconnect /reconnect /quit")
+        "/extension ID on|off /save /config /online on|off /diag [turn] /history /stop /disconnect /reconnect /quit")
 SECRET = re.compile(r"(?i)(?:password|secret|authorization|api[_-]?key|access[_-]?token)\s*[:=]|"
                     r"-----BEGIN .*PRIVATE KEY|(?:ghp_|github_pat_|sk-)[\w-]{12,}")
 
@@ -45,6 +45,14 @@ def result(text):
             check(payload["contract"]=="nanshe.research-detail/1")
             say("Research", display(payload["state"])[:32], "pages", int(payload["pages"]),
                 "claims", len(payload["claims"]), "disagreements", len(payload["conflicts"]))
+            if payload.get("coverage"):
+                say("Coverage (source association only)", "synthetic" if payload["synthetic"] else "untrusted")
+                for row in payload["coverage"]:
+                    refs=" ".join(f"[{int(n)}]" for n in row["n"])
+                    status=row["after"]
+                    quoted(row["need"]+" — "+("not searched" if status=="not-checked" else status)+" "+refs)
+            else:
+                say("Aspect coverage unavailable")
             for source in payload["sources"][:12]:
                 address = (source["url"] or "").split("?")[0].split("#")[0]
                 if address.startswith("https://") and "@" not in address:
@@ -101,6 +109,9 @@ class Console:
         self.ticket = self.correlation = self.delivery = None
         self.role, self.state = "auto", "connecting"
         self.records, self.catalog = {}, {}
+        self.denied=set()
+        self.pref=journal.store/(journal.key+".operator.json")
+        self.restore=True
         self.last = 0
         self.verbose = False
         self.accepted = None
@@ -136,7 +147,44 @@ class Console:
 
     def allowed(self, name):
         rec = self.records.get(name,{})
-        return bool(rec.get("enabled") and rec.get("available"))
+        return name not in self.denied and bool(rec.get("enabled") and rec.get("available"))
+
+    def preferences(self):
+        return dict(version="nanshe.operator/1", role=self.role,
+                    model=self.catalog.get("roles",{}).get(self.role),
+                    disabled=sorted(self.denied),
+                    workspace=hashlib.sha256(self.workspace_data).hexdigest() if self.workspace else None)
+
+    def restore_preferences(self):
+        if not self.pref.exists():
+            return
+        data=json.loads(bounded(self.pref,2048),object_pairs_hook=unique)
+        check(isinstance(data,dict) and data.get("version")=="nanshe.operator/1"
+              and set(data)==set(self.preferences()) and isinstance(data["disabled"],list)
+              and set(data["disabled"])<=set(IDS))
+        role=data["role"]
+        check(role in ("auto","answer","analysis") and (role=="auto" or
+              (data["model"] and self.catalog.get("roles",{}).get(role)==data["model"])))
+        self.role=role
+        self.denied=set(data["disabled"])
+        if data["workspace"] is not None:
+            self.workspace=bool(self.bound and hashlib.sha256(self.workspace_data).hexdigest()==data["workspace"]
+                                and any(self.allowed(k) for k in WORK))
+            if not self.workspace:
+                say("Saved workspace unavailable or changed. Workspace OFF")
+        say("Preferences restored",self.role,"workspace",self.workspace,"online OFF")
+
+    def save(self):
+        fd,path=tempfile.mkstemp(dir=self.log.store)
+        try:
+            with os.fdopen(fd,"w",encoding="utf-8") as out:
+                json.dump(self.preferences(),out)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(path,self.pref)
+        finally:
+            Path(path).unlink(missing_ok=True)
+        say("Saved local preferences. Online permission never saved.")
 
     def settings(self):
         return {**{k:self.workspace and self.allowed(k) for k in WORK},
@@ -201,6 +249,24 @@ class Console:
                 self.role=arg
             else:
                 say("Role unavailable")
+        elif op=="/save" and not arg:
+            self.save()
+        elif op=="/config":
+            say("Preferences",self.preferences(),"effective",self.settings())
+        elif op=="/extension":
+            name,_,mode=arg.partition(" ")
+            if name not in IDS or mode not in ("on","off"):
+                say("Use /extension ID on|off")
+            elif mode=="on" and not all(self.records.get(name,{}).get(k) for k in ("enabled","available")):
+                say("Extension refused by service")
+            else:
+                if mode=="on":
+                    self.denied.discard(name)
+                else:
+                    self.denied.add(name)
+                    if name=="online_research":
+                        self.online=False
+                say("Extension preference",name,mode)
         elif op=="/online" and arg in ("on","off"):
             self.online=arg=="on" and self.allowed("online_research")
             say("Online", "ON" if self.online else "OFF", self.mode)
@@ -291,6 +357,11 @@ class Console:
             self.verbose=False
             check(e["store_id"]==hashlib.sha256(os.fsencode(os.path.normcase(self.log.store))).hexdigest())
             self.records=e["records"]
+            if self.restore:
+                self.restore=False
+                self.restore_preferences()
+            if not self.allowed("online_research"):
+                self.online=False
             for key,value in self.records.items():
                 say("Extension",key,"available",value["available"],"enabled",value["enabled"])
             say("evidence_integrity HELD | production PDF HELD")

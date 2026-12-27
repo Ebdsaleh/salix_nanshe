@@ -172,6 +172,8 @@ Route plan(unsigned mask, const std::string &prompt) {
          s.find("function") != s.npos && s.find("test") != s.npos)) return Route::Review;
     if (s.rfind("research in detail: ", 0) == 0 ||
         (s.rfind("compare ", 0) == 0 && (s.find("latest ") != s.npos ||
+         (s.find(" and ") < s.find(" in ") && s.find(" in ") != s.npos &&
+          s.find(',',s.find(" in ")) != s.npos) ||
          s.find("current ") != s.npos || s.find("api differences") != s.npos))) return Route::Detailed;
     if (s == "inspect project" || s == "show project overview") return Route::Overview;
     if (s.rfind("find symbol ", 0) == 0) return Route::Lookup;
@@ -346,6 +348,7 @@ Workflow executeWorkflow(const Turn &turn, Route route, const std::string &promp
         if (ref.empty() || ref.size()>64 || ref.find_first_not_of(
             "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_.-")!=ref.npos) return {};
         req.op="detail";
+        const bool coverage=fold(question).rfind("compare ",0)==0 && fold(question).find(" in ")!=question.npos;
         req.args={{"ref",ref},{"view","records"},{"max_bytes","8192"},{"session",turn.researchSession}};
 #ifdef CORE_ROUTE_FIXTURE
         // A guessed reference in the same state directory must fail under another session.
@@ -355,22 +358,37 @@ Workflow executeWorkflow(const Turn &turn, Route route, const std::string &promp
         if (denied.ok || denied.status!="held" || denied.payload.find("unknown-ref")==std::string::npos)
             return {};
 #endif
-        ResearchPages pages;
-        std::string detail, signals;
-        try {
-            for (unsigned i=0; i<ResearchPages::pageLimit && !gitStop(); ++i) {
+        unsigned budget=ResearchPages::pageLimit;
+        auto readView=[&](ResearchPages &pages) {
+            while (budget && !gitStop()) {
+                --budget;
                 req.args["cursor"]=std::to_string(pages.cursor);
                 req.args["offset"]=std::to_string(pages.offset);
                 auto page=run("detail",req,ResearchPages::pageBytes);
-                if (page.payload.empty()) break;
+                if (page.payload.empty()) return false;
                 pages.consume(page.payload,ref);
-                if (pages.complete()) {
-                    detail=pages.render(shortResult.payload);
-                    signals=pages.guidance();
-                    break;
+                if (pages.complete()) return true;
+            }
+            return false;
+        };
+        ResearchPages pages;
+        std::string detail, signals;
+        try {
+            if (readView(pages)) {
+                detail=pages.render(shortResult.payload);
+                signals=pages.guidance();
+                if (coverage) {
+                    ResearchPages aspects;
+                    req.args["view"]="coverage";
+                    if (readView(aspects)) {
+                        pages.associate(aspects);
+                        detail=pages.render(shortResult.payload);
+                    }
                 }
             }
-        } catch (const std::exception &) { detail.clear(); }
+        } catch (const std::exception &) {
+            // Retain validated ordinary detail if the optional projection fails.
+        }
         if (gitStop()) return {};
         turn.researchStatus("cited");
         if (detail.empty()) signals="Partial detail. ";
@@ -464,7 +482,7 @@ void registerResearch(Turn &turn) {
     online::Runner runner = [](const auto &request, const auto &cancelled, const auto &progress) {
         auto response = nanshe::research_test::fixture_run(request, cancelled, progress);
         // Exercise the real record pager with long synthetic passages. No additional claims.
-        if (response.evidence && response.evidence->synthetic && request.question.rfind("Compare SDL2",0)==0) {
+        if (response.evidence && response.evidence->synthetic && request.question.rfind("Compare SDL2",0)==0 && request.question.find(" in ")==std::string::npos) {
             auto expanded=std::make_shared<online::Evidence>(*response.evidence);
             for (unsigned i=0;i<2;++i) {
                 nanshe::research::Citation extra;

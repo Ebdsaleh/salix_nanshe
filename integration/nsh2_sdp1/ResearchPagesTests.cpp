@@ -40,5 +40,25 @@ int main() {
     if (!rejects([&]{ResearchPages p; p.consume(a.dump(),"123");p.consume(a.dump(),"123");}) ||
         !rejects([&]{ResearchPages p; p.consume(a.dump(),"123");p.consume(c.dump(),"123");}) ||
         !rejects([&]{ResearchPages p; p.consume(a.dump()+std::string(8192,' '),"123");})) return 4;
+    J extra=a;
+    extra["complete"]=true;
+    extra["next_cursor"]=nullptr;
+    extra["records"]=J::array({
+        J{{"type","coverage_summary"},{"id","rq"},{"parts",1},{"cited",1}},
+        J{{"type","coverage"},{"need","rendering"},{"after","supported-by-source"},
+          {"n",J::array({1})},{"sources",J::array({"s1"})}}});
+    auto project=[&](const J &data) {
+        ResearchPages copy=pages, coverage;
+        coverage.consume(data.dump(),"123");
+        copy.associate(coverage);
+        return J::parse(copy.render("[1]"));
+    };
+    if (project(extra).at("coverage").size()!=1 || J::parse(pages.render("[1]")).contains("coverage")) return 5;
+    auto foreign=extra;
+    foreign["request_id"]="other";
+    if (!rejects([&]{project(foreign);})) return 6;
+    extra["records"][1]["sources"][0]="wrong";
+    if (!rejects([&]{project(extra);})) return 7;
+    std::cout<<"PASS optional coverage, legacy records, foreign request and citation mismatch\n";
     std::cout<<"PASS partial, split source, citation, replay, identity, cursor, offset and size checks\n";
 }
