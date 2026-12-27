@@ -16,6 +16,19 @@
 #include <system_error>
 #include <utility>
 #include <vector>
+#ifndef _WIN32
+#include <cerrno>
+#include <csignal>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
+#endif
 
 namespace nanshe::extensions {
 namespace {
@@ -829,9 +842,7 @@ constexpr std::size_t kGitMaxOutput = 65536;
 constexpr std::size_t kGitMaxLog = 8;
 constexpr std::size_t kGitMaxPaths = 32;
 constexpr std::size_t kGitMaxDiffLines = 80;
-#ifdef _WIN32
-constexpr DWORD kGitTimeoutMs = 8000;
-#endif
+constexpr unsigned kGitTimeoutMs = 8000;
 
 bool append_git_bounded(std::ostringstream& payload, const std::string& line, bool& truncated) {
     if (payload.tellp() >= 0 && static_cast<std::size_t>(payload.tellp()) + line.size() + 1 > kGitMaxPayload) {
@@ -870,6 +881,88 @@ bool allow_revision(const std::string& text) {
     return hex_revision(text);
 }
 
+bool hex_object(const std::string& text) {
+    if (text.size() < 4 || text.size() > 64) return false;
+    for (char c : text) {
+        const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!hex) return false;
+    }
+    return true;
+}
+
+bool safe_git_path_arg(const std::string& path) {
+    if (path.empty() || path.find("..") != std::string::npos) return false;
+    if (path[0] == '/' || path[0] == '\\') return false;
+    if (path.size() >= 2 && path[1] == ':') return false;
+    return true;
+}
+
+bool verify_commit_arg(const std::string& text) {
+    const std::string suffix = "^{commit}";
+    if (text.size() <= suffix.size()) return false;
+    if (text.compare(text.size() - suffix.size(), suffix.size(), suffix) != 0) return false;
+    return allow_revision(text.substr(0, text.size() - suffix.size()));
+}
+
+bool optional_git_path_tail(const std::vector<std::string>& args, std::size_t base) {
+    if (args.size() == base) return true;
+    return args.size() == base + 2 && args[base] == "--" && safe_git_path_arg(args[base + 1]);
+}
+
+bool allow_git_inspect(const std::vector<std::string>& args) {
+    if (args.empty()) return false;
+    if (args == std::vector<std::string>{"rev-parse", "--show-toplevel"} ||
+        args == std::vector<std::string>{"rev-parse", "--git-dir"} ||
+        args == std::vector<std::string>{"rev-parse", "--git-common-dir"} ||
+        args == std::vector<std::string>{"rev-parse", "HEAD"} ||
+        args == std::vector<std::string>{"rev-parse", "--is-shallow-repository"} ||
+        args == std::vector<std::string>{"symbolic-ref", "-q", "HEAD"} ||
+        args == std::vector<std::string>{"status", "--porcelain=v1", "-b", "--untracked-files=normal"} ||
+        args == std::vector<std::string>{"status", "--porcelain=v1"} ||
+        args == std::vector<std::string>{"log", "-n", "12", "--format=%H%x09%h%x09%s"}) {
+        return true;
+    }
+    if (args.size() == 3 && args[0] == "rev-parse" && args[1] == "--verify" && verify_commit_arg(args[2])) {
+        return true;
+    }
+    if (args.size() == 6 && args[0] == "diff-tree" && args[1] == "--root" && args[2] == "--no-commit-id" &&
+        args[3] == "--name-status" && args[4] == "-r" && hex_object(args[5])) {
+        return true;
+    }
+    if (args.size() >= 5 && args[0] == "diff" && args[1] == "--cached" && args[2] == "--name-status" &&
+        args[3] == "--no-ext-diff" && args[4] == "--no-textconv") {
+        return optional_git_path_tail(args, 5);
+    }
+    if (args.size() >= 4 && args[0] == "diff" && args[1] == "--name-status" && args[2] == "--no-ext-diff" &&
+        args[3] == "--no-textconv") {
+        return optional_git_path_tail(args, 4);
+    }
+    if (args.size() >= 6 && args[0] == "diff" && args[1] == "--cached" && args[2] == "--no-ext-diff" &&
+        args[3] == "--no-textconv" && args[4] == "--no-color" && args[5] == "--unified=2") {
+        return optional_git_path_tail(args, 6);
+    }
+    if (args.size() >= 5 && args[0] == "diff" && args[1] == "--no-ext-diff" && args[2] == "--no-textconv" &&
+        args[3] == "--no-color" && args[4] == "--unified=2") {
+        return optional_git_path_tail(args, 5);
+    }
+    if (args.size() >= 7 && args[0] == "show" && args[1] == "--no-ext-diff" && args[2] == "--no-textconv" &&
+        args[3] == "--no-color" && args[4] == "--unified=2" && args[5] == "--format=" && hex_object(args[6])) {
+        return optional_git_path_tail(args, 7);
+    }
+    return false;
+}
+
+bool git_env_blocked(std::string key) {
+    for (char& c : key) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    }
+    return key == "GIT_DIR" || key == "GIT_WORK_TREE" || key == "GIT_OBJECT_DIRECTORY" ||
+           key == "GIT_INDEX_FILE" || key == "GIT_COMMON_DIR" || key == "GIT_ASKPASS" ||
+           key == "SSH_ASKPASS" || key == "GIT_OPTIONAL_LOCKS" || key == "GIT_TERMINAL_PROMPT" ||
+           key == "GIT_PAGER" || key == "GIT_CEILING_DIRECTORIES" ||
+           key == "GIT_DISCOVERY_ACROSS_FILESYSTEM";
+}
+
 #ifdef _WIN32
 std::wstring quote_win_arg(const std::wstring& value) {
     std::wstring out = L"\"";
@@ -904,13 +997,10 @@ std::wstring git_environment(const fs::path& root) {
             for (wchar_t& c : key) {
                 if (c >= L'a' && c <= L'z') c = static_cast<wchar_t>(c - L'a' + L'A');
             }
-            if (key == L"GIT_DIR" || key == L"GIT_WORK_TREE" || key == L"GIT_OBJECT_DIRECTORY" ||
-                key == L"GIT_INDEX_FILE" || key == L"GIT_COMMON_DIR" || key == L"GIT_ASKPASS" ||
-                key == L"SSH_ASKPASS" || key == L"GIT_OPTIONAL_LOCKS" || key == L"GIT_TERMINAL_PROMPT" ||
-                key == L"GIT_PAGER" || key == L"GIT_CEILING_DIRECTORIES" ||
-                key == L"GIT_DISCOVERY_ACROSS_FILESYSTEM") {
-                continue;
-            }
+            std::string folded;
+            folded.reserve(key.size());
+            for (wchar_t c : key) folded.push_back(c < 128 ? static_cast<char>(c) : '?');
+            if (git_env_blocked(folded)) continue;
             block.append(entry);
             block.push_back(L'\0');
         }
@@ -936,6 +1026,10 @@ bool run_git(const fs::path& root, const std::vector<std::string>& args, std::st
     truncated = false;
     output.clear();
     exit_code = 1;
+    if (!allow_git_inspect(args)) {
+        error = "git inspection refused";
+        return false;
+    }
     const auto git = find_git_exe();
     if (git.empty()) {
         error = "git executable unavailable";
@@ -1021,7 +1115,7 @@ bool run_git(const fs::path& root, const std::vector<std::string>& args, std::st
             }
             break;
         }
-        if (GetTickCount() - started_at > kGitTimeoutMs) {
+        if (GetTickCount() - started_at > static_cast<DWORD>(kGitTimeoutMs)) {
             TerminateProcess(pi.hProcess, 1);
             error = "git inspection timed out";
             CloseHandle(read_pipe);
@@ -1040,9 +1134,167 @@ bool run_git(const fs::path& root, const std::vector<std::string>& args, std::st
     return true;
 }
 #else
-bool run_git(const fs::path&, const std::vector<std::string>&, std::string&, std::string& error, bool&, int&) {
-    error = "git inspection unavailable";
-    return false;
+std::string find_git_exe() {
+    const char* candidates[] = {"/usr/bin/git", "/usr/local/bin/git"};
+    for (const char* candidate : candidates) {
+        if (access(candidate, X_OK) == 0) return candidate;
+    }
+    return {};
+}
+
+std::vector<std::string> git_environment(const fs::path& root) {
+    std::vector<std::string> env;
+    if (environ) {
+        for (char** cursor = environ; *cursor; ++cursor) {
+            std::string entry = *cursor;
+            const auto eq = entry.find('=');
+            const std::string key = eq == std::string::npos ? entry : entry.substr(0, eq);
+            if (git_env_blocked(key)) continue;
+            env.push_back(entry);
+        }
+    }
+    const auto parent = root.parent_path().string();
+    env.push_back("GIT_OPTIONAL_LOCKS=0");
+    env.push_back("GIT_TERMINAL_PROMPT=0");
+    env.push_back("GIT_PAGER=cat");
+    env.push_back("GIT_DISCOVERY_ACROSS_FILESYSTEM=0");
+    env.push_back("GIT_CEILING_DIRECTORIES=" + parent);
+    env.push_back("GCM_INTERACTIVE=never");
+    return env;
+}
+
+bool run_git(const fs::path& root, const std::vector<std::string>& args, std::string& output, std::string& error,
+             bool& truncated, int& exit_code) {
+    truncated = false;
+    output.clear();
+    exit_code = 1;
+    if (!allow_git_inspect(args)) {
+        error = "git inspection refused";
+        return false;
+    }
+    const auto git = find_git_exe();
+    if (git.empty()) {
+        error = "git executable unavailable";
+        return false;
+    }
+    std::vector<std::string> owned{git,
+                                   "--no-pager",
+                                   "--no-optional-locks",
+                                   "-c",
+                                   "core.hooksPath=/dev/null",
+                                   "-c",
+                                   "core.fsmonitor=false",
+                                   "-c",
+                                   "credential.helper=",
+                                   "-c",
+                                   "protocol.allow=never",
+                                   "-C",
+                                   root.string()};
+    owned.insert(owned.end(), args.begin(), args.end());
+    std::vector<char*> argv;
+    argv.reserve(owned.size() + 1);
+    for (auto& item : owned) argv.push_back(item.data());
+    argv.push_back(nullptr);
+    auto env_owned = git_environment(root);
+    std::vector<char*> envp;
+    envp.reserve(env_owned.size() + 1);
+    for (auto& item : env_owned) envp.push_back(item.data());
+    envp.push_back(nullptr);
+    int pipes[2] = {-1, -1};
+    if (pipe(pipes) != 0) {
+        error = "git pipe failed";
+        return false;
+    }
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        close(pipes[0]);
+        close(pipes[1]);
+        error = "git process failed";
+        return false;
+    }
+    posix_spawn_file_actions_adddup2(&actions, pipes[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, pipes[1], STDERR_FILENO);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addclose(&actions, pipes[0]);
+    posix_spawn_file_actions_addclose(&actions, pipes[1]);
+    pid_t child = -1;
+    const int spawned = posix_spawn(&child, git.c_str(), &actions, nullptr, argv.data(), envp.data());
+    posix_spawn_file_actions_destroy(&actions);
+    close(pipes[1]);
+    if (spawned != 0 || child < 1) {
+        close(pipes[0]);
+        error = "git process failed";
+        return false;
+    }
+    const auto started = std::chrono::steady_clock::now();
+    std::string collected;
+    char buffer[1024];
+    bool timed_out = false;
+    while (true) {
+        pollfd pfd{};
+        pfd.fd = pipes[0];
+        pfd.events = POLLIN;
+        const int ready = poll(&pfd, 1, 20);
+        if (ready > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
+            const ssize_t got = read(pipes[0], buffer, sizeof(buffer));
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (got == 0) break;
+            if (collected.size() + static_cast<std::size_t>(got) > kGitMaxOutput) {
+                collected.append(buffer, kGitMaxOutput - collected.size());
+                truncated = true;
+                kill(child, SIGKILL);
+                break;
+            }
+            collected.append(buffer, static_cast<std::size_t>(got));
+            continue;
+        }
+        int status = 0;
+        const pid_t waited = waitpid(child, &status, WNOHANG);
+        if (waited == child) {
+            while (true) {
+                const ssize_t got = read(pipes[0], buffer, sizeof(buffer));
+                if (got <= 0) break;
+                if (collected.size() + static_cast<std::size_t>(got) > kGitMaxOutput) {
+                    collected.append(buffer, kGitMaxOutput - collected.size());
+                    truncated = true;
+                    break;
+                }
+                collected.append(buffer, static_cast<std::size_t>(got));
+            }
+            if (WIFEXITED(status)) exit_code = WEXITSTATUS(status);
+            else exit_code = 1;
+            close(pipes[0]);
+            output = collected;
+            return true;
+        }
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - started)
+                                 .count();
+        if (elapsed > static_cast<long long>(kGitTimeoutMs)) {
+            timed_out = true;
+            kill(child, SIGKILL);
+            break;
+        }
+    }
+    int status = 0;
+    while (true) {
+        const pid_t waited = waitpid(child, &status, 0);
+        if (waited == child) break;
+        if (waited < 0 && errno == EINTR) continue;
+        break;
+    }
+    close(pipes[0]);
+    if (timed_out) {
+        error = "git inspection timed out";
+        return false;
+    }
+    output = collected;
+    if (WIFEXITED(status)) exit_code = WEXITSTATUS(status);
+    else exit_code = 1;
+    return true;
 }
 #endif
 
@@ -3299,16 +3551,41 @@ bool run_git_setup(const fs::path& root, const std::vector<std::string>& args) {
     CloseHandle(pi.hProcess);
     return code == 0;
 }
+#else
+bool run_git_setup(const fs::path& root, const std::vector<std::string>& args) {
+    const auto git = find_git_exe();
+    if (git.empty()) return false;
+    std::vector<std::string> owned{git, "-C", root.string()};
+    owned.insert(owned.end(), args.begin(), args.end());
+    std::vector<char*> argv;
+    argv.reserve(owned.size() + 1);
+    for (auto& item : owned) argv.push_back(item.data());
+    argv.push_back(nullptr);
+    pid_t child = -1;
+    if (posix_spawn(&child, git.c_str(), nullptr, nullptr, argv.data(), environ) != 0 || child < 1) {
+        return false;
+    }
+    const auto started = std::chrono::steady_clock::now();
+    int status = 0;
+    while (true) {
+        const pid_t waited = waitpid(child, &status, WNOHANG);
+        if (waited == child) return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - started)
+                                 .count();
+        if (elapsed > 15000) {
+            kill(child, SIGKILL);
+            while (waitpid(child, nullptr, 0) < 0 && errno == EINTR) {
+            }
+            return false;
+        }
+        poll(nullptr, 0, 20);
+    }
+}
 #endif
 
 int cmd_git_demo(const std::string& state, const std::string& workspace) {
     std::cout << "DEMO begin Core-facing git_workspace workflow\n";
-#ifndef _WIN32
-    (void)state;
-    (void)workspace;
-    std::cout << "ERROR git demo unavailable\n";
-    return 1;
-#else
     const fs::path root = workspace;
     std::error_code ec;
     fs::remove_all(root, ec);
@@ -3485,7 +3762,6 @@ int cmd_git_demo(const std::string& state, const std::string& workspace) {
     std::cout << "DEMO complete Core-facing git_workspace identify, history, changes, refuse and re-enable\n";
     std::cout << "BOUNDARY inference model not loaded\n";
     return 0;
-#endif
 }
 
 int cmd_evidence_demo(const std::string& state, const std::string& workspace) {

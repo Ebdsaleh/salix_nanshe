@@ -99,7 +99,7 @@ Payload lines use `OVERVIEW`, `MANIFEST`, `DIR`, `SOURCE`, `DOC`, `LOOKUP`, `EXC
 - `log`: bounded recent commits with full and short IDs
 - `show` or `diff`: changed files and bounded diff excerpts for a selected local commit or working-tree change
 
-Payload lines use `REPO`, `BRANCH`, `HEAD`, `DETACHED`, `SHALLOW`, `CLEAN`, `STAGED`, `UNSTAGED`, `UNTRACKED`, `COMMIT`, `FILE`, `DIFF`, `COUNTS` and `TRUNCATED`. Non-Git roots return `status=held` and `STATE kind=non-git`. Invalid revisions and out-of-workspace paths return `status=error`. Git inspection uses a fixed allowlisted non-shell `git.exe` invocation with optional locks disabled. User-supplied Git arguments are refused. Diff text remains untrusted evidence.
+Payload lines use `REPO`, `BRANCH`, `HEAD`, `DETACHED`, `SHALLOW`, `CLEAN`, `STAGED`, `UNSTAGED`, `UNTRACKED`, `COMMIT`, `FILE`, `DIFF`, `COUNTS` and `TRUNCATED`. Non-Git roots return `status=held` and `STATE kind=non-git`. Invalid revisions and out-of-workspace paths return `status=error`. Git inspection uses a fixed allowlisted non-shell `git` invocation on Windows and Linux with optional locks disabled. User-supplied Git arguments are refused. Diff text remains untrusted evidence.
 
 `build_evidence` is read-only. Required argument: `root`. Optional `path`.
 
