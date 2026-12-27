@@ -14,7 +14,7 @@
 namespace {
 constexpr std::size_t MaxFolders = 96;
 constexpr std::size_t MaxFiles = 512;
-constexpr std::size_t MaxDepth = 5;
+constexpr std::size_t MaxDepth = 6;
 constexpr std::size_t MaxEvidence = 700;
 struct SearchState {
     const std::wstring& root;

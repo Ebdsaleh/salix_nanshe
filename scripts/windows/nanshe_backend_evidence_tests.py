@@ -151,7 +151,16 @@ class Controls(unittest.TestCase):
             seen.append(stage)
             self.assertNotIn("NANSHE_BUDGET", os.environ)
             self.assertFalse({"pull", "install", "fetch"}.intersection(map(str, args)))
+            r.gate.exit = 0
             if stage == fail:
+                if stage.endswith("-source-search"):
+                    r.gate.exit = 7
+                    raise Refusal("scan cap")
+                if stage.startswith("C"):
+                    r.gate.exit = 5
+                    (args[-1]/"cuda_client_repo_stderr.txt").write_bytes(
+                        b"RED: server failed or rejected inference")
+                    raise Refusal("child failed")
                 raise Refusal("simulated build failure")
             if stage.endswith("-configure"):
                 path = Path(args[args.index("-B")+1])
@@ -161,8 +170,22 @@ class Controls(unittest.TestCase):
                 if stage.startswith("cuda"):
                     self.assertIn("CMAKE_CUDA_ARCHITECTURES=75", flags)
             elif stage.endswith("-build"):
-                for exe in (b.SERVER, b.CLIENT):
+                for exe in (b.SERVER, b.CLIENT, b.SEARCH):
                     (args[2]/exe).write_bytes(b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0\x64\x86")
+            elif stage.endswith(("-depth6", "-depth7")):
+                nested = args[1] / "src/datapacket/windows/research/tests/fixtures"
+                self.assertTrue(nested.is_dir())
+                self.assertEqual((nested / "deeper").exists(), stage.endswith("-depth7"))
+                self.assertTrue((args[1] / "src/core/InferenceWorker.cpp").is_file())
+                if stage.endswith("-depth7"):
+                    self.assertTrue(kwargs["probe"])
+                    r.gate.exit = 0 if fail == "overflow-accepted" else 7
+                    return None
+                return b.SOURCE
+            elif stage.endswith("-source-search"):
+                self.assertEqual(args[1:], (b.ROOT, b.SYMBOL))
+                self.assertTrue(kwargs["quiet"])
+                return b.SOURCE + b" (bytes=100)\r\nLINE 23: InferenceWorker::InferenceWorker(\r\n"
             elif stage.endswith("-registry"):
                 return json.dumps(registry(args[2])).encode()
             elif stage.endswith("-ctest"):
@@ -184,6 +207,47 @@ class Controls(unittest.TestCase):
         self.assertEqual(r.result(), "PASS", r.gate.failures)
         self.assertEqual([s for s in seen if s.startswith("C")],
                          [f"C{i}-{p}" for i in range(3) for p in b.profiles.PROFILES])
+
+    def test_overflow_cannot_pass(self):
+        r, _ = self.simulate("overflow-accepted")
+        self.assertEqual(r.result(), "RED")
+        self.assertEqual(r.meta["backend"]["cuda-model-source-search"]["status"], "RED")
+
+    def test_scan_cap_remains_red_without_skipping_smoke(self):
+        r, seen = self.simulate("cpu-model-source-search")
+        self.assertEqual(r.result(), "RED")
+        self.assertEqual(r.meta["backend"]["cpu-model-source-search"]["exit"], 7)
+        self.assertEqual(len([s for s in seen if s.startswith("C")]), 6)
+
+    def test_original_exit_five_retained(self):
+        r, seen = self.simulate("C0-granite")
+        obs = r.meta["backend"]["C0-granite-observations"]
+        self.assertEqual(obs["smoke_exit"], 5)
+        self.assertEqual(obs["repo"]["client"], "nonresponse_empty_or_error")
+        self.assertEqual(r.rows["C0-granite"], "RED")
+        self.assertIn("C2-qwen4", seen)
+        self.assertEqual(r.result(), "RED")
+
+    def test_red_observations_are_bounded_and_body_free(self):
+        fixture(self.path, self.head)
+        log = self.path / "cuda_server_stderr.txt"
+        log.write_bytes(log.read_bytes().replace(b"stop=eog", b"stop=deadline", 1)
+                        .replace(b"stop=eog", b"stop=PRIVATE"))
+        err = self.path / "cuda_client_repo_stderr.txt"
+        err.write_bytes(b"RED: model NSH1 timed out or frame failed\r\n")
+        out = self.path / "cuda_client_talk_stdout.txt"
+        out.write_bytes(b"SYNTHETIC TEST ONLY: PRIVATE")
+        obs = b.smoke_observations(self.path, 12)
+        self.assertEqual(obs["talk"]["client"], "synthetic_or_error_marker")
+        self.assertEqual(obs["talk"]["stop"], "deadline")
+        self.assertEqual(obs["repo"]["stop"], "unknown")
+        self.assertEqual(obs["repo"]["client"], "timeout_or_frame_failure")
+        self.assertNotIn("PRIVATE", json.dumps(obs))
+        self.assertEqual(obs["observed_layers"], (12, 25))
+        out.write_bytes(b"")
+        self.assertEqual(b.smoke_observations(self.path, 0)["talk"]["client"], "empty")
+        out.write_bytes(b"x" * ((2 << 20) + 1))
+        self.assertEqual(b.smoke_observations(self.path, 0)["talk"]["client"], "no_capture")
 
     def test_build_failure(self):
         r, seen = self.simulate("cuda-model-build")

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import nanshe_cuda_smoke as smoke
 import nanshe_model_profiles as profiles
-from nanshe_native import ROOT, Blocked, campaign, check, digest, local, require, verify_pe
+from nanshe_native import Refusal, ROOT, Blocked, campaign, check, digest, local, require, verify_pe
 from nanshe_evidence_inputs import read as bounded
 
 DEFERRED = {"nanshe.datapacket.transport_binding.contract_deferred." + key for key in (
@@ -111,6 +111,93 @@ def build_model(r, path, toolkit=None):
     record["junit_sha256"] = hashlib.sha256(raw).hexdigest()
     reconcile(raw, names)
     record.update(passed=len(names - DEFERRED), deferred=sorted(DEFERRED))
+
+
+SEARCH = "nanshe-repo-search.exe"
+SYMBOL = "InferenceWorker::InferenceWorker"
+SOURCE = b"NANSHE READ-ONLY SOURCE: src\\core\\InferenceWorker.cpp"
+OUTCOMES = {b"completed", b"partial", b"failed", b"cancelled", b"refused"}
+STOPS = set(b"model-eog configured-stop total-tokens context output-bytes deadline cancelled "
+            b"resource-pressure decode-error invalid-output unknown-legacy admission-refused".split())
+
+
+def search_control(r, build):
+    """Same reader, actual checkout and literal as smoke, without inference."""
+    exe = build / SEARCH
+    verify_pe(exe)
+    key = build.name + "-source-search"
+    control = r.meta["backend"][key] = {"sha256": digest(exe), "status": "RED"}
+    try:
+        raw = r.gate.run(key, exe, ROOT, SYMBOL, timeout=30, quiet=True)
+    finally:
+        control["exit"] = r.gate.exit
+    require(SOURCE in raw and re.search(rb"(?m)^LINE [0-9]+: InferenceWorker::InferenceWorker\(", raw),
+            "source discovery did not return the constructor")
+    # Separate synthetic boundary checks never stand in for the checkout or model.
+    root = build.parent / (build.name + "-depth-control")
+    root.mkdir()
+    target = root / "src/core/InferenceWorker.cpp"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"InferenceWorker::InferenceWorker() {}\n")
+    sixth = root / "src/datapacket/windows/research/tests/fixtures"
+    sixth.mkdir(parents=True)
+    sample = r.gate.run(key + "-depth6", exe, root, SYMBOL, timeout=30, quiet=True)
+    require(SOURCE in sample, "depth-six control failed")
+    control["depth6_exit"] = r.gate.exit
+    (sixth / "deeper").mkdir()
+    r.gate.run(key + "-depth7", exe, root, SYMBOL, timeout=30, quiet=True, probe=True)
+    control["depth7_exit"] = r.gate.exit
+    require(r.gate.exit == 7, "depth-seven search must refuse the incomplete candidate set")
+    control["status"] = "PASS"
+
+
+def smoke_observations(folder, layers):
+    """Diagnostic only. Never forward output, paths or free-form log fields."""
+    def read(name):
+        p = folder / ("cuda_" + name + ".txt")
+        try:
+            return bounded(p, 2 << 20)
+        except (OSError, Refusal):
+            return None
+
+    result = {"requested_layers": layers}
+    server = read("server_stdout") or b""
+    log = read("server_stderr") or b""
+    result["ready_seen"] = smoke.READY in server
+    result["offload_records"] = len(smoke.OFFLOAD.findall(log))
+    if result["offload_records"] == 1:
+        result["observed_layers"] = smoke.parsed_offload(log)
+    result["fallback_seen"] = b"cpu_fallback_used=yes" in server
+    lines = [line for line in log.splitlines() if line.startswith(b"[Nanshe] feature_execution v=1 ")]
+    result["producer_records"] = len(lines)
+    for seq, name in enumerate(("talk", "repo"), 1):
+        data = read("client_" + name + "_stdout")
+        err = read("client_" + name + "_stderr")
+        row = result[name] = {}
+        if err and err.strip() == b"RED: model NSH1 timed out or frame failed":
+            row["client"] = "timeout_or_frame_failure"
+        elif err and err.strip() == b"RED: server failed or rejected inference":
+            row["client"] = "nonresponse_empty_or_error"
+        elif data is None:
+            row["client"] = "no_capture"
+        elif not data.strip():
+            row["client"] = "empty"
+        elif not smoke.permitted_reply(data):
+            row["client"] = "synthetic_or_error_marker"
+        else:
+            row["client"] = "permitted_stdout"
+        if data is not None:
+            row.update(stdout_bytes=len(data), stdout_sha256=hashlib.sha256(data).hexdigest())
+            if name == "repo":
+                row["citation_seen"] = SOURCE in data
+        matches = [line for line in lines if b"seq=" + str(seq).encode() in line.split()]
+        row["producer_count"] = len(matches)
+        if len(matches) == 1:
+            for key, allowed in (("outcome", OUTCOMES), ("stop", STOPS),
+                                 ("composition", {b"frame", b"error"})):
+                values = re.findall(rb"(?:^| )" + key.encode() + rb"=([^ ]+)", matches[0])
+                row[key] = values[0].decode("ascii") if len(values) == 1 and values[0] in allowed else "unknown"
+    return result
 
 
 def witness(folder, head, cuda, layers, profile):
@@ -249,6 +336,11 @@ def run_backend_profile(r, work):
             with child_environment(scoped):
                 build_model(r, path, toolkit)
             r.rows[name] = "PASS build and tests, two declared deferrals"
+            # Preserve all six model trials even if independent discovery fails.
+            with r.stage(name + "-source-search"), child_environment(scoped):
+                search_control(r, path)
+            if r.gate.exit in ("interrupted", "timeout"):
+                return
             for mode in modes:
                 for profile, model in models.items():
                     label = mode + "-" + profile
@@ -257,9 +349,17 @@ def run_backend_profile(r, work):
                     folder.mkdir()
                     r.rows[label] = "RED"
                     with r.stage(label), child_environment(dict(scoped, NANSHE_FEATURE_EXECUTION="1")):
-                        r.gate.run(label, sys.executable, "-I", "-B", Path(smoke.__file__),
-                                   path / SERVER, path / CLIENT, profile, model, ROOT, str(count),
-                                   folder, timeout=680, quiet=True)
+                        try:
+                            r.gate.run(label, sys.executable, "-I", "-B", Path(smoke.__file__),
+                                       path / SERVER, path / CLIENT, profile, model, ROOT, str(count),
+                                       folder, timeout=680, quiet=True)
+                        finally:
+                            # Capture before witness validation, including nonzero child exits.
+                            report[label + "-observations"] = {"smoke_exit": r.gate.exit}
+                            try:
+                                report[label + "-observations"].update(smoke_observations(folder, count))
+                            except (OSError, ValueError, Refusal):
+                                report[label + "-observations"]["capture"] = "unavailable"
                         require(digest(model) == hashes[profile] and
                                 all(digest(path / exe) == report[name][exe] for exe in (SERVER, CLIENT)),
                                 "model or executable changed")
