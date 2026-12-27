@@ -150,6 +150,8 @@ class Console:
         return name not in self.denied and bool(rec.get("enabled") and rec.get("available"))
 
     def readiness(self, name):
+        if name=="git_workspace" and os.name=="nt":
+            return "Windows Git provider HELD"
         rec=self.records.get(name,{})
         if name=="evidence_integrity" or name=="pdf_workspace" or name not in IDS:
             return "integration HELD"
@@ -162,8 +164,6 @@ class Console:
         if name in WORK and not self.workspace:
             return "workspace OFF"
         if name=="git_workspace":
-            if os.name=="nt":
-                return "Windows Git executable unverified"
             if not os.access("/usr/bin/git",os.X_OK):
                 return "Git executable unavailable"
             return "read-only, repository checked on use"

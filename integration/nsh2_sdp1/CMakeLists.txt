@@ -36,29 +36,18 @@ if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_include_directories(packet_pages SYSTEM PRIVATE "${root}/vendor/llama-cpp/vendor")
         add_test(NAME sdp1.research.pages COMMAND packet_pages)
     endif()
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        include(GitRead.cmake)
-    elseif(TARGET nanshe_extensions)
-        target_link_libraries(nanshe-packet PRIVATE nanshe_extensions)
-    else()
-        target_sources(nanshe-packet PRIVATE "${root}/src/extensions/ExtensionApi.cpp")
-        if(WIN32)
-            target_sources(nanshe-packet PRIVATE PdfHeld.cpp)
-        endif()
-    endif()
+    include(GitRead.cmake)
     option(CORE_ROUTE_FIXTURE "Scripted offline research handler for integration tests" OFF)
     if(NANSHE_ENABLE_NET)
-        if(NOT TARGET nanshe_ext_online_research_live)
-            # The standalone Windows integration uses the NET-only registry with PDF held.
-            add_library(packet_online STATIC
-                "${root}/src/extensions/online_research/OnlineResearch.cpp"
-                "${root}/src/extensions/online_research/Registration.cpp"
-                "${root}/src/extensions/online_research/LiveRunner.cpp")
-            target_link_libraries(packet_online PUBLIC nanshe_research nanshe_net)
-            target_link_libraries(nanshe-packet PRIVATE packet_online)
-        else()
-            target_link_libraries(nanshe-packet PRIVATE nanshe_ext_online_research_live)
-        endif()
+        # The root live target transitively links a second registry. Reuse the
+        # same research sources against the resident's single generated registry.
+        add_library(packet_online STATIC
+            "${root}/src/extensions/online_research/OnlineResearch.cpp"
+            "${root}/src/extensions/online_research/Registration.cpp"
+            "${root}/src/extensions/online_research/LiveRunner.cpp")
+        target_compile_features(packet_online PUBLIC cxx_std_17)
+        target_link_libraries(packet_online PUBLIC nanshe_research nanshe_net)
+        target_link_libraries(nanshe-packet PRIVATE packet_online)
         if(CORE_ROUTE_FIXTURE)
             target_include_directories(nanshe-packet PRIVATE "${root}/tests")
             target_compile_definitions(nanshe-packet PRIVATE CORE_ROUTE_FIXTURE=1)

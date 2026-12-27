@@ -1,7 +1,7 @@
 # Core Git inspection on Linux
 
-This policy applies to the temporary GitRead.cmake resident backend, not the
-separate Windows registry. Enable git_workspace for the existing authorised
+The resident registry uses Core policy on both platforms. Linux uses the
+R04 reader. Windows Git is HELD and cannot spawn a reader. Enable git_workspace for the existing authorised
 workspace. Use "Show Git status", "Show recent commits" or "Review latest
 commit". An unsafe configuration can still be refused by Routing.cpp before
 the adapter runs.
@@ -40,3 +40,30 @@ With the Linux integration build configured, build packet_git_reader and run
 ctest --test-dir cpu -R '^sdp1.git.reader$' -V. The fixture runs the generated
 reader through the adapter CLI. The separate resident.workflow test checks a
 mixed commit through resident inference, diagnostics and committed history.
+
+## M08-R3 provider binding
+
+GitRead.cmake pins the normalised registry input, removes its legacy process
+implementation in a generated build copy and binds the existing handler once.
+A registry change requires deliberate review and re-pinning. Do not import an
+entire second ExtensionApi.cpp or link a second registry through research.
+NSH2_GIT_PROVIDER accepts CORE_LINUX on Linux and HELD on Windows only.
+
+For a future separately qualified Windows implementation, implement the
+GitProvider.h factory and Session in a separate translation unit. Replace
+GitHeld.cpp only after approval. available() means qualified and executable.
+openSession owns one invocation. read receives a canonical immutable root,
+approved literal Git arguments, monotonic deadline and Stop callback. Keep
+the isolated view across the turn's Git commands. Do not reparse arguments as
+shell text. Deliver at most maxBytes of stdout and a separate process code
+after verified retirement. Return false on transport failure. Keep stderr
+private. Never register extensions, construct final payloads or fall back to a
+different provider. Log rows are full and abbreviated hash separated by a
+tab, without subjects. Use Git porcelain v1 with branch header for status.
+Core checks results and projects patch data before the registry returns it.
+
+The private index and shared index files must preserve the source modification
+time. A newer copy invalidates Git's same-tick content check. Linux verifies
+descriptor timestamps and sizes and refuses unrepresentable copies.
+Run ctest --test-dir cpu -R '^sdp1.git[.]' --output-on-failure. The test-only
+provider exercises the actual generated registry without spawning a process.

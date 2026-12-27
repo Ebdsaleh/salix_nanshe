@@ -1,10 +1,9 @@
-// Included inside the generated Linux registry. Never let Git discover the
+// Included inside the Linux provider. Never let Git discover the
 // workspace's own config, hooks, linked worktrees, alternates or object helpers.
 struct GitSnapshot {
-    using Time = std::chrono::steady_clock;
-    const Time::time_point deadline = Time::now()+std::chrono::seconds(6);
+    Budget budget{};
     fs::path root, dir;
-    bool failed=false;
+
     unsigned entries=0;
     std::size_t left=128u<<20;
     struct File {
@@ -12,7 +11,7 @@ struct GitSnapshot {
         ~File(){if(fd>=0) close(fd);}
     };
     ~GitSnapshot(){ std::error_code ec; if(!dir.empty()) fs::remove_all(dir,ec); }
-    bool live() const {return !interop::gitStop() && Time::now()<deadline;}
+    bool live() const {return budget.live();}
     bool copy(int from,const fs::path& rel,unsigned depth) {
         if(depth>24 || !live()) return false;
         DIR* stream=fdopendir(dup(from));
@@ -51,6 +50,18 @@ struct GitSnapshot {
                 if(n<0 || std::size_t(n)>left || write(dest.fd,buf,n)!=n) return false;
                 left-=std::size_t(n);
             }
+            // Git uses the index mtime as the racy-stat boundary. A newer copy
+            // can make a same-tick, same-size edit look clean. Only touch the
+            // private descriptor. Refuse if the filesystem cannot preserve it.
+            if(child=="index" || (rel.empty() && name.rfind("sharedindex.",0)==0)) {
+                const timespec times[2]={{0,UTIME_OMIT},st.st_mtim};
+                struct stat saved{},source{};
+                if(!live() || fstat(input.fd,&source) || source.st_size!=st.st_size ||
+                   source.st_mtim.tv_sec!=st.st_mtim.tv_sec || source.st_mtim.tv_nsec!=st.st_mtim.tv_nsec ||
+                   futimens(dest.fd,times) || fstat(dest.fd,&saved) || saved.st_size!=st.st_size ||
+                   saved.st_mtim.tv_sec!=st.st_mtim.tv_sec || saved.st_mtim.tv_nsec!=st.st_mtim.tv_nsec)
+                    return false;
+            }
         }
     }
     bool init(const fs::path& path) {
@@ -67,53 +78,3 @@ struct GitSnapshot {
                fs::is_directory(dir/"objects") && fs::is_directory(dir/"refs");
     }
 };
-thread_local GitSnapshot* gitView=nullptr;
-bool privateGitPath(const std::string& path) {
-    if(path.empty() || path.front()=='/' || path.find("..")!=path.npos ||
-       path.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-")!=path.npos)
-        return true;
-    for(const auto& component: fs::path(path)) {
-        auto s=component.string();
-        for(char& c:s) if(c>='A' && c<='Z') c+=32;
-        if(s.empty() || s[0]=='.' || credential_name(s) || s.rfind("id_",0)==0 ||
-           s.find("secret")!=s.npos || s.find("credential")!=s.npos || s.find("token")!=s.npos ||
-           s.find("password")!=s.npos || s.find(".env")!=s.npos) return true;
-        static const std::set<std::string> keys{".pem",".key",".p12",".pfx",".jks",".kdbx",".crt",".der"};
-        if(keys.count(fs::path(s).extension().string())) return true;
-    }
-    return false;
-}
-// Return change counts and candidate identifiers, never patch text, literals,
-// context, hunk headings, deleted lines or commit messages.
-std::string projectGitPatch(const std::string& raw) {
-    std::istringstream in(raw);
-    std::string line,path,summary;
-    bool added=false,hunk=false,rename=false;
-    unsigned plus=0,minus=0;
-    while(std::getline(in,line)) {
-        if(line.rfind("diff --git ",0)==0) {
-            path.clear(); added=hunk=rename=false; continue;
-        }
-        if(!hunk && (line.rfind("rename ",0)==0 || line.rfind("copy ",0)==0)) rename=true;
-        if(!hunk && !rename && line.rfind("+++ b/",0)==0) {
-            auto p=line.substr(6);
-            static const std::set<std::string> source{".cpp",".cc",".c",".hpp",".h",".cxx"};
-            if(!privateGitPath(p) && source.count(fs::path(p).extension().string())) path=p;
-            continue;
-        }
-        if(line.rfind("@@ ",0)==0) {hunk=true;continue;}
-        if(!hunk || line.empty()) continue;
-        if(line[0]=='-') ++minus;
-        if(line[0]!='+') continue;
-        ++plus;
-        if(path.empty()) continue;
-        auto pos=line.find('(');
-        if(pos==line.npos || pos<4 || pos>150 || line.find(')',pos)==line.npos ||
-           line.substr(1,pos-1).find_first_not_of(" abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_:*&")!=line.npos) continue;
-        auto gap=line.find_last_of(" *&:",pos-1);
-        if(gap==line.npos || gap<2 || gap+1>=pos || pos-gap>97) continue;
-        if(!added){summary+="diff --git "+path+"\n+++ b/"+path+"\n";added=true;}
-        summary+="+ candidate "+line.substr(gap+1,pos-gap-1)+"()\n";
-    }
-    return "summary additions="+std::to_string(plus)+" deletions="+std::to_string(minus)+" bodies=withheld\n"+summary;
-}
