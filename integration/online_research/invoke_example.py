@@ -109,6 +109,15 @@ def main(binary):
     assert r["follow_up"]["reason"] == "missing: migration impact" and r["gaps"] == []
     r, _ = step("composite: missing evidence is stated", research, "Compare SDL2 and SDL3 performance.")
     assert r["ok"] and r["gaps"] == ["performance"]
+    r, _ = step("composite: listed aspects get a coverage record each", research,
+                "Compare SDL2 and SDL3 in rendering, input handling, API compatibility and migration requirements.")
+    moved = {c["need"]: (c["before"], c["after"]) for c in r["coverage"]}
+    assert moved["input handling"] == ("missing", "supported-by-source")
+    assert moved["migration requirements"] == ("missing", "missing") and r["gaps"] == ["migration requirements"]
+    assert moved["API compatibility"] == ("conflicting", "conflicting")
+    used = {x["url"].rsplit("/", 1)[1]: x["reason"] for x in r["selection"]}
+    assert used["SDL3_rendering_mirror"] == "duplicate-text" and used["Bread"] == "off-topic"
+    assert "source-budget" in used.values()
     r, _ = step("composite: nothing found", research, "Compare ZorpLib and FlubLib licensing.")
     assert not r["ok"] and r["sources"] == []
     if sys.platform != "win32":

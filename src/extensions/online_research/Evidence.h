@@ -32,6 +32,12 @@ struct Evidence {
     std::vector<research::Citation> sources;
     std::vector<EvidenceClaim> claims;
     std::vector<research::Conflict> conflicts;
+    // Served only by view=coverage, so older readers of the default records are unaffected.
+    std::vector<std::string> not_checked;           // parts never searched for (subset of unknowns)
+    std::vector<research::Coverage> coverage;
+    std::vector<research::Selection> selection;
+    std::size_t candidates = 0, selection_omitted = 0, evidence_bytes = 0, duplicates = 0;
+    std::string follow_up_reason;
 };
 
 struct DetailQuery {
@@ -39,6 +45,7 @@ struct DetailQuery {
     std::string id;                      // one record by evidence id, instead of a cursor
     std::size_t max_bytes = 0;           // 0: the default for the format
     bool text = false;                   // plain text for a 768-byte literal seam
+    bool coverage = false;               // view=coverage: coverage and source selection records
     std::string scope;                   // set by the handler; replies then carry `next_page`
 };
 struct DetailResult {

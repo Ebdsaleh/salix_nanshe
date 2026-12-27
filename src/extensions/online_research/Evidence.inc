@@ -69,10 +69,12 @@ std::vector<Record> records_of(const Evidence& e, const std::string& request_id)
         out.push_back({"conflict", "k-" + short_hash(key),
                        ",\"status\":\"conflicting\",\"topic\":" + j(safe(c.topic, 100)) + ",\"sides\":" + sides + "]", text, {}});
     }
-    for (const auto& u : e.unknowns)
+    for (const auto& u : e.unknowns) {
+        const bool skipped = std::find(e.not_checked.begin(), e.not_checked.end(), u) != e.not_checked.end();
         out.push_back({"unknown", "u-" + short_hash(u),
-                       ",\"status\":\"unknown\",\"need\":" + j(safe(u, 120)),
-                       "UNKNOWN no retrieved source covers: " + safe(u, 120), {}});
+                       std::string(",\"status\":\"") + (skipped ? "not-checked" : "unknown") + "\",\"need\":" + j(safe(u, 120)),
+                       (skipped ? "UNKNOWN not searched: " : "UNKNOWN no retrieved source covers: ") + safe(u, 120), {}});
+    }
     for (const auto& c : e.claims) {
         const auto* s = source_of(c.source);
         const std::string status = disputed(c.source, c.text) ? "conflicting" : "supported";
@@ -124,6 +126,57 @@ std::string render(const Record& r, bool text, std::size_t offset, std::size_t t
                ",\"excerpt_next\":" + (more ? std::to_string(next) : std::string("null"));
     return out + "}";
 }
+std::vector<Record> coverage_records_of(const Evidence& e, const std::string& request_id) {
+    std::vector<Record> out;
+    auto numbers = [](const std::vector<unsigned>& v) {
+        std::string s = "[";
+        for (std::size_t i = 0; i < v.size(); ++i) s += (i ? "," : "") + std::to_string(v[i]);
+        return s + "]";
+    };
+    auto id_of = [&](unsigned n) -> std::string {
+        for (const auto& s : e.sources) if (s.number == n) return source_id(s);
+        return {};
+    };
+    out.push_back({"coverage_summary", request_id,
+                   ",\"parts\":" + std::to_string(e.coverage.size()) + ",\"candidates\":" + std::to_string(e.candidates) +
+                       ",\"cited\":" + std::to_string(e.sources.size()) + ",\"duplicates\":" + std::to_string(e.duplicates) +
+                       ",\"selection_records\":" + std::to_string(e.selection.size()) +
+                       ",\"selection_omitted\":" + std::to_string(e.selection_omitted) +
+                       ",\"evidence_bytes\":" + std::to_string(e.evidence_bytes) +
+                       ",\"evidence_byte_budget\":" + std::to_string(research::kMaxEvidenceBytes) +
+                       ",\"source_budget\":" + std::to_string(research::kMaxInitialSources) +
+                       ",\"follow_up_source_budget\":" + std::to_string(research::kMaxFollowUpSources) +
+                       ",\"follow_up_reason\":" + j(safe(e.follow_up_reason, 240)) +
+                       ",\"basis\":\"keyword association; supported-by-source is not verified as true\"",
+                   "COVERAGE " + std::to_string(e.coverage.size()) + " parts, " + std::to_string(e.sources.size()) +
+                       " of " + std::to_string(e.candidates) + " candidates cited; keyword association, not verification",
+                   {}});
+    for (const auto& c : e.coverage) {
+        std::string ids = "[", subjects;
+        for (std::size_t i = 0; i < c.sources.size(); ++i) ids += (i ? "," : "") + j(id_of(c.sources[i]));
+        std::vector<std::string> named;
+        for (const auto& s : c.subjects) named.push_back(safe(s, 40));
+        out.push_back({"coverage", "v-" + short_hash(c.need),
+                       ",\"need\":" + j(safe(c.need, 120)) + ",\"before\":" + j(c.before) + ",\"after\":" + j(c.after) +
+                           ",\"n\":" + numbers(c.sources) + ",\"sources\":" + ids + "],\"subjects_quoted\":" + list(named),
+                       "PART " + safe(c.need, 80) + ": " + c.before + " -> " + c.after + " " + numbers(c.sources), {}});
+    }
+    for (const auto& s : e.selection) {
+        std::vector<std::string> aspects;
+        for (std::size_t i = 0; i < s.aspects.size() && i < 6; ++i) aspects.push_back(safe(s.aspects[i], 60));
+        const std::string url = s.url.find('<') == std::string::npos ? research::utf8_prefix(inert_text(s.url), 300) : std::string();
+        out.push_back({"selection", "s-" + short_hash(s.url),
+                       ",\"decision\":\"" + std::string(s.selected ? "selected" : "excluded") + "\",\"reason\":" + j(s.reason) +
+                           ",\"url\":" + j_or_null(url) + ",\"title\":" + j_or_null(safe(s.title, 120)) +
+                           ",\"n\":" + (s.source ? std::to_string(s.source) : std::string("null")) +
+                           ",\"source\":" + j_or_null(s.source ? id_of(s.source) : std::string()) +
+                           ",\"pass\":" + std::to_string(s.pass) + ",\"query_terms\":" + std::to_string(s.query_terms) +
+                           ",\"aspects\":" + list(aspects) + ",\"aspects_basis\":\"" +
+                           (s.source ? "cited-passage" : "title-or-snippet-hint") + "\"",
+                       std::string(s.selected ? "SELECTED " : "EXCLUDED ") + s.reason + " " + url, {}});
+    }
+    return out;
+}
 } // namespace
 
 DetailResult detail_refusal(const std::string& state, const std::string& ref, bool text) {
@@ -141,7 +194,7 @@ DetailResult render_detail(const Evidence& e, const std::string& ref, const Deta
     std::string key = e.question;
     for (const auto& s : e.sources) key += "\n" + source_id(s);
     const std::string request_id = "rq-" + short_hash(key);
-    const auto records = records_of(e, request_id);
+    const auto records = q.coverage ? coverage_records_of(e, request_id) : records_of(e, request_id);
 
     std::size_t i = q.cursor;
     if (!q.id.empty()) {
@@ -155,7 +208,7 @@ DetailResult render_detail(const Evidence& e, const std::string& ref, const Deta
 
     const std::size_t first = i;
     auto envelope = [&](const std::string& body, std::size_t next, std::size_t next_offset, bool done) {
-        const std::string page = !done && !q.scope.empty() ? page_token(q.scope, ref, next, next_offset) : std::string();
+        const std::string page = !done && !q.scope.empty() ? page_token(q.coverage ? q.scope + "\ncoverage" : q.scope, ref, next, next_offset) : std::string();
         if (q.text)
             return "Research detail (untrusted) " + e.state + "; record " + std::to_string(first) + " of " +
                    std::to_string(records.size()) + (done ? "; end" : "; next " + std::to_string(next) +

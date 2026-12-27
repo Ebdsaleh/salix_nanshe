@@ -162,7 +162,66 @@ bool any_of(const std::string& text, std::initializer_list<const char*> list) {
     for (const char* p : list) if (mentions(text, p)) return true;
     return false;
 }
-struct Page { Citation cite; std::string title; std::vector<std::string> lines; };
+struct Page { Citation cite; std::string title, requested; std::vector<std::string> lines; };
+
+// The aspect list after the compared things: "... in rendering, input handling and audio".
+std::vector<std::string> listed_aspects(const std::string& question, const std::string& second) {
+    const std::string l = lower(question);
+    const auto at = l.find(lower(second));
+    if (at == std::string::npos) return {};
+    std::size_t from = at + second.size();
+    bool opened = false;
+    for (const char* lead : {" in terms of ", " in ", " regarding ", " across ", " on ", " for ", ": "}) {
+        if (l.compare(from, std::string(lead).size(), lead) != 0) continue;
+        from += std::string(lead).size();
+        opened = true;
+        break;
+    }
+    if (!opened) return {};
+    std::size_t end = question.find_first_of(".?!;", from);
+    std::string rest = question.substr(from, end == std::string::npos ? std::string::npos : end - from);
+    for (const char* sep : {" as well as ", ", and ", " and "})
+        for (std::size_t p = rest.find(sep); p != std::string::npos; p = rest.find(sep)) rest.replace(p, std::string(sep).size(), ",");
+    static const std::set<std::string> not_aspect = {"explain", "identify", "describe", "which", "what", "how", "tell", "list",
+                                                     "give", "show", "summarise", "summarize", "whether", "if"};
+    std::vector<std::string> out;
+    for (std::size_t p = 0; p <= rest.size();) {
+        auto comma = rest.find(',', p);
+        if (comma == std::string::npos) comma = rest.size();
+        auto words = tokens(rest.substr(p, comma - p));
+        p = comma + 1;
+        while (!words.empty() && (lower(words.front()) == "the" || lower(words.front()) == "their" || lower(words.front()) == "its"))
+            words.erase(words.begin());
+        if (words.empty()) continue;
+        if (words.size() > 4 || not_aspect.count(lower(words.front()))) return {};   // a sentence, not a list
+        const std::string phrase = utf8_prefix(join(words), 60);
+        if (std::find(out.begin(), out.end(), phrase) == out.end() && out.size() < 12) out.push_back(phrase);
+    }
+    return out.size() >= 2 ? out : std::vector<std::string>{};
+}
+std::vector<std::string> aspect_cues(const std::string& phrase) {
+    static const std::pair<const char*, std::vector<const char*>> known[] = {
+        {"render", {"render", "draw", "drawing", "graphics", "gpu"}},
+        {"input", {"input", "keyboard", "mouse", "gamepad", "joystick", "controller"}},
+        {"api", {"api", "compatib", "renamed", "removed", "replaced"}},
+        {"compatib", {"compatib", "renamed", "removed", "replaced"}},
+        {"migrat", {"migrat", "upgrade", "upgrading", "porting"}},
+        {"audio", {"audio", "sound", "mixing"}},
+        {"perform", {"performance", "faster", "slower", "speed", "benchmark"}},
+        {"licen", {"licen"}},
+        {"platform", {"platform", "windows", "linux", "macos", "android"}}};
+    static const std::set<std::string> generic = {"handling", "requirements", "requirement", "changes", "support", "features"};
+    const std::string l = lower(phrase);
+    std::vector<std::string> cues;
+    for (const auto& k : known)
+        if (mentions(l, k.first) || l.rfind(k.first, 0) == 0)
+            for (const char* cue : k.second)
+                if (std::find(cues.begin(), cues.end(), cue) == cues.end()) cues.push_back(cue);
+    if (cues.empty())
+        for (const auto& w : tokens(l)) if (!generic.count(w) && w.size() > 2) cues.push_back(w);
+    if (cues.empty()) cues.push_back(l);
+    return cues;
+}
 
 // Which subject a sentence is about: exactly one of them named in it, else in the title.
 std::string subject_of(const std::string& line, const std::string& title, const std::vector<std::string>& subjects) {
@@ -242,10 +301,30 @@ std::vector<Finding> cover(const std::vector<Page>& pages, const Plan& plan) {
         std::stable_sort(best.begin(), best.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
         Finding f;
         f.need = need.label;
-        for (std::size_t i = 0; i < best.size() && i < 3; ++i) f.quotes.push_back(best[i].second);
+        const std::size_t per_need = plan.needs.size() > 4 ? 2 : 3;
+        for (std::size_t i = 0; i < best.size() && i < per_need; ++i) f.quotes.push_back(best[i].second);
         out.push_back(std::move(f));
     }
     return out;
+}
+bool conflicting(const std::vector<Conflict>& conflicts, const Quote& q) {
+    for (const auto& c : conflicts)
+        for (const auto& k : c.claims) if (k.source == q.source && k.quote == q.text) return true;
+    return false;
+}
+std::string status_of(const Finding& f, const Need& need, const std::vector<Conflict>& conflicts,
+                      const std::vector<std::string>& queries, const Plan& plan) {
+    for (const auto& q : f.quotes) if (conflicting(conflicts, q)) return "conflicting";
+    if (!f.quotes.empty()) return "supported-by-source";
+    // Was anything asked about it? A comparison's "about X" is asked by any search naming X.
+    const std::string label = lower(need.label);
+    for (const auto& q : queries) {
+        const std::string l = lower(q);
+        if (!need.about.empty() && names_subject(l, need.about)) return "missing";
+        if (need.about.empty() && plan.aspects.empty()) return "missing";
+        if (l.find(label) != std::string::npos) return "missing";
+    }
+    return "not-checked";
 }
 std::string url_key(const std::string& url) {
     std::string u = url.substr(0, url.find('#'));
@@ -266,6 +345,21 @@ Plan plan_investigation(const std::string& question) {
         for (const auto& s : plan.subjects) {
             add_query(plan.queries, s, kMaxInitialQueries);
             plan.needs.push_back({"about " + s, s, {lower(s)}, 0, s + " documentation"});
+        }
+        auto listed = listed_aspects(question, b);
+        if (!listed.empty()) {
+            if (listed.size() > kMaxAspects) {
+                plan.over_limit.assign(listed.begin() + static_cast<std::ptrdiff_t>(kMaxAspects), listed.end());
+                listed.resize(kMaxAspects);
+            }
+            plan.aspects = listed;
+            // Three or more aspects: every search is an aspect search (they find both subjects).
+            if (listed.size() >= 3) plan.queries.clear();
+            for (const auto& phrase : listed) {
+                plan.needs.push_back({phrase, "", aspect_cues(phrase), 1, b + " " + phrase});
+                add_query(plan.queries, a + " " + b + " " + phrase, kMaxInitialQueries);
+            }
+            return plan;
         }
         const bool api = mentions(l, "api");
         const bool migrate = any_of(l, {"affect", "migrat", "port", "upgrade", "upgrading", "existing", "breaking", "switch"});
@@ -313,7 +407,7 @@ Investigation run_investigation(ResearchSession& session, const std::string& que
     auto finish = [&](AutoStatus status, const std::string& why) {
         out.status = status;
         out.explanation = why;
-        if (status == AutoStatus::Cancelled) { out.sources.clear(); out.findings.clear(); out.conflicts.clear(); }
+        if (status == AutoStatus::Cancelled) { out.sources.clear(); out.findings.clear(); out.conflicts.clear(); out.coverage.clear(); out.selection.clear(); }
         return out;
     };
     if (!online) return finish(AutoStatus::Offline, "online access is OFF, so nothing was sent anywhere");
@@ -325,11 +419,27 @@ Investigation run_investigation(ResearchSession& session, const std::string& que
     for (const auto& s : out.plan.subjects) topics.insert(lower(s));
     bool searched = false;
     std::string search_error;
+    std::vector<Selection> seen;                 // one per address, first decision stands
+    auto decide = [&](const std::string& url, const std::string& reason, bool selected) -> Selection* {
+        for (auto& s : seen) if (url_key(s.url) == url_key(url)) { s.reason = reason; s.selected = selected; return &s; }
+        return nullptr;
+    };
+    unsigned pass_number = 0;
+    auto hinted = [&](const std::string& text) {
+        std::vector<std::string> out_labels;
+        for (const auto& n : out.plan.needs) {
+            if (!n.about.empty()) continue;
+            for (const auto& cue : n.cues) if (mentions(text, cue)) { out_labels.push_back(n.label); break; }
+        }
+        return out_labels;
+    };
 
     // One pass: search every query, then read the best unseen results in batches of three.
     auto pass = [&](const std::vector<std::string>& queries, std::size_t source_limit, Clock::time_point end,
                     std::vector<std::string>& issued) -> bool {
-        std::vector<std::vector<std::pair<std::string, std::string>>> picks;   // per query: url, title
+        ++pass_number;
+        struct Candidate { std::string url, title; std::size_t terms; std::vector<std::string> aspects; };
+        std::vector<std::vector<Candidate>> picks;   // per query
         for (const auto& q : queries) {
             if (cancelled.load()) return false;
             if (Clock::now() >= end) { out.time_limited = true; break; }
@@ -344,31 +454,54 @@ Investigation run_investigation(ResearchSession& session, const std::string& que
                 continue;
             }
             searched = true;
-            std::vector<std::pair<std::size_t, std::size_t>> ranked;
+            picks.emplace_back();
             const auto terms = tokens(lower(q));
-            for (std::size_t i = 0; i < s.results.size(); ++i) {
-                if (!s.results[i].fetchable) continue;
-                const std::string title = lower(s.results[i].title), snippet = lower(s.results[i].snippet);
+            for (const auto& result : s.results) {
+                ++out.candidates;
+                const std::string title = lower(result.title), snippet = lower(result.snippet);
                 std::size_t score = 0;
                 for (const auto& t : terms) score += (names_subject(title, t) ? 3 : 0) + (names_subject(snippet, t) ? 1 : 0);
-                if (score) ranked.emplace_back(score, i);
+                const bool known = std::any_of(seen.begin(), seen.end(),
+                                               [&](const Selection& c) { return url_key(c.url) == url_key(result.url); });
+                if (!known && seen.size() < 64)
+                    seen.push_back({result.url, result.title, false,
+                                    !result.fetchable ? "not-fetchable" : (score ? "source-budget" : "no-query-term"),
+                                    0, pass_number, score, hinted(title + " " + snippet)});
+                if (result.fetchable && score) picks.back().push_back({result.url, result.title, score, hinted(title + " " + snippet)});
             }
-            std::stable_sort(ranked.begin(), ranked.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
-            picks.emplace_back();
-            for (const auto& r : ranked) picks.back().emplace_back(s.results[r.second].url, s.results[r.second].title);
         }
-        // Round robin, so every query contributes before any query contributes twice.
+        // First every query contributes its best candidate, then the remaining places go to
+        // whatever hints at parts not yet hinted at, then to the closer query match.
         std::vector<std::string> urls, titles;
-        for (std::size_t round = 0; round < 2; ++round)
-            for (auto& list : picks)
-                while (urls.size() < source_limit && !list.empty()) {
-                    const auto candidate = list.front();
-                    list.erase(list.begin());
-                    if (!seen_urls.insert(url_key(candidate.first)).second) { ++out.duplicates; continue; }
-                    urls.push_back(candidate.first);
-                    titles.push_back(candidate.second);
-                    break;
-                }
+        std::set<std::string> aimed;
+        auto gain = [&](const Candidate& c) {
+            std::size_t n = 0;
+            for (const auto& label : c.aspects) n += !aimed.count(label);
+            return n;
+        };
+        auto take = [&](std::vector<Candidate>& list) {
+            while (!list.empty()) {
+                auto best = list.begin();
+                for (auto it = list.begin(); it != list.end(); ++it)
+                    if (gain(*it) > gain(*best) || (gain(*it) == gain(*best) && it->terms > best->terms)) best = it;
+                const Candidate chosen = *best;
+                list.erase(best);
+                if (!seen_urls.insert(url_key(chosen.url)).second) { ++out.duplicates; continue; }
+                urls.push_back(chosen.url);
+                titles.push_back(chosen.title);
+                aimed.insert(chosen.aspects.begin(), chosen.aspects.end());
+                if (Selection* s = decide(chosen.url, "time-limit", false)) s->pass = pass_number;   // until read
+                return;
+            }
+        };
+        for (bool more = true; more && urls.size() < source_limit;) {
+            more = false;
+            for (auto& list : picks) {
+                if (urls.size() >= source_limit || list.empty()) continue;
+                take(list);
+                more = true;
+            }
+        }
         for (std::size_t from = 0; from < urls.size(); from += 3) {
             if (cancelled.load()) return false;
             if (Clock::now() >= end) { out.time_limited = true; break; }
@@ -379,13 +512,19 @@ Investigation run_investigation(ResearchSession& session, const std::string& que
                                                cancelled);
             out.failures.insert(out.failures.end(), r.failures.begin(), r.failures.end());
             if (cancelled.load()) return false;
+            for (std::size_t k = from; k < to; ++k) decide(urls[k], "read-failed", false);   // until seen below
             for (const unsigned n : r.added) {
                 for (const auto& s : session.sources()) {
                     if (s.number != n) continue;
+                    // Which requested address this is (redirects change the final one).
+                    std::string requested = s.final_url;
+                    for (std::size_t k = from; k < to; ++k)
+                        if (url_key(urls[k]) == url_key(s.final_url) || url_key(urls[k]) == url_key(s.requested_url)) requested = urls[k];
                     // Same bytes, or two addresses that redirected to one page: one source.
                     if (!seen_content.insert(s.digest_hex).second ||
                         std::any_of(pages.begin(), pages.end(), [&](const Page& p) { return url_key(p.cite.url) == url_key(s.final_url); })) {
                         ++out.duplicates;
+                        decide(requested, "duplicate-content", false);
                         continue;
                     }
                     Page p;
@@ -393,8 +532,20 @@ Investigation run_investigation(ResearchSession& session, const std::string& que
                     const std::string clean = sanitize_for_model(s.text), all = lower(p.title + " " + clean);
                     bool relevant = false;
                     for (const auto& t : topics) relevant = relevant || names_subject(all, t);
-                    if (!relevant) continue;
+                    if (!relevant) { decide(requested, "off-topic", false); continue; }
                     p.lines = sentences(clean);
+                    // A copy with different markup adds no statement of its own.
+                    if (p.lines.size() >= 2 && std::any_of(pages.begin(), pages.end(), [&](const Page& other) {
+                            return std::all_of(p.lines.begin(), p.lines.end(), [&](const std::string& line) {
+                                return std::find(other.lines.begin(), other.lines.end(), line) != other.lines.end();
+                            });
+                        })) {
+                        ++out.duplicates;
+                        decide(requested, "duplicate-text", false);
+                        continue;
+                    }
+                    p.requested = requested;
+                    decide(requested, "no-subquestion-match", true);
                     p.cite.number = static_cast<unsigned>(pages.size() + 1);
                     p.cite.title = p.title;
                     p.cite.url = s.final_url;
@@ -419,7 +570,17 @@ Investigation run_investigation(ResearchSession& session, const std::string& que
     const auto already = [&](const std::string& q) { return std::find(out.queries.begin(), out.queries.end(), q) != out.queries.end(); };
     auto want = [&](const std::string& q) { if (!already(q)) add_query(follow, q, kMaxFollowUpQueries); };
     for (std::size_t i = 0; i < out.findings.size(); ++i)
-        if (out.findings[i].quotes.empty()) { want(out.plan.needs[i].follow_up); reasons.push_back("missing: " + out.findings[i].need); }
+        out.coverage.push_back({out.findings[i].need,
+                                status_of(out.findings[i], out.plan.needs[i], out.conflicts, out.queries, out.plan), {}, {}, {}});
+    // Priority: uncovered parts of the question in the order asked, then uncovered subjects,
+    // then disagreements.
+    for (const bool subject_needs : {false, true})
+        for (std::size_t i = 0; i < out.findings.size(); ++i)
+            if (out.findings[i].quotes.empty() && out.plan.needs[i].about.empty() != subject_needs &&
+                follow.size() < kMaxFollowUpQueries) {
+                want(out.plan.needs[i].follow_up);
+                reasons.push_back("missing: " + out.findings[i].need);
+            }
     for (const auto& c : out.conflicts) {
         const auto of = c.topic.find(" of ");
         if (of == std::string::npos) continue;
@@ -442,7 +603,27 @@ Investigation run_investigation(ResearchSession& session, const std::string& que
         }
     }
 
+    std::vector<std::string> asked = out.queries;
+    asked.insert(asked.end(), out.follow_up_queries.begin(), out.follow_up_queries.end());
+    for (std::size_t i = 0; i < out.findings.size(); ++i) {
+        auto& row = out.coverage[i];
+        row.after = status_of(out.findings[i], out.plan.needs[i], out.conflicts, asked, out.plan);
+        for (const auto& q : out.findings[i].quotes) {
+            row.sources.push_back(q.source);
+            const std::string l = lower(q.text);
+            for (const auto& subject : out.plan.subjects)
+                if (names_subject(l, subject) && std::find(row.subjects.begin(), row.subjects.end(), subject) == row.subjects.end())
+                    row.subjects.push_back(subject);
+        }
+    }
+    for (const auto& phrase : out.plan.over_limit) out.coverage.push_back({phrase, "not-checked", "not-checked", {}, {}});
+
     // Keep only what is quoted; a source's passage is its quoted lines.
+    // Every quoted source gets a share of the byte budget, so no citation is left without one.
+    std::set<unsigned> quoted_sources;
+    for (const auto& c : out.conflicts) for (const auto& k : c.claims) quoted_sources.insert(k.source);
+    for (const auto& f : out.findings) for (const auto& q : f.quotes) quoted_sources.insert(q.source);
+    std::size_t waiting = quoted_sources.size();
     for (auto& p : pages) {
         std::vector<std::string> quoted;
         auto keep = [&](unsigned n, const std::string& text) {
@@ -450,10 +631,33 @@ Investigation run_investigation(ResearchSession& session, const std::string& que
         };
         for (const auto& c : out.conflicts) for (const auto& k : c.claims) keep(k.source, k.quote);
         for (const auto& f : out.findings) for (const auto& q : f.quotes) keep(q.source, q.text);
-        p.cite.passage = utf8_prefix(join(quoted), 1100);
+        const std::size_t room = kMaxEvidenceBytes - out.evidence_bytes;
+        p.cite.passage = utf8_prefix(join(quoted), std::min<std::size_t>(1100, waiting ? room / waiting : 0));
+        if (!quoted.empty() && waiting) --waiting;
         p.cite.excerpt_clipped = join(quoted).size() > p.cite.passage.size();
+        out.evidence_bytes += p.cite.passage.size();
+        if (Selection* c = decide(p.requested, quoted.empty() ? "no-subquestion-match" : "cited",
+                                  !p.cite.passage.empty())) {
+            if (c->selected) {
+                c->source = p.cite.number;
+                c->aspects.clear();
+                for (std::size_t i = 0; i < out.findings.size(); ++i)
+                    for (const auto& q : out.findings[i].quotes)
+                        if (q.source == p.cite.number) { c->aspects.push_back(out.findings[i].need); break; }
+            }
+        }
         if (!p.cite.passage.empty()) out.sources.push_back(p.cite);
     }
+    // Cited first, then why others were not used; bounded.
+    std::stable_sort(seen.begin(), seen.end(), [](const Selection& a, const Selection& b) {
+        const auto rank = [](const Selection& c) { return c.reason == "cited" ? 0 : (c.reason == "source-budget" || c.reason == "no-query-term" ? 2 : 1); };
+        return rank(a) < rank(b);
+    });
+    if (seen.size() > kMaxSelectionRecords) {
+        out.selection_omitted = seen.size() - kMaxSelectionRecords;
+        seen.resize(kMaxSelectionRecords);
+    }
+    out.selection = std::move(seen);
     if (out.sources.empty()) {
         if (!searched) return finish(AutoStatus::SearchFailed, search_error.empty() && out.time_limited
                                          ? "the time limit was reached before any search" : "no search completed (" + search_error + ")");

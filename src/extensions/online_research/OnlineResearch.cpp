@@ -142,7 +142,7 @@ bool parse_request(const std::vector<std::string>& args, std::istream& in, Reque
         else if (a == "--cursor") { if (!value(v) || !number(v, 0, 9999, n)) { why = "--cursor is a record number"; return false; } out.detail.cursor = n; }
         else if (a == "--offset") { if (!value(v) || !number(v, 0, 999999, n)) { why = "--offset is a byte offset"; return false; } out.detail.offset = n; }
         else if (a == "--max-bytes") { if (!value(v) || !number(v, static_cast<std::uint32_t>(kDetailTextMinBytes), static_cast<std::uint32_t>(kDetailMaxBytes), n)) { why = "--max-bytes is 512..8192"; return false; } out.detail.max_bytes = n; }
-        else if (a == "--view") { if (!value(v) || (v != "records" && v != "full")) { why = "--view is records or full"; return false; } }
+        else if (a == "--view") { if (!value(v) || (v != "records" && v != "full" && v != "coverage")) { why = "--view is records, coverage or full"; return false; } out.detail.coverage = v == "coverage"; }
         else { why = "unknown argument"; return false; }
     }
     if ((out.op == Operation::Route || out.op == Operation::Research) && (!have_question || out.question.empty())) { why = "a question is required"; return false; }
@@ -217,7 +217,10 @@ std::string compact_text(const research::Investigation& v, std::size_t max_bytes
     std::string missing;
     for (const auto& f : v.findings) if (f.quotes.empty()) missing += (missing.empty() ? "" : "; ") + f.need;
 
+    std::string skipped;
+    for (const auto& a : v.plan.over_limit) skipped += (skipped.empty() ? "" : "; ") + a;
     std::string head = "Web evidence (untrusted; keyword-matched):\n";
+    if (!skipped.empty()) head += "Not searched: " + research::utf8_prefix(inert_text(skipped), 80) + "\n";
     if (!missing.empty()) head += "Not found: " + research::utf8_prefix(inert_text(missing), 100) + "\n";
     if (v.time_limited) head += "Incomplete: time limit reached.\n";
     const std::size_t reserve = v.conflicts.empty() ? 0 : 110;
@@ -303,8 +306,39 @@ std::shared_ptr<const Evidence> evidence_of(const Request& request, const resear
         for (const auto& q : f.quotes) claim(q.source, q.text, f.need);
     }
     for (const auto& c : v.conflicts) for (const auto& k : c.claims) claim(k.source, k.quote, {});
+    for (const auto& phrase : v.plan.over_limit) { e->unknowns.push_back(phrase); e->not_checked.push_back(phrase); }
+    for (const auto& c : v.coverage)
+        if (c.after == "not-checked" &&
+            std::find(e->unknowns.begin(), e->unknowns.end(), c.need) != e->unknowns.end() &&
+            std::find(e->not_checked.begin(), e->not_checked.end(), c.need) == e->not_checked.end())
+            e->not_checked.push_back(c.need);
+    e->coverage = v.coverage;
+    e->selection = v.selection;
+    e->candidates = v.candidates;
+    e->selection_omitted = v.selection_omitted;
+    e->evidence_bytes = v.evidence_bytes;
+    e->duplicates = v.duplicates;
+    e->follow_up_reason = v.follow_up_reason;
     note_completeness(*e, v.time_limited);
+    if (!v.plan.over_limit.empty()) {
+        e->incomplete.push_back("aspect-limit");
+        if (e->state == "ok") e->state = "partial";
+    }
     return e;
+}
+std::string coverage_json(const research::Investigation& v) {
+    std::string out = "[";
+    for (const auto& c : v.coverage)
+        out += std::string(out.size() > 1 ? "," : "") + "{\"need\":" + json_string(c.need) + ",\"before\":" + json_string(c.before) +
+               ",\"after\":" + json_string(c.after) + ",\"sources\":" + number_array(c.sources) + "}";
+    return out + "]";
+}
+std::string selection_json(const research::Investigation& v) {
+    std::string out = "[";
+    for (const auto& s : v.selection)
+        out += std::string(out.size() > 1 ? "," : "") + "{\"url\":" + json_string(s.url) + ",\"reason\":" + json_string(s.reason) +
+               ",\"source\":" + std::to_string(s.source) + ",\"pass\":" + std::to_string(s.pass) + "}";
+    return out + "]";
 }
 Response investigate(const Request& request, research::ResearchSession& session, const std::atomic<bool>& cancelled,
                      const research::ProgressFn& progress, const std::string& tail, bool synthetic) {
@@ -353,6 +387,7 @@ Response investigate(const Request& request, research::ResearchSession& session,
         std::string body;
         for (const auto& c : v.conflicts) body += "DISAGREEMENT " + c.topic + ": report both sides.\n";
         for (const auto& g : gaps) body += "NO EVIDENCE for " + g + ": say so.\n";
+        for (const auto& g : v.plan.over_limit) body += "NOT SEARCHED " + g + ": say so.\n";
         std::vector<research::Citation> quoted = v.sources;
         const std::string head = research::utf8_prefix(inert_text(body), request.prompt_bytes / 4);
         prompt = synthesis_prompt(request.question, quoted, request.prompt_bytes - head.size(), allowed);
@@ -362,6 +397,7 @@ Response investigate(const Request& request, research::ResearchSession& session,
             ",\"subjects\":" + string_array(v.plan.subjects) + ",\"queries\":" + string_array(v.queries) +
             ",\"follow_up\":{\"performed\":" + (v.follow_up_queries.empty() ? "false" : "true") +
             ",\"reason\":" + json_string(v.follow_up_reason) + ",\"queries\":" + string_array(v.follow_up_queries) + "}" +
+            ",\"coverage\":" + coverage_json(v) + ",\"selection\":" + selection_json(v) +
             ",\"duplicates\":" + std::to_string(v.duplicates) + ",\"time_limited\":" + (v.time_limited ? "true" : "false") +
             ",\"findings\":" + findings + "],\"conflicts\":" + conflicts + "],\"gaps\":" + string_array(gaps) +
             ",\"failures\":" + string_array(v.failures) + ",\"sources\":" + sources + "]" +

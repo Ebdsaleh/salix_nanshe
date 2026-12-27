@@ -195,3 +195,36 @@ so "Compare SDL2 and SDL3" alone stays in chat; "Compare the latest SDL2 and SDL
   does not register this handler: a host must call `register_online_research`, or use the
   `nanshe-ext-online-research` process. NOT BUILT or run on Windows yet.
 - Live internet and trained-model answer quality are not verified.
+
+## Parts, coverage and source selection (M06)
+
+**Listed aspects.** "Compare A and B in x, y and z" (also "in terms of", "regarding", "across",
+"on", "for", ":") makes each listed aspect a subquestion, up to 5. Further aspects are reported
+as `not-checked` and are never searched. With three or more aspects the searches are aspect
+searches. Other question shapes are decomposed as before.
+
+**Selection** (deterministic): every query contributes its best candidate, then remaining places
+go to results whose title or snippet hints at parts not yet hinted at, then to the closer query
+match. Budgets: 6 sources, plus 2 in the single follow-up; quoted evidence at most 6600 bytes, shared between the quoted sources; the deadline soft limit as before. No reputation score.
+
+| reason | meaning |
+|---|---|
+| `cited` | quoted as evidence |
+| `duplicate-content` | same bytes or same final address as another source |
+| `duplicate-text` | every sentence already in another source |
+| `off-topic` | read, but names no subject or cue |
+| `no-subquestion-match` | read and on topic, but no passage was quoted |
+| `read-failed` | could not be read |
+| `time-limit` | chosen, but the time limit came before it was read |
+| `source-budget` | not read: the source budget was spent elsewhere, or a duplicate address |
+| `no-query-term` / `not-fetchable` | not eligible |
+
+**Coverage status** per part: `supported-by-source`, `conflicting`, `missing` (searched, nothing
+matched), `not-checked` (never searched), each `before` and `after` the follow-up. These are
+keyword associations. `supported-by-source` does not mean true.
+
+**Retrieval.** `detail ref=N view=coverage` returns `nanshe.research-detail/1` pages holding
+`coverage_summary`, `coverage` and `selection` records, with the same paging, expiry and caller
+binding. A `next_page` token from this view works only with `view=coverage`. The default records
+view is unchanged in record types, so existing readers need no change. The stored
+`nanshe.online-research/2` JSON gains `coverage` and `selection` arrays.

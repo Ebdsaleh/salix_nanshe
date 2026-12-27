@@ -145,7 +145,7 @@ bool register_online_research(Runner runner, const std::atomic<bool>* cancel, re
                 if (page != request.args.end()) {
                     if (request.args.count("cursor") || request.args.count("offset") || request.args.count("id"))
                         return reply(detail_refusal("invalid-request", typed.ref, typed.detail.text));
-                    if (!open_page_token(page->second, scope, typed.ref, typed.detail.cursor, typed.detail.offset))
+                    if (!open_page_token(page->second, typed.detail.coverage ? scope + "\ncoverage" : scope, typed.ref, typed.detail.cursor, typed.detail.offset))
                         return reply(detail_refusal("invalid-page", typed.ref, typed.detail.text));
                 }
                 typed.detail.scope = scope;
@@ -154,7 +154,7 @@ bool register_online_research(Runner runner, const std::atomic<bool>* cancel, re
                 bool records = false;
                 for (const char* key : {"cursor", "offset", "id", "max_bytes", "format", "page"}) records = records || request.args.count(key);
                 const auto view = request.args.find("view");
-                if (view != request.args.end()) records = view->second == "records";
+                if (view != request.args.end()) records = view->second == "records" || view->second == "coverage";
                 if (!records) {
                     const char* kept = stored.exit_code == 0 ? "ok" : (stored.exit_code == 2 ? "held" : "error");
                     return to_extension({stored.exit_code, stored.json, {}, {}}, kept, "stored result");

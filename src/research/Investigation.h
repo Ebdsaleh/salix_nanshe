@@ -18,7 +18,10 @@ struct Need {
     std::size_t required = 1;
     std::string follow_up;              // query to try if nothing covers it
 };
+inline constexpr std::size_t kMaxAspects = 5, kMaxSelectionRecords = 24, kMaxEvidenceBytes = 6600;
 struct Plan {
+    std::vector<std::string> aspects;   // listed aspects ("in rendering, input and audio"), as written
+    std::vector<std::string> over_limit;// listed beyond kMaxAspects: never searched for
     bool composite = false;
     std::vector<std::string> subjects;  // compared things, when the question compares
     std::vector<Need> needs;
@@ -31,7 +34,27 @@ struct Finding { std::string need; std::vector<Quote> quotes; };   // empty quot
 struct Claim { unsigned source = 0; std::string value, quote; };
 struct Conflict { std::string topic; std::vector<Claim> claims; };
 
+// Where one part of the question stands. Keyword association, never a finding of truth.
+// Status: supported-by-source, conflicting, missing (a search for it found nothing) or
+// not-checked (no search for it was issued).
+struct Coverage {
+    std::string need, before, after;    // before / after the follow-up pass
+    std::vector<unsigned> sources;      // citation numbers of the quotes
+    std::vector<std::string> subjects;  // compared things named in those quotes
+};
+// Why a candidate was or was not used. Features are observable; no reputation score.
+struct Selection {
+    std::string url, title;
+    bool selected = false;
+    std::string reason;                 // see README
+    unsigned source = 0, pass = 1;      // citation number if cited; retrieval pass
+    std::size_t query_terms = 0;        // title and snippet match of the query (weighted)
+    std::vector<std::string> aspects;   // parts it is cited for, else hinted by title/snippet
+};
 struct Investigation {
+    std::vector<Coverage> coverage;     // one per need, same order, then over-limit aspects
+    std::vector<Selection> selection;   // <= kMaxSelectionRecords, cited first
+    std::size_t candidates = 0, selection_omitted = 0, evidence_bytes = 0, follow_up_sources = 0;
     AutoStatus status = AutoStatus::SearchFailed;   // Extracts when there is usable evidence
     std::string explanation;
     Plan plan;
