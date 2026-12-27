@@ -55,4 +55,5 @@ Route plan(unsigned, const std::string &);
 bool uncertain(const std::string &);
 std::string dispatchRoute(const Turn &, Route, const std::string &, const std::atomic<bool> &);
 void registerResearch(Turn &);
+void describeExtensions(const std::string &);
 }

@@ -201,6 +201,14 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     endforeach()
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET nanshe-packet AND NANSHE_ENABLE_LLAMA)
+    if(CORE_ROUTE_FIXTURE)
+        add_test(NAME sdp1.resident.operator.tty COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/operator_pty.py" "$<TARGET_FILE:nanshe-packet>")
+        set_tests_properties(sdp1.resident.operator.tty PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+    endif()
+    add_test(NAME sdp1.resident.operator COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/operator_demo.py" "$<TARGET_FILE:nanshe-packet>")
+    set_tests_properties(sdp1.resident.operator PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
     add_test(NAME sdp1.resident.workflow COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/workflow_demo.py" "$<TARGET_FILE:nanshe-packet>")
     set_tests_properties(sdp1.resident.workflow PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)

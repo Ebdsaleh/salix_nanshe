@@ -11,6 +11,7 @@
 #include <extensions/ExtensionApi.h>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <sstream>
 #include <set>
 
@@ -133,6 +134,16 @@ bool workspaceRequest(ext::ExtensionRequest &req, Route route, const std::string
     }
     return true;
 }
+}
+void describeExtensions(const std::string &state) {
+#ifdef PACKET_NET
+    Turn probe;
+    registerResearch(probe);
+#endif
+    for (const auto &item : ext::list_extensions(state)) {
+        bool enabled = item.enabled && validState(state, item.id);
+        std::cout << item.id << ' ' << item.available << ' ' << enabled << '\n';
+    }
 }
 const char *routeName(Route route) {
     switch (route) {

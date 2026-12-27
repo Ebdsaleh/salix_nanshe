@@ -98,7 +98,14 @@ class Request(Client):
 
     def progress(self, data):
         if data[:1] == b"U":
-            self.owner.book.event(self.test.codec.decode(self.cid, data[1:], 256).decode("ascii"))
+            book = self.owner.book
+            row = self.test.codec.decode(self.cid, data[1:], 256).decode("ascii")
+            book.event(row)
+            client = getattr(self.owner, "client", None)
+            if client and client.watch and not book.lost and book.active["operations"]:
+                op = book.active["operations"][-1]
+                if row.split()[1] in (op["operation"], "result", "call"):
+                    client.send("progress", operation=op["operation"], step=op["id"], outcome=op["result"])
             return
         if data[:1] == b"R":
             state = self.test.codec.decode(self.cid, data[1:], 64).decode("ascii")

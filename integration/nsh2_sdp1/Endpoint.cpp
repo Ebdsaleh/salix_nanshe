@@ -463,6 +463,10 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
 } // namespace
 
 int launch(int argc, char **argv) {
+    if (argc == 3 && std::string(argv[1]) == "--resident-extensions") {
+        describeExtensions(argv[2]);
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--describe-contention") {
         std::puts(Reservation::contention().c_str());
         return 0;

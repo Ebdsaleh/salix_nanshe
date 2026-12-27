@@ -1,5 +1,7 @@
 # Private resident client v1
 
+For a human-operated session see [Interactive operator](Operator.md).
+
 Experimental developer integration for VCCC. Start one trusted bridge per
 conversation with private stdin/stdout pipes. Do not expose it on a network.
 The bridge launches and authenticates its own service, with no global PID or

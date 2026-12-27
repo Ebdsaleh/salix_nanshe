@@ -190,6 +190,7 @@ class Bridge:
         self.epoch = secrets.token_hex(16)
         self.active = self.ticket = self.cid = self.conn = None
         self.phase = "offline"
+        self.watch = False
         self.exit_error = False
         self.closing = False
         self.remaining = self.last = self.seq = 0
@@ -385,7 +386,7 @@ class Bridge:
         if msg.get("session") != self.epoch:
             return self.reject("session")
         op = msg.get("op")
-        required = {"diag": {"turn"}, "status": set(), "close": set(), "recover": set(),
+        required = {"observe": set(), "disconnect": set(), "diag": {"turn"}, "status": set(), "close": set(), "recover": set(),
                     "submit": {"request", "text"}, "cancel": {"request", "ticket"}}
         if op == "submit" and self.catalog and "selection" in msg:
             required["submit"].add("selection")
@@ -393,6 +394,32 @@ class Bridge:
             required["submit"].add("settings")
         if type(op) is not str or op not in required or set(msg) != required[op] | {"op", "session"}:
             return self.reject("schema")
+        if op == "disconnect":
+            if self.active or self.phase != "ready":
+                return self.reject("busy" if self.active else "offline")
+            return self.disconnect("operator", True)
+        if op == "observe":
+            if self.active or self.phase != "ready":
+                return self.reject("busy" if self.active else "offline")
+            state = self.args.store / "extensions"
+            if state.is_symlink():
+                return self.reject("unsafe_extension_state")
+            try:
+                raw = subprocess.run([self.args.endpoint, "--resident-extensions", state],
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, timeout=5, check=True).stdout
+                check(len(raw) <= 4096)
+                records = {}
+                for line in raw.decode("ascii").splitlines():
+                    name, available, enabled = line.split()
+                    check(name.isidentifier() and name not in records and
+                          available in ("0","1") and enabled in ("0","1"))
+                    records[name] = dict(available=available=="1", enabled=enabled=="1")
+            except (ValueError, OSError, subprocess.SubprocessError):
+                return self.reject("registry_unavailable")
+            self.watch = True
+            return self.send("extensions", records=records, store_id=hashlib.sha256(
+                os.fsencode(os.path.normcase(self.args.store.resolve()))).hexdigest())
         if op == "diag":
             key = msg["turn"]
             if type(key) is not int or not self.book or key not in self.book.turns:
@@ -472,6 +499,8 @@ class Bridge:
                 self.catalog.entries[mid]["reuses"] += 1
             elif not self.switch(mid):
                 return
+            if self.watch:
+                self.send("planned", operation=operation, role=selection["role"], model=mid)
             self.book.meta["plan"] = operation
             self.book.bind(self.catalog.entries[mid], selection["role"], self.catalog.generation,
                            "reuse" if reuse else "loaded", self.catalog.pool)
