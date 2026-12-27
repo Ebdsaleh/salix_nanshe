@@ -38,6 +38,8 @@ struct Evidence {
     std::vector<research::Selection> selection;
     std::size_t candidates = 0, selection_omitted = 0, evidence_bytes = 0, duplicates = 0;
     std::string follow_up_reason;
+    std::string form;                               // phrasing of the comparison
+    std::size_t fetched = 0, attempted_failed = 0, not_attempted = 0, claims_omitted = 0;
 };
 
 struct DetailQuery {

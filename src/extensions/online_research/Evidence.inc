@@ -147,6 +147,10 @@ std::vector<Record> coverage_records_of(const Evidence& e, const std::string& re
                        ",\"source_budget\":" + std::to_string(research::kMaxInitialSources) +
                        ",\"follow_up_source_budget\":" + std::to_string(research::kMaxFollowUpSources) +
                        ",\"follow_up_reason\":" + j(safe(e.follow_up_reason, 240)) +
+                       ",\"form\":" + j_or_null(e.form) + ",\"reads_fetched\":" + std::to_string(e.fetched) +
+                       ",\"reads_failed\":" + std::to_string(e.attempted_failed) +
+                       ",\"reads_not_attempted\":" + std::to_string(e.not_attempted) +
+                       ",\"claims_omitted\":" + std::to_string(e.claims_omitted) +
                        ",\"basis\":\"keyword association; supported-by-source is not verified as true\"",
                    "COVERAGE " + std::to_string(e.coverage.size()) + " parts, " + std::to_string(e.sources.size()) +
                        " of " + std::to_string(e.candidates) + " candidates cited; keyword association, not verification",
@@ -157,7 +161,7 @@ std::vector<Record> coverage_records_of(const Evidence& e, const std::string& re
         std::vector<std::string> named;
         for (const auto& s : c.subjects) named.push_back(safe(s, 40));
         out.push_back({"coverage", "v-" + short_hash(c.need),
-                       ",\"need\":" + j(safe(c.need, 120)) + ",\"before\":" + j(c.before) + ",\"after\":" + j(c.after) +
+                       ",\"need\":" + j(safe(c.need, 120)) + ",\"before\":" + j(c.before) + ",\"after\":" + j(c.after) + ",\"origin\":" + j(c.origin) +
                            ",\"n\":" + numbers(c.sources) + ",\"sources\":" + ids + "],\"subjects_quoted\":" + list(named),
                        "PART " + safe(c.need, 80) + ": " + c.before + " -> " + c.after + " " + numbers(c.sources), {}});
     }
@@ -170,7 +174,7 @@ std::vector<Record> coverage_records_of(const Evidence& e, const std::string& re
                            ",\"url\":" + j_or_null(url) + ",\"title\":" + j_or_null(safe(s.title, 120)) +
                            ",\"n\":" + (s.source ? std::to_string(s.source) : std::string("null")) +
                            ",\"source\":" + j_or_null(s.source ? id_of(s.source) : std::string()) +
-                           ",\"pass\":" + std::to_string(s.pass) + ",\"query_terms\":" + std::to_string(s.query_terms) +
+                           ",\"pass\":" + std::to_string(s.pass) + ",\"fetch\":" + j(s.fetch) + ",\"query_terms\":" + std::to_string(s.query_terms) +
                            ",\"aspects\":" + list(aspects) + ",\"aspects_basis\":\"" +
                            (s.source ? "cited-passage" : "title-or-snippet-hint") + "\"",
                        std::string(s.selected ? "SELECTED " : "EXCLUDED ") + s.reason + " " + url, {}});

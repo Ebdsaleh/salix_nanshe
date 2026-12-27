@@ -118,6 +118,15 @@ def main(binary):
     used = {x["url"].rsplit("/", 1)[1]: x["reason"] for x in r["selection"]}
     assert used["SDL3_rendering_mirror"] == "duplicate-text" and used["Bread"] == "off-topic"
     assert "source-budget" in used.values()
+    listed = "rendering, input handling, API compatibility and migration requirements"
+    expected = {c["need"]: c["after"] for c in r["coverage"]}
+    for phrasing in (f"SDL2 vs SDL3: {listed}", f"How do SDL2 and SDL3 differ in {listed}?",
+                     f"What are the differences in {listed} between SDL2 and SDL3?"):
+        r, _ = step("composite: another phrasing, same parts", research, phrasing)
+        assert {c["need"]: c["after"] for c in r["coverage"]} == expected
+    r, _ = step("composite: pros and cons implies its own aspects", research, "Pros and cons of SDL2 and SDL3")
+    moved = {c["need"]: (c["origin"], c["after"]) for c in r["coverage"]}
+    assert moved["advantages"] == ("implicit", "supported-by-source") and moved["drawbacks"] == ("implicit", "missing")
     r, _ = step("composite: nothing found", research, "Compare ZorpLib and FlubLib licensing.")
     assert not r["ok"] and r["sources"] == []
     if sys.platform != "win32":

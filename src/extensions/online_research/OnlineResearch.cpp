@@ -188,8 +188,8 @@ std::string compact_text(const std::string& question, const std::vector<research
     for (std::size_t i = 0; i < kept.size(); ++i) {
         const auto& s = *kept[i];
         const std::size_t share = room / (kept.size() - i);
-        const std::string passage = research::utf8_prefix(
-            inert_text(research::sanitize_for_model(research::evidence_passage(s.passage, question, share))), share);
+        const std::string passage = research::utf8_prefix(research::without_citation_marks(
+            inert_text(research::sanitize_for_model(research::evidence_passage(s.passage, question, share)))), share);
         if (passage.empty()) continue;
         room -= passage.size();
         excerpts += "[" + std::to_string(s.number) + "] " + passage + "\n";
@@ -271,6 +271,69 @@ std::shared_ptr<Evidence> evidence_base(const Request& request, AutoStatus statu
     if (status == AutoStatus::Offline) e->state = "refused-offline";
     return e;
 }
+// The resident client renders the default records, and the coverage parts beside them, into at
+// most 12000 bytes. Drop quotations
+// (never a disputed one, and first those whose parts keep another) rather than overflow it.
+constexpr std::size_t kConsumerBytes = 11300;
+std::size_t rendered_estimate(const Evidence& e) {
+    std::size_t n = 500;
+    for (const auto& s : e.sources) n += 300 + s.url.size() + std::min<std::size_t>(s.title.size(), 120);
+    for (const auto& c : e.claims) {
+        n += 200 + c.text.size();
+        for (const auto& need : c.needs) n += need.size() + 3;
+    }
+    for (const auto& c : e.conflicts) n += 120 + c.topic.size() + 70 * c.claims.size();
+    for (const auto& u : e.unknowns) n += 100 + u.size();
+    for (const auto& c : e.coverage) {
+        n += 190 + c.need.size() + 27 * c.sources.size();
+        for (const auto& subject : c.subjects) n += subject.size() + 3;
+    }
+    for (std::size_t i = 0; i < e.failures.size() && i < 8; ++i) n += 80 + std::min<std::size_t>(e.failures[i].size(), 200);
+    return n;
+}
+void bound_claims(Evidence& e) {
+    auto disputed = [&](const EvidenceClaim& claim) {
+        for (const auto& c : e.conflicts)
+            for (const auto& k : c.claims) if (k.source == claim.source && k.quote == claim.text) return true;
+        return false;
+    };
+    for (const bool keep_one_each : {true, false}) {
+        for (std::size_t i = e.claims.size(); i-- > 0 && rendered_estimate(e) > kConsumerBytes;) {
+            if (disputed(e.claims[i])) continue;
+            bool covered = true;
+            for (const auto& need : e.claims[i].needs) {
+                bool other = false;
+                for (std::size_t k = 0; k < e.claims.size(); ++k)
+                    other = other || (k != i && std::find(e.claims[k].needs.begin(), e.claims[k].needs.end(), need) != e.claims[k].needs.end());
+                covered = covered && other;
+            }
+            if (keep_one_each && !covered) continue;
+            e.claims.erase(e.claims.begin() + static_cast<std::ptrdiff_t>(i));
+            ++e.claims_omitted;
+        }
+    }
+    // Still too big: a disagreement keeps two differing sides, never fewer. The other sides and
+    // their quotations go together, so no side is left without its quotation.
+    for (std::size_t c = e.conflicts.size(); c-- > 0 && rendered_estimate(e) > kConsumerBytes;) {
+        auto& sides = e.conflicts[c].claims;
+        std::size_t other = 1;
+        while (other < sides.size() && sides[other].value == sides[0].value) ++other;
+        if (sides.size() <= 2 || other == sides.size()) continue;
+        const std::vector<research::Claim> kept{sides[0], sides[other]};
+        std::vector<research::Claim> dropped;
+        for (std::size_t k = 1; k < sides.size(); ++k) if (k != other) dropped.push_back(sides[k]);
+        sides = kept;
+        for (const auto& d : dropped) {
+            for (std::size_t i = e.claims.size(); i-- > 0;) {
+                if (e.claims[i].source != d.source || e.claims[i].text != d.quote || disputed(e.claims[i]) ||
+                    !e.claims[i].needs.empty())                 // still evidence for a part
+                    continue;
+                e.claims.erase(e.claims.begin() + static_cast<std::ptrdiff_t>(i));
+                ++e.claims_omitted;
+            }
+        }
+    }
+}
 // What is missing or cut, stated once the sources are in place.
 void note_completeness(Evidence& e, bool time_limited) {
     auto note = [&](bool when, const char* reason) { if (when) e.incomplete.push_back(reason); };
@@ -319,7 +382,16 @@ std::shared_ptr<const Evidence> evidence_of(const Request& request, const resear
     e->evidence_bytes = v.evidence_bytes;
     e->duplicates = v.duplicates;
     e->follow_up_reason = v.follow_up_reason;
+    e->form = v.plan.form;
+    e->fetched = v.fetched;
+    e->attempted_failed = v.attempted_failed;
+    e->not_attempted = v.not_attempted;
+    bound_claims(*e);
     note_completeness(*e, v.time_limited);
+    if (e->claims_omitted) {
+        e->incomplete.push_back("claim-budget");
+        if (e->state == "ok") e->state = "partial";
+    }
     if (!v.plan.over_limit.empty()) {
         e->incomplete.push_back("aspect-limit");
         if (e->state == "ok") e->state = "partial";
@@ -330,14 +402,14 @@ std::string coverage_json(const research::Investigation& v) {
     std::string out = "[";
     for (const auto& c : v.coverage)
         out += std::string(out.size() > 1 ? "," : "") + "{\"need\":" + json_string(c.need) + ",\"before\":" + json_string(c.before) +
-               ",\"after\":" + json_string(c.after) + ",\"sources\":" + number_array(c.sources) + "}";
+               ",\"after\":" + json_string(c.after) + ",\"origin\":" + json_string(c.origin) + ",\"sources\":" + number_array(c.sources) + "}";
     return out + "]";
 }
 std::string selection_json(const research::Investigation& v) {
     std::string out = "[";
     for (const auto& s : v.selection)
         out += std::string(out.size() > 1 ? "," : "") + "{\"url\":" + json_string(s.url) + ",\"reason\":" + json_string(s.reason) +
-               ",\"source\":" + std::to_string(s.source) + ",\"pass\":" + std::to_string(s.pass) + "}";
+               ",\"source\":" + std::to_string(s.source) + ",\"pass\":" + std::to_string(s.pass) + ",\"fetch\":" + json_string(s.fetch) + "}";
     return out + "]";
 }
 Response investigate(const Request& request, research::ResearchSession& session, const std::atomic<bool>& cancelled,

@@ -2,7 +2,9 @@
 // bounds, offline and cancellation, over SYNTHETIC pages (OnlineResearchFixtureRunner.h).
 #include "OnlineResearchFixtureRunner.h"
 #include <research/Json.h>
+#include <cli/LiveReadingPort.h>
 #include <iostream>
+#include <thread>
 using namespace nanshe;
 namespace ext = nanshe::online_research_extension;
 
@@ -67,6 +69,75 @@ int main() {
     check(has(r.json, "refused-sensitive") && !has(r.json, "hunter2"), "credential never sent or echoed");
     r = run(compare, true, false, ext::Mode::Single);
     check(has(r.json, "\"payload\":\"nanshe.online-research/1\""), "single mode keeps the M02 shape");
+
+    // M07 phrasings, and things that only look like comparisons.
+    auto parts = [](const std::string& q) {
+        const auto p = research::plan_investigation(q);
+        std::string out;
+        for (const auto& s : p.subjects) out += s + "/";
+        for (const auto& n : p.needs) if (n.about.empty()) out += n.label + ";";
+        return out;
+    };
+    check(parts("SDL2 vs. SDL3 for input handling") == "SDL2/SDL3/input handling;", "versus with abbreviation and one aspect");
+    check(parts("How does SDL2 compare to SDL3 in terms of performance and licensing?") == "SDL2/SDL3/performance;licensing;", "how compare");
+    check(parts("How does SDL3 differ from SDL2?") == "SDL3/SDL2/differences;", "differ from");
+    check(parts("Compare the performance and licensing of SDL2 and SDL3") == "SDL2/SDL3/performance;licensing;", "aspects before things");
+    check(parts("Compare rendering, audio and input between SDL2 and SDL3") == "SDL2/SDL3/rendering;audio;input;", "between");
+    check(parts("Advantages and disadvantages of SDL2 or SDL3") == "SDL2/SDL3/advantages;drawbacks;", "pros and cons");
+    check(parts("Can you compare and contrast Vulkan and OpenGL?") == "Vulkan/OpenGL/differences;", "compare and contrast");
+    for (const char* q : {"How do I compare two strings in C++?", "How do I install SDL2 and SDL3 side by side?",
+                          "What happened between 2020 and 2024?", "How does it differ from the old one?"})
+        check(research::plan_investigation(q).subjects.empty(), "not a comparison of two things");
+    check(research::without_citation_marks("a [12] b[3] [x] [") == "a (12) b(3) [x] [", "citation marks neutralised");
+    {   // Time runs out after the first batch is read: unread parts are not reported as missing.
+        ext::Request request;
+        const auto slow = [&](std::chrono::milliseconds budget, std::chrono::milliseconds pause) {
+            research_test::World world;
+            world.dns["en.wikipedia.org"] = {"185.15.59.224"};
+            const std::string q = "Compare SDL2 and SDL3 in rendering, input handling, API compatibility and migration requirements.";
+            research_test::serveCoverage(world, q);
+            salix::datapacket::SteadyClock clock;
+            auto keys = net::make_session_attestation(clock);
+            salix::datapacket::NonceLedger ledger(clock, salix::datapacket::ReplayPolicy{});
+            net::OnlineGate gate;
+            net::LiveReadingFetcher fetcher(gate, *keys.signer, clock);
+            fetcher.set_factories_for_test(
+                [&](const std::atomic<bool>&) { return std::make_unique<research_test::ScriptedResolver>(world); },
+                [&](const salix::datapacket::IMonotonicClock&, const std::atomic<bool>&, const net::TransportSettings&) {
+                    return std::make_unique<research_test::ScriptedTransport>(world);
+                });
+            cli::LiveReadingPort port(gate, fetcher);
+            research::ResearchSession session(port, *keys.verifier, ledger);
+            session.set_provider(research::make_wikipedia_provider("en"));
+            gate.enable();
+            std::atomic<bool> stop{false};
+            bool paused = false;
+            const auto progress = [&](const std::string& note) {
+                if (!paused && note.rfind("reading", 0) == 0) { paused = true; std::this_thread::sleep_for(pause); }
+            };
+            return research::run_investigation(session, q, true, stop, progress, std::chrono::steady_clock::now() + budget);
+        };
+        const auto late = slow(std::chrono::milliseconds(2000), std::chrono::milliseconds(2100));
+        check(late.time_limited && late.fetched >= 1 && late.fetched <= 3 && late.not_attempted >= 1, "time limit recorded");
+        bool unread = false, orphan = false;
+        for (const auto& row : late.coverage) {
+            unread = unread || row.after == "not-checked";
+            for (const unsigned n : row.sources) {
+                bool found = false;
+                for (const auto& src : late.sources) found = found || src.number == n;
+                orphan = orphan || !found;
+            }
+        }
+        if (!(unread && !orphan)) {
+            for (const auto& row : late.coverage) std::cerr << row.need << "=" << row.after << " ";
+            std::cerr << "\n";
+            for (const auto& c : late.selection) std::cerr << c.reason << "/" << c.fetch << " " << c.title << " | " << (c.aspects.empty() ? "" : c.aspects[0]) << "\n";
+        }
+        check(unread && !orphan, "unread parts are not-checked and nothing cites an absent source");
+        const auto none = slow(std::chrono::milliseconds(-1), std::chrono::milliseconds(0));
+        check(none.time_limited && none.queries.empty() && none.sources.empty(), "no time, no search");
+        for (const auto& row : none.coverage) check(row.after == "not-checked", "nothing searched is not-checked");
+    }
 
     if (ok) std::cout << "PASS multi-source investigation\n";
     return ok ? 0 : 1;

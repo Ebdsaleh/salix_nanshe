@@ -74,41 +74,11 @@ bool subject_word(const std::string& w) {
     static const std::set<std::string> no = {
         "compare", "comparing", "comparison", "between", "the", "a", "an", "of", "and", "with", "to", "vs", "versus",
         "please", "nanshe", "latest", "current", "newest", "their", "its", "what", "which", "is", "are", "difference",
-        "differences", "explain", "identify", "describe", "how", "do", "does", "should", "i", "use", "or", "can", "you"};
+        "differences", "explain", "identify", "describe", "how", "do", "does", "should", "i", "use", "or", "can", "you",
+        "contrast", "differ", "differs", "compares", "compared", "from", "against", "than", "pros", "cons", "advantages",
+        "disadvantages", "tradeoffs", "trade-offs", "in", "for", "on", "between", "it", "they", "them", "one", "two",
+        "my", "me", "we", "would", "could", "will", "also", "both", "some", "any"};
     return !no.count(lower(w));
-}
-std::vector<std::string> compared(const std::string& question) {
-    const auto t = tokens(question);
-    for (std::size_t i = 0; i < t.size(); ++i) {
-        const std::string w = lower(t[i]);
-        const bool lead = w == "compare" || w == "between" || ((w == "difference" || w == "differences") && false);
-        const bool versus = w == "vs" || w == "versus";
-        std::size_t a_end = 0, b_begin = 0;
-        std::string a, b;
-        if (versus && i > 0 && i + 1 < t.size()) { a_end = i; b_begin = i + 1; }
-        else if (lead) {
-            for (std::size_t k = i + 2; k < t.size() && k < i + 6; ++k) {
-                const std::string c = lower(t[k]);
-                if (c == "and" || c == "with" || c == "to" || c == "vs" || c == "versus") { a_end = k; b_begin = k + 1; break; }
-            }
-        }
-        if (!a_end || b_begin >= t.size()) continue;
-        for (std::size_t k = a_end; k-- > 0 && a_end - k <= 2;) {
-            if (!subject_word(t[k])) break;
-            a = a.empty() ? t[k] : t[k] + " " + a;
-        }
-        std::size_t k = b_begin;
-        while (k < t.size() && !subject_word(t[k])) ++k;
-        if (k < t.size()) {
-            b = t[k];
-            // "Visual Studio and Visual Code": keep a second capitalised or numeric word.
-            if (a.find(' ') != std::string::npos && k + 1 < t.size() && subject_word(t[k + 1]) &&
-                ((t[k + 1][0] >= 'A' && t[k + 1][0] <= 'Z') || digit(t[k + 1][0])))
-                b += " " + t[k + 1];
-        }
-        if (!a.empty() && !b.empty() && lower(a) != lower(b)) return {a, b};
-    }
-    return {};
 }
 std::vector<std::string> parts(const std::string& question) {
     static const char* const breaks[] = {"?", ";", ", and ", ", then ", " and also ", ". Also ", ". Then "};
@@ -162,43 +132,198 @@ bool any_of(const std::string& text, std::initializer_list<const char*> list) {
     for (const char* p : list) if (mentions(text, p)) return true;
     return false;
 }
-struct Page { Citation cite; std::string title, requested; std::vector<std::string> lines; };
-
-// The aspect list after the compared things: "... in rendering, input handling and audio".
-std::vector<std::string> listed_aspects(const std::string& question, const std::string& second) {
-    const std::string l = lower(question);
-    const auto at = l.find(lower(second));
-    if (at == std::string::npos) return {};
-    std::size_t from = at + second.size();
-    bool opened = false;
-    for (const char* lead : {" in terms of ", " in ", " regarding ", " across ", " on ", " for ", ": "}) {
-        if (l.compare(from, std::string(lead).size(), lead) != 0) continue;
-        from += std::string(lead).size();
-        opened = true;
-        break;
+bool known_aspect(const std::string& phrase) {
+    static const char* const stems[] = {"render", "input", "api", "compatib", "migrat", "audio", "perform", "licen", "platform"};
+    const std::string l = lower(phrase);
+    for (const char* s : stems) if (mentions(l, s) || l.rfind(s, 0) == 0) return true;
+    return false;
+}
+// Words of one sentence, with "," and ":" kept as words of their own.
+std::vector<std::vector<std::string>> clauses(const std::string& question) {
+    std::vector<std::vector<std::string>> out(1);
+    std::size_t from = 0;
+    auto flush = [&](std::size_t to) {
+        for (auto& w : tokens(question.substr(from, to - from))) out.back().push_back(w);
+    };
+    for (std::size_t i = 0; i < question.size(); ++i) {
+        const char c = question[i];
+        const bool space_after = i + 1 >= question.size() || question[i + 1] == ' ' || question[i + 1] == '\n';
+        const bool stop = c == '?' || c == '!' || c == ';' || c == '\n' || (c == '.' && space_after);
+        if (!stop && c != ',' && c != ':') continue;
+        // "vs. SDL3" is one sentence.
+        const bool abbreviation = c == '.' && i >= 2 && lower(question.substr(i - 2, 2)) == "vs";
+        flush(i);
+        from = i + 1;
+        if (abbreviation) continue;
+        if (stop) out.emplace_back();
+        else out.back().push_back(std::string(1, c));
     }
-    if (!opened) return {};
-    std::size_t end = question.find_first_of(".?!;", from);
-    std::string rest = question.substr(from, end == std::string::npos ? std::string::npos : end - from);
-    for (const char* sep : {" as well as ", ", and ", " and "})
-        for (std::size_t p = rest.find(sep); p != std::string::npos; p = rest.find(sep)) rest.replace(p, std::string(sep).size(), ",");
-    static const std::set<std::string> not_aspect = {"explain", "identify", "describe", "which", "what", "how", "tell", "list",
-                                                     "give", "show", "summarise", "summarize", "whether", "if"};
-    std::vector<std::string> out;
-    for (std::size_t p = 0; p <= rest.size();) {
-        auto comma = rest.find(',', p);
-        if (comma == std::string::npos) comma = rest.size();
-        auto words = tokens(rest.substr(p, comma - p));
-        p = comma + 1;
-        while (!words.empty() && (lower(words.front()) == "the" || lower(words.front()) == "their" || lower(words.front()) == "its"))
-            words.erase(words.begin());
-        if (words.empty()) continue;
-        if (words.size() > 4 || not_aspect.count(lower(words.front()))) return {};   // a sentence, not a list
+    flush(question.size());
+    return out;
+}
+bool punct(const std::string& w) { return w == "," || w == ":"; }
+struct Comparison {
+    std::vector<std::string> subjects, aspects;
+    std::string form;
+    bool pros_cons = false;
+};
+// Splits words[from, to) at commas, "and", "or" and "as well as" into short noun phrases.
+std::vector<std::string> aspect_list(const std::vector<std::string>& w, std::size_t from, std::size_t to) {
+    static const std::set<std::string> verb = {"explain", "identify", "describe", "which", "what", "how", "tell", "list",
+                                               "give", "show", "summarise", "summarize", "whether", "if", "then", "please",
+                                               "compare", "decide", "recommend"};
+    static const std::set<std::string> article = {"the", "their", "its", "a", "an"};
+    std::vector<std::string> out, words;
+    bool open = true;
+    auto close = [&]() {
+        while (!words.empty() && article.count(lower(words.front()))) words.erase(words.begin());
+        if (words.empty()) return;
+        if (words.size() > 4 || verb.count(lower(words.front()))) { open = false; words.clear(); return; }   // a sentence, not a list
         const std::string phrase = utf8_prefix(join(words), 60);
         if (std::find(out.begin(), out.end(), phrase) == out.end() && out.size() < 12) out.push_back(phrase);
+        words.clear();
+    };
+    for (std::size_t i = from; i < to && i < w.size() && open; ++i) {
+        const std::string l = lower(w[i]);
+        if (l == "as" && i + 2 < to && lower(w[i + 1]) == "well" && lower(w[i + 2]) == "as") { close(); i += 2; }
+        else if (l == "and" || l == "or" || punct(w[i])) close();
+        else words.push_back(w[i]);
     }
-    return out.size() >= 2 ? out : std::vector<std::string>{};
+    if (open) close();
+    return out;
 }
+bool is_seq(const std::vector<std::string>& l, std::size_t at, std::initializer_list<const char*> seq) {
+    for (const char* s : seq) { if (at >= l.size() || l[at] != s) return false; ++at; }
+    return true;
+}
+Comparison comparison_in(const std::vector<std::string>& w) {
+    Comparison out;
+    std::vector<std::string> l;
+    for (const auto& x : w) l.push_back(lower(x));
+    const std::size_t n = w.size();
+    for (std::size_t i = 0; i < n; ++i)
+        if (is_seq(l, i, {"pros", "and", "cons"}) || is_seq(l, i, {"advantages", "and", "disadvantages"}) ||
+            l[i] == "tradeoffs" || l[i] == "trade-offs")
+            out.pros_cons = true;
+    auto is = [&](std::size_t i, std::initializer_list<const char*> list) {
+        if (i < n) for (const char* s : list) if (l[i] == s) return true;
+        return false;
+    };
+    // The one or two words left of `end` and right of `begin` name the two things.
+    std::size_t b_end = 0;
+    auto take = [&](std::size_t a_end, std::size_t b_begin) {
+        std::string a, b;
+        for (std::size_t k = a_end; k-- > 0 && a_end - k <= 2;) {
+            if (punct(w[k]) || !subject_word(w[k])) break;
+            a = a.empty() ? w[k] : w[k] + " " + a;
+        }
+        std::size_t k = b_begin;
+        while (k < n && !punct(w[k]) && !subject_word(w[k]) && k < b_begin + 3) ++k;
+        if (k < n && !punct(w[k]) && subject_word(w[k])) {
+            b = w[k++];
+            if (a.find(' ') != std::string::npos && k < n && !punct(w[k]) && subject_word(w[k]) &&
+                ((w[k][0] >= 'A' && w[k][0] <= 'Z') || digit(w[k][0])))
+                b += " " + w[k++];
+        }
+        auto number = [](const std::string& s) { return s.find_first_not_of("0123456789") == std::string::npos; };
+        if (a.empty() || b.empty() || lower(a) == lower(b) || (number(a) && number(b))) return false;
+        out.subjects = {a, b};
+        b_end = k;
+        return true;
+    };
+    // First connector within a few words after `from`.
+    auto connector = [&](std::size_t from, std::initializer_list<const char*> list) {
+        for (std::size_t k = from + 1; k < n && k < from + 6 && !punct(w[k]); ++k) if (is(k, list)) return k;
+        return std::size_t{0};
+    };
+    // Aspects listed before the two things: "differences in x, y and z between A and B".
+    auto leading = [&](std::size_t marker) {
+        for (std::size_t i = 0; i < marker; ++i) {
+            std::size_t from = 0;
+            if (is(i, {"compare", "comparing"})) from = i + 1;
+            else if (is(i, {"differences", "difference", "comparison"}) && is(i + 1, {"in", "of"})) from = i + 2;
+            if (!from || from >= marker) continue;
+            auto list = aspect_list(w, from, marker);
+            if (list.size() >= 2 && !out.pros_cons) return list;
+        }
+        return std::vector<std::string>{};
+    };
+    std::size_t marker = 0;
+    for (std::size_t i = 1; i < n && out.subjects.empty(); ++i)
+        if (is(i, {"vs", "vs.", "versus"}) && take(i, i + 1)) out.form = "versus";
+    for (std::size_t i = 0; i < n && out.subjects.empty(); ++i)
+        if (l[i] == "between") {
+            const std::size_t k = connector(i, {"and", "or"});
+            if (k && take(k, k + 1)) { out.form = "between"; marker = i; }
+        }
+    for (std::size_t i = 2; i < n && out.subjects.empty(); ++i) {
+        if (!is(i, {"differ", "differs", "compare", "compares"})) continue;
+        bool how = false;
+        for (std::size_t k = 0; k < i; ++k) how = how || l[k] == "how";
+        if (!how) continue;
+        if (is(i + 1, {"from", "to", "with", "against"}) && take(i, i + 2)) out.form = "how-differ";
+        else {
+            for (std::size_t k = i; k-- > 1 && i - k <= 4;)
+                if (is(k, {"and", "or"}) && take(k, k + 1) && b_end == i) { out.form = "how-differ"; ++b_end; break; }
+            if (out.form.empty()) out.subjects.clear();
+        }
+    }
+    for (std::size_t i = 1; i + 1 < n && out.subjects.empty(); ++i)
+        if (l[i] == "compared" && is(i + 1, {"to", "with", "against"}) && take(i, i + 2)) out.form = "compared-to";
+    for (std::size_t i = 0; i < n && out.subjects.empty(); ++i) {
+        if (!(is_seq(l, i, {"pros", "and", "cons"}) || is_seq(l, i, {"advantages", "and", "disadvantages"}) ||
+              l[i] == "tradeoffs" || l[i] == "trade-offs"))
+            continue;
+        const std::size_t after = i + (l[i] == "pros" || l[i] == "advantages" ? 3 : 1);
+        if (!is(after, {"of", "for"})) continue;
+        const std::size_t k = connector(after, {"and", "or"});
+        if (k && take(k, k + 1)) out.form = "pros-cons";
+    }
+    for (std::size_t i = 0; i < n && out.subjects.empty(); ++i) {
+        if (!is(i, {"compare", "comparing", "comparison"})) continue;
+        const std::size_t start = is_seq(l, i + 1, {"and", "contrast"}) ? i + 2 : i;
+        // "compare the performance and licensing of A and B": the things follow "of".
+        for (std::size_t k = start + 2; k < n && k < start + 14 && out.subjects.empty(); ++k)
+            if (l[k] == "of" && !leading(k).empty()) {
+                const std::size_t j = connector(k, {"and", "with"});
+                if (j && take(j, j + 1)) { out.form = "compare"; marker = k; }
+            }
+        if (!out.subjects.empty()) break;
+        for (std::size_t k = start + 2; k < n && k < start + 6; ++k)
+            if (is(k, {"and", "with", "to", "against"})) {
+                if (take(k, k + 1)) out.form = "compare";
+                break;
+            }
+    }
+    if (out.subjects.empty()) return out;
+
+    // Aspects listed after the two things.
+    std::size_t at = b_end;
+    while (is(at, {"differ", "differs", "compare", "compares"})) ++at;
+    bool named = false, opened = true;
+    std::size_t skip = 0;
+    if (is_seq(l, at, {"in", "terms", "of"})) { skip = 3; named = true; }
+    else if (is_seq(l, at, {"with", "respect", "to"})) { skip = 3; named = true; }
+    else if (is_seq(l, at, {"when", "it", "comes", "to"})) { skip = 4; named = true; }
+    else if (is(at, {"regarding", "concerning"})) { skip = 1; named = true; }
+    else if (is(at, {"in", "across", "on", "for", ":"})) skip = 1;
+    else opened = false;
+    if (opened) {
+        auto list = aspect_list(w, at + skip, n);
+        if (list.size() >= 2 || (list.size() == 1 && (named || known_aspect(list[0])))) out.aspects = list;
+    }
+    if (out.aspects.empty() && marker) out.aspects = leading(marker);
+    return out;
+}
+Comparison parse_comparison(const std::string& question) {
+    for (const auto& clause : clauses(question)) {
+        Comparison c = comparison_in(clause);
+        if (!c.subjects.empty()) return c;
+    }
+    return {};
+}
+struct Page { Citation cite; std::string title, requested; std::vector<std::string> lines; };
+
 std::vector<std::string> aspect_cues(const std::string& phrase) {
     static const std::pair<const char*, std::vector<const char*>> known[] = {
         {"render", {"render", "draw", "drawing", "graphics", "gpu"}},
@@ -334,10 +459,21 @@ std::string url_key(const std::string& url) {
 }
 } // namespace
 
+std::string without_citation_marks(const std::string& text) {
+    std::string out(text);
+    for (std::size_t open = out.find('['); open != std::string::npos; open = out.find('[', open + 1)) {
+        std::size_t k = open + 1;
+        while (k < out.size() && digit(out[k])) ++k;
+        if (k > open + 1 && k < out.size() && out[k] == ']') { out[open] = '('; out[k] = ')'; }
+    }
+    return out;
+}
 Plan plan_investigation(const std::string& question) {
     Plan plan;
     if (question.size() > 1024 || !https_urls(question).empty()) return plan;
-    plan.subjects = compared(question);
+    const Comparison comparison = parse_comparison(question);
+    plan.subjects = comparison.subjects;
+    plan.form = comparison.form;
     const std::string l = lower(question);
     if (!plan.subjects.empty()) {
         plan.composite = true;
@@ -346,7 +482,7 @@ Plan plan_investigation(const std::string& question) {
             add_query(plan.queries, s, kMaxInitialQueries);
             plan.needs.push_back({"about " + s, s, {lower(s)}, 0, s + " documentation"});
         }
-        auto listed = listed_aspects(question, b);
+        auto listed = comparison.aspects;
         if (!listed.empty()) {
             if (listed.size() > kMaxAspects) {
                 plan.over_limit.assign(listed.begin() + static_cast<std::ptrdiff_t>(kMaxAspects), listed.end());
@@ -361,9 +497,20 @@ Plan plan_investigation(const std::string& question) {
             }
             return plan;
         }
+        if (comparison.pros_cons) {
+            plan.implicit_aspects = true;
+            plan.needs.push_back({"advantages", "", {"advantage", "benefit", "faster", "easier", "simpler", "supports", "better", "improved"},
+                                  1, b + " advantages"});
+            add_query(plan.queries, a + " " + b + " advantages", kMaxInitialQueries);
+            plan.needs.push_back({"drawbacks", "", {"drawback", "disadvantage", "limitation", "slower", "harder", "lacks", "deprecated", "worse"},
+                                  1, b + " limitations"});
+            add_query(plan.queries, a + " " + b + " limitations", kMaxInitialQueries);
+            return plan;
+        }
         const bool api = mentions(l, "api");
         const bool migrate = any_of(l, {"affect", "migrat", "port", "upgrade", "upgrading", "existing", "breaking", "switch"});
         auto aspect = [&](const std::string& label, std::vector<std::string> cues, const std::string& query, const std::string& retry) {
+            plan.implicit_aspects = true;
             plan.needs.push_back({label, "", std::move(cues), 1, retry});
             add_query(plan.queries, query, kMaxInitialQueries);
         };
@@ -512,7 +659,8 @@ Investigation run_investigation(ResearchSession& session, const std::string& que
                                                cancelled);
             out.failures.insert(out.failures.end(), r.failures.begin(), r.failures.end());
             if (cancelled.load()) return false;
-            for (std::size_t k = from; k < to; ++k) decide(urls[k], "read-failed", false);   // until seen below
+            for (std::size_t k = from; k < to; ++k)                                          // until seen below
+                if (Selection* c = decide(urls[k], "read-failed", false)) c->fetch = "attempted";
             for (const unsigned n : r.added) {
                 for (const auto& s : session.sources()) {
                     if (s.number != n) continue;
@@ -520,6 +668,7 @@ Investigation run_investigation(ResearchSession& session, const std::string& que
                     std::string requested = s.final_url;
                     for (std::size_t k = from; k < to; ++k)
                         if (url_key(urls[k]) == url_key(s.final_url) || url_key(urls[k]) == url_key(s.requested_url)) requested = urls[k];
+                    for (auto& c : seen) if (url_key(c.url) == url_key(requested)) c.fetch = "fetched";
                     // Same bytes, or two addresses that redirected to one page: one source.
                     if (!seen_content.insert(s.digest_hex).second ||
                         std::any_of(pages.begin(), pages.end(), [&](const Page& p) { return url_key(p.cite.url) == url_key(s.final_url); })) {
@@ -533,7 +682,7 @@ Investigation run_investigation(ResearchSession& session, const std::string& que
                     bool relevant = false;
                     for (const auto& t : topics) relevant = relevant || names_subject(all, t);
                     if (!relevant) { decide(requested, "off-topic", false); continue; }
-                    p.lines = sentences(clean);
+                    p.lines = sentences(without_citation_marks(clean));
                     // A copy with different markup adds no statement of its own.
                     if (p.lines.size() >= 2 && std::any_of(pages.begin(), pages.end(), [&](const Page& other) {
                             return std::all_of(p.lines.begin(), p.lines.end(), [&](const std::string& line) {
@@ -603,11 +752,23 @@ Investigation run_investigation(ResearchSession& session, const std::string& que
         }
     }
 
+    const bool nothing_read = std::none_of(seen.begin(), seen.end(), [](const Selection& c) { return c.fetch == "fetched"; });
+    auto cut_short = [&](const Need& need) {
+        if (!out.time_limited) return false;
+        if (nothing_read) return true;
+        return std::any_of(seen.begin(), seen.end(), [&](const Selection& c) {
+            if (c.reason != "time-limit") return false;
+            if (!need.about.empty()) return names_subject(lower(c.title), need.about);
+            return std::find(c.aspects.begin(), c.aspects.end(), need.label) != c.aspects.end();
+        });
+    };
     std::vector<std::string> asked = out.queries;
     asked.insert(asked.end(), out.follow_up_queries.begin(), out.follow_up_queries.end());
     for (std::size_t i = 0; i < out.findings.size(); ++i) {
         auto& row = out.coverage[i];
         row.after = status_of(out.findings[i], out.plan.needs[i], out.conflicts, asked, out.plan);
+        if (row.after == "missing" && cut_short(out.plan.needs[i])) row.after = "not-checked";
+        row.origin = !out.plan.needs[i].about.empty() ? "subject" : (out.plan.implicit_aspects ? "implicit" : "asked");
         for (const auto& q : out.findings[i].quotes) {
             row.sources.push_back(q.source);
             const std::string l = lower(q.text);
@@ -653,6 +814,11 @@ Investigation run_investigation(ResearchSession& session, const std::string& que
         const auto rank = [](const Selection& c) { return c.reason == "cited" ? 0 : (c.reason == "source-budget" || c.reason == "no-query-term" ? 2 : 1); };
         return rank(a) < rank(b);
     });
+    for (const auto& c : seen) {
+        out.fetched += c.fetch == "fetched";
+        out.attempted_failed += c.fetch == "attempted";
+        out.not_attempted += c.reason == "time-limit";
+    }
     if (seen.size() > kMaxSelectionRecords) {
         out.selection_omitted = seen.size() - kMaxSelectionRecords;
         seen.resize(kMaxSelectionRecords);

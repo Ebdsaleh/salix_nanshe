@@ -60,12 +60,79 @@ inline void serveCoverage(World& world, const std::string& question) {
     results("SDL3 input handling", {"SDL3 input"});
 }
 
+// SYNTHETIC pages for M07: a pros-and-cons question whose drawbacks nothing covers, and a
+// "verbose" question with long quotations, long addresses, a footnote mark and a dead link,
+// so that the byte, source and consumer budgets are all reached.
+inline void serveBudgets(World& world, const std::string& question) {
+    using namespace nanshe;
+    const auto plan = research::plan_investigation(question);
+    const bool pros = plan.form == "pros-cons" && plan.implicit_aspects;
+    const bool verbose = question.find("verbose") != std::string::npos && !plan.aspects.empty();
+    if (!pros && !verbose) return;
+    auto url_of = [](const std::string& query) {
+        research::ProviderRequest req;
+        std::string error;
+        research::make_wikipedia_provider("en")->build_request(query, 8, req, error);
+        return req.url;
+    };
+    auto results = [&](const std::string& query, const std::vector<std::string>& titles) {
+        std::string body = "{\"query\":{\"search\":[";
+        for (std::size_t i = 0; i < titles.size(); ++i)
+            body += std::string(i ? "," : "") + "{\"title\":\"" + titles[i] + "\",\"snippet\":\"SDL2 SDL3\"}";
+        Served s; s.body = body + "]}}"; s.mime = "application/json";
+        world.pages[url_of(query)] = s;
+    };
+    auto page = [&](const std::string& title, const std::string& text) {
+        std::string path = title;
+        for (char& c : path) if (c == ' ') c = '_';
+        Served s; s.mime = "text/html";
+        s.body = "<html><head><title>" + title + "</title></head><body><p>SYNTHETIC FIXTURE PAGE.</p><p>" + text + "</p></body></html>";
+        world.pages["https://en.wikipedia.org/wiki/" + path] = s;
+    };
+    for (const auto& q : plan.queries) results(q, {});
+    for (const auto& need : plan.needs) results(need.follow_up, {});
+    if (pros) {
+        page("SDL3 overview", "SDL3 is the successor library. A benefit of SDL3 is a GPU interface in this fixture.");
+        page("SDL2 overview", "SDL2 is a multimedia library. SDL2 supports many older platforms in this fixture.");
+        results("SDL2", {"SDL2 overview"});
+        results("SDL3", {"SDL3 overview"});
+        return;
+    }
+    const std::string filler = " according to this deliberately long invented sentence that exists only to use up the byte "
+                               "budget of the evidence records and to show that every surviving citation still resolves";
+    std::size_t index = 0;
+    for (const auto& aspect : plan.aspects) {
+        std::vector<std::string> titles;
+        for (const char* subject : {"SDL2", "SDL3"}) {
+            const std::string title = std::string(subject) + " " + aspect + " reference with a deliberately long title and address " +
+                                      std::to_string(++index);
+            std::string text;          // every page speaks to every aspect, at length
+            const std::string extra = aspect == "rendering" ? "GPU draw " : aspect == "audio" ? "sound " :
+                                      aspect == "performance" ? "speed " : aspect == "platform support" ? "linux " : "";
+            for (const auto& each : plan.aspects)      // its own aspect carries a second cue word
+                text += "For " + each + " " + (each == aspect ? extra : std::string()) + "in " + subject +
+                        " see footnote [7] of page " + std::to_string(index) + filler + ". ";
+            // Every page also disputes a version and two identifiers, so disagreements are many.
+            text += "The latest stable release of " + std::string(subject) + " is version 3." + std::to_string(index) + ".0" + filler + ". ";
+            for (const char* name : {"SDL_FixtureCopy()", "SDL_FixtureLock()"})
+                text += std::string(name) + (index % 2 ? " was removed in " : " is still available in ") + subject + filler + ". ";
+            page(title, text);
+            titles.push_back(title);
+        }
+        if (index == 2) titles.insert(titles.begin(), "SDL3 " + aspect + " dead link");   // no page: the read fails
+        for (const auto& need : plan.needs)
+            if (need.label == aspect) results(need.follow_up, titles);
+        results("SDL2 SDL3 " + aspect, titles);
+    }
+}
+
 inline void serveInvestigation(World& world, const std::string& question) {
     using namespace nanshe;
     const auto plan = research::plan_investigation(question);
     if (!plan.composite || question.find("SDL2") == std::string::npos) return;
     // Aspect-list questions have their own pages (serveCoverage).
     if (question.find("input handling") != std::string::npos) return;
+    if (question.find("verbose") != std::string::npos || plan.form == "pros-cons") return;   // serveBudgets
     auto url_of = [](const std::string& query) {
         research::ProviderRequest req;
         std::string error;
@@ -135,6 +202,7 @@ inline ext::Response fixture_run(const ext::Request& request, const std::atomic<
     for (const char* q : {"zorpflux release", "zorpflux"}) serve(search_url(q), R"J({"query":{"search":[]}})J", "application/json");
     serveInvestigation(world, request.question);
     serveCoverage(world, request.question);
+    serveBudgets(world, request.question);
     // "slowly" paces every response, so a caller can cancel an investigation in flight.
     if (request.question.find("slowly") != std::string::npos)
         world.on_read = []() { std::this_thread::sleep_for(std::chrono::milliseconds(150)); };

@@ -228,3 +228,26 @@ keyword associations. `supported-by-source` does not mean true.
 binding. A `next_page` token from this view works only with `view=coverage`. The default records
 view is unchanged in record types, so existing readers need no change. The stored
 `nanshe.online-research/2` JSON gains `coverage` and `selection` arrays.
+
+## Comparison phrasings and budgets (M07)
+
+Recognised, one sentence at a time, without any model: `A vs B` / `A versus B`; `between A and B`;
+`how do A and B differ` or `compare`; `how does A differ from / compare to B`; `A compared to B`;
+`pros and cons of`, `advantages and disadvantages of`, `tradeoffs of` A and/or B; `compare A and/with/to B`,
+also `compare and contrast`. Aspects may follow ("in", "for", "on", "across", ":", "in terms of",
+"regarding", "with respect to", "when it comes to") or come first ("compare x and y of A and B",
+"differences in x and y between A and B"). One aspect is accepted if it is a known one, or after
+"in terms of", "regarding", "with respect to" or "when it comes to". A thing is at most two words.
+Pros and cons with no list uses `advantages` and `drawbacks`; with a list, only the list is covered.
+Recognising a comparison never grants network access.
+
+Coverage records add `origin` (`asked`, `implicit`, `subject`). `selection` adds `fetch`:
+`fetched`, `attempted` (no page came back: refused, failed or timed out) or `not-attempted`.
+`coverage_summary` adds `form`, `reads_fetched`, `reads_failed`, `reads_not_attempted` and
+`claims_omitted`. A part is `not-checked`, not `missing`, when time ran out before its pages were read.
+
+The default records plus coverage parts are kept small enough for the resident client (its limit
+is 12000 bytes):
+quotations are omitted, never disputed ones first, and a large disagreement is cut to two
+differing sides. Omissions set `claim-budget` in `incomplete`. The stored `/2` JSON keeps them all.
+"[12]" inside quoted web text is shown as "(12)" so that brackets only ever mean our citations.
