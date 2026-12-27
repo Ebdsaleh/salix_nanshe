@@ -26,12 +26,12 @@ from qualify_b03 import Missing, desktop
 from nanshe_evidence import ROOT, Blocked, Report, check, environment
 from nanshe_evidence_inputs import local
 
-CASES = {"sdp1." + s for s in ("vectors", "golden", "pool", "compiler")}
+CASES = {"sdp1." + s for s in ("vectors", "golden", "pool", "compiler", "research.pages")}
 CASES.update(
     "sdp1.windows." + s
     for s in ["resident", "startup", "peer", "store", "restart", "stop", "negative", "loss", "crash", "research"]
 )
-TARGETS = ("nanshe-packet", "packet_vectors", "packet_pool", "packet_witness", "packet_resident")
+TARGETS = ("nanshe-packet", "packet_vectors", "packet_pool", "packet_pages", "packet_witness", "packet_resident")
 CONFIG = {
     "CMAKE_BUILD_TYPE": "Debug",
     "NANSHE_ENABLE_LLAMA": "ON",
@@ -141,6 +141,68 @@ def inventory(build, record):
         record.meta["artifacts"][p.name] = {"bytes": p.stat().st_size, "sha256": digest(p)}
 
 
+def expected_commands(build, src, compiler):
+    python = Path(sys.executable)
+    endpoint = build / "nanshe-packet.exe"
+    witness = build / "packet_witness.exe"
+    commands = {
+        "sdp1.vectors": [build / "packet_vectors.exe"],
+        "sdp1.pool": [build / "packet_pool.exe"],
+        "sdp1.research.pages": [build / "packet_pages.exe"],
+        "sdp1.golden": [python, "-B", src / "golden.py", "--check"],
+        "sdp1.compiler": [python, "-I", "-B", src / "compiler_guard.py", compiler],
+        "sdp1.windows.resident": [python, "-B", src / "resident_demo.py", endpoint],
+        "sdp1.windows.startup": [python, "-B", src / "startup_assets.py", witness, endpoint],
+    }
+    for group in ("peer", "store", "restart", "stop", "negative", "loss", "crash", "research"):
+        commands["sdp1.windows." + group] = [witness, endpoint, group]
+    return commands
+
+
+def validate_discovery(data, build, src, compiler, meta):
+    # Validate the actual CTest argv, never execute anything from this document.
+    def unique(pairs):
+        result = dict(pairs)
+        require(len(result) == len(pairs), "duplicate CTest JSON field")
+        return result
+
+    try:
+        doc = json.loads(data, object_pairs_hook=unique)
+    except (ValueError, RecursionError) as exc:
+        raise Refusal("invalid CTest JSON") from exc
+    require(isinstance(doc, dict) and doc.get("kind") == "ctestInfo"
+            and isinstance(doc.get("version"), dict)
+            and type(doc["version"].get("major")) is int and doc["version"]["major"] == 1
+            and isinstance(doc.get("tests"), list), "expected CTest JSON-v1")
+    tests = doc["tests"]
+    require(all(isinstance(t, dict) and isinstance(t.get("name"), str) for t in tests),
+            "invalid CTest record")
+    names = [t["name"] for t in tests]
+    meta["discovery"] = names
+    missing = sorted(CASES - set(names))
+    require(len(names) == len(CASES) and set(names) == CASES,
+            f"expected {len(CASES)} unique native tests, found {len(names)}, missing {missing}")
+    expected = expected_commands(build, src, compiler)
+    require(expected.keys() == CASES, "inconsistent native command inventory")
+    checked = meta["verified_commands"] = []
+    for test in tests:
+        name = test["name"]
+        argv = test.get("command")
+        require(isinstance(argv, list) and argv and all(isinstance(x, str) and x.strip() for x in argv),
+                name + " missing or invalid executable command")
+        props = test.get("properties", [])
+        require(test.get("config") == "Debug" and isinstance(props, list)
+                and all(isinstance(p, dict) and p.get("name") != "DISABLED" for p in props),
+                name + " disabled or invalid Debug configuration")
+        require(len(argv) == len(expected[name]), name + " unexpected argument count")
+        for arg, want in zip(argv, expected[name]):
+            if isinstance(want, Path):
+                require(Path(arg) == want and want.is_file(), name + " unexpected or absent file " + want.name)
+            else:
+                require(arg == want, name + " unexpected command argument")
+        checked.append(name)
+
+
 def validate_xml(data):
     root = ET.fromstring(data)
     cases = root.findall("testcase")
@@ -202,14 +264,14 @@ def campaign(r, work):
     inspect_config(build, r)
     r.rows["Native compile / CTest"] = "build started, tests NOT_RUN"
     g.run("build", "cmake", "--build", build, "--parallel", "4", "--target", *TARGETS, timeout=1200)
-    g.begin("artifact-check", "verify four x64 PE binaries")
+    g.begin("artifact-check", f"verify {len(TARGETS)} x64 PE binaries")
     inventory(build, r)
     r.rows["Native compile / CTest"] = "build PASS, tests NOT_RUN"
     args = ["ctest", "--test-dir", build, "-C", "Debug"]
     data = g.run("discovery", *args, "--show-only=json-v1", timeout=30)
-    names = [case["name"] for case in json.loads(data)["tests"]]
-    r.meta["discovery"] = names
-    require(len(names) == len(CASES) and set(names) == CASES, "unexpected native CTest discovery")
+    compiler = shutil.which("cl.exe")
+    require(compiler, "MSVC compiler disappeared after build")
+    validate_discovery(data, build, src, Path(compiler), r.meta)
     report = work / "ctest.xml"
     r.rows["Native compile / CTest"] = "build PASS, tests unconfirmed"
     try:

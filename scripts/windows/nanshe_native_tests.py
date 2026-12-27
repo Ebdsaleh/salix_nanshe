@@ -39,6 +39,8 @@ def toolchain(g,meta):
     if scenario=="interrupt":raise KeyboardInterrupt
     meta["tools"]["scope"]="SIMULATION, never native"
 
+which=shutil.which
+shutil.which=lambda name,*a,**k:sys.executable if name=="cl.exe" else which(name,*a,**k)
 real=NativeGate.run
 def simulate(self,stage,*args,**opts):
     if args[0]=="git":return real(self,stage,*args,**opts)
@@ -55,14 +57,42 @@ def simulate(self,stage,*args,**opts):
                 'print("Llama_Engine.cpp(211): error C2220: warning treated as an error");print("Llama_Engine.cpp(211): warning C4127: conditional expression is constant");print("API_TOKEN=fixtureprivate");exit(1)')
         if scenario=="timeout":
             return real(self,stage,sys.executable,"-c","import time;time.sleep(4)",timeout=.1)
-        for name in TARGETS:
+        assert "packet_pages" in args[args.index("--target")+1:]
+        for name in args[args.index("--target")+1:]:
+            if scenario=="missing-artifact" and name=="packet_pages":continue
             f=Path(args[2])/(name+(".dll" if name=="packet_resident" else ".exe"))
             f.write_bytes(b"MZ"+b"\0"*58+(64).to_bytes(4,"little")+b"PE\0\0"+(b"XX" if scenario=="wrong-arch" else b"\x64\x86"))
     if stage=="discovery":
         self.begin(stage,"ctest discovery")
-        names=sorted(CASES)
-        if scenario=="empty":names=[]
-        return json.dumps(dict(tests=[dict(name=n) for n in names])).encode()
+        build=Path(args[2])
+        src=ROOT/"integration/nsh2_sdp1"
+        endpoint=build/"nanshe-packet.exe"
+        witness=build/"packet_witness.exe"
+        py=sys.executable
+        cases={
+            "vectors":[build/"packet_vectors.exe"],
+            "pool":[build/"packet_pool.exe"],
+            "research.pages":[build/"packet_pages.exe"],
+            "golden":[py,"-B",src/"golden.py","--check"],
+            "compiler":[py,"-I","-B",src/"compiler_guard.py",py],
+            "windows.startup":[py,"-B",src/"startup_assets.py",witness,endpoint],
+            "windows.resident":[py,"-B",src/"resident_demo.py",endpoint],
+        }
+        for group in "peer store restart stop negative loss crash research".split():
+            cases["windows."+group]=[witness,endpoint,group]
+        tests=[dict(name="sdp1."+name,config="Debug",command=list(map(str,argv))) for name,argv in cases.items()]
+        pages=tests[2]
+        if scenario=="empty":tests=[]
+        if scenario=="missing-command":del pages["command"]
+        if scenario=="bad-version":return json.dumps(dict(kind="ctestInfo",version=dict(major=2),tests=tests)).encode()
+        if scenario=="bad-config":pages["config"]="Release"
+        if scenario=="string-command":pages["command"]=pages["command"][0]
+        if scenario=="empty-command":pages["command"]=[]
+        if scenario=="wrong-command":pages["command"]=tests[1]["command"]
+        if scenario=="missing-argument":tests[-1]["command"].pop()
+        if scenario=="disabled":pages["properties"]=[dict(name="DISABLED",value=True)]
+        if scenario=="duplicate-name":tests[-1]["name"]=tests[0]["name"]
+        return json.dumps(dict(kind="ctestInfo",version=dict(major=1,minor=0),tests=tests)).encode()
     if stage=="ctest":
         report=Path(args[-1])
         names=sorted(CASES)
@@ -98,6 +128,7 @@ class NativeLauncher(unittest.TestCase):
             *(
                 INT / (name + ".py")
                 for name in (
+                    "golden", "compiler_guard", "resident_demo", "startup_assets",
                     "qualify_b03",
                     "b03_sources",
                     "b03_desktop",
@@ -171,10 +202,23 @@ class NativeLauncher(unittest.TestCase):
         old = {p: p.read_bytes() for p in self.dest.iterdir()}
         out = self.run_case("success", 0, direct=True)
         self.assertIn("NOT_RUN", out)
-        self.assertIn("PASS 14/14", out)
+        self.assertIn("PASS 15/15", out)
         self.assertEqual(len(list(self.dest.iterdir())), 4)
         for p, data in old.items():
             self.assertEqual(p.read_bytes(), data)
+
+        self.assertEqual(len(self.info["verified_commands"]), 15)
+        self.assertIn("packet_pages.exe", self.info["artifacts"])
+
+    def test_command_contract(self):
+        for case in ("missing-command", "empty-command", "wrong-command", "missing-argument",
+                     "disabled", "duplicate-name", "bad-version", "bad-config", "string-command"):
+            with self.subTest(case=case):
+                out = self.run_case(case, 1)
+                self.assertIn("stage=discovery", out)
+                if case=="missing-command":
+                    self.assertIn("sdp1.research.pages", out)
+                self.assertNotIn("ctest", [c["stage"] for c in self.info["commands"]])
 
     def test_refusals(self):
         for args in (["0" * 40], ["bogus"], [self.pin, "extra"]):
@@ -197,6 +241,7 @@ class NativeLauncher(unittest.TestCase):
         for case, stage in (
             ("wrong-config", "configuration-check"),
             ("wrong-arch", "artifact-check"),
+            ("missing-artifact", "artifact-check"),
             ("empty", "discovery"),
             ("duplicate", "test-integrity"),
             ("skip", "test-integrity"),
