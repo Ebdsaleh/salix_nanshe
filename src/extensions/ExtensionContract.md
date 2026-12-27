@@ -101,6 +101,10 @@ Payload lines use `OVERVIEW`, `MANIFEST`, `DIR`, `SOURCE`, `DOC`, `LOOKUP`, `EXC
 
 Payload lines use `REPO`, `BRANCH`, `HEAD`, `DETACHED`, `SHALLOW`, `CLEAN`, `STAGED`, `UNSTAGED`, `UNTRACKED`, `COMMIT`, `FILE`, `DIFF`, `COUNTS` and `TRUNCATED`. Non-Git roots return `status=held` and `STATE kind=non-git`. Invalid revisions and out-of-workspace paths return `status=error`. Git inspection uses a fixed allowlisted non-shell `git` invocation on Windows and Linux with optional locks disabled. User-supplied Git arguments are refused. Diff text remains untrusted evidence.
 
+Trust model: inspection treats every repository as untrusted. User and system Git configuration are ignored (`GIT_CONFIG_NOSYSTEM`, empty global config). Repository-local filters, aliases, pagers, external diffs, credential helpers, hooks, fsmonitor and SSH commands are neutralised before any inspect command. Repository `include` / `includeIf` configuration is refused. The Git process receives a minimal environment, discarded stderr, non-inherited handles or file descriptors, a bounded timeout and process-tree termination. Tracked `.env`, `.env.*`, SSH private-key names, credential stores and similar designated sensitive paths may appear as redacted `FILE` names; their contents are excluded from `diff` and `show`. Path arguments that use Git pathspec magic (`:`) or name a sensitive file are refused. Failed Git diff or show commands return `status=error`.
+
+Legitimate workflows affected by ignoring user or system Git settings: global excludes, `core.autocrlf`, `safe.directory`, user aliases, credential helpers and Git LFS or other filters installed only in user/system config. Filtered files may appear modified. Inspection of a repository owned by another user may be refused by Git because `safe.directory` from user config is not applied.
+
 `build_evidence` is read-only. Required argument: `root`. Optional `path`.
 
 - `discover`: bounded inventory of CTest/JUnit XML and CMake/build logs
@@ -117,7 +121,7 @@ Payload lines use `DISCOVER`, `EVIDENCE`, `SOURCE`, `SKIP`, `FAIL`, `DIAG`, `COU
 - `receipt`: report local receipt/manifest identities and whether referenced local bytes can be verified
 - `summary`: return `VERIFIED`, `MISMATCH`, `INCOMPLETE` or `UNSUPPORTED` with explicit reasons
 
-Payload lines use `DISCOVER`, `PACKAGE`, `HASH`, `SIDECAR`, `ZIP`, `ENTRY`, `RECEIPT`, `CLAIMED`, `STATE`, `NOTE` and `TRUNCATED`. A matching SHA-256 proves byte consistency with that checksum, not authorship or remote publication. Claimed commit/tree values are reported as unverified assertions. Unsafe paths, duplicate entries, encrypted entries, truncated archives and oversized declarations are refused. Archives are not extracted.
+Payload lines use `DISCOVER`, `PACKAGE`, `HASH`, `SIDECAR`, `ZIP`, `ENTRY`, `RECEIPT`, `CLAIMED`, `STATE`, `NOTE` and `TRUNCATED`. A matching SHA-256 proves byte consistency with that checksum, not authorship or remote publication. A checksum sidecar must name the ZIP basename; a hash-only sidecar or a sidecar that names another file is `UNSUPPORTED`. Claimed commit/tree values are reported as unverified assertions. Unsafe paths, duplicate entries, encrypted entries, truncated archives and oversized declarations are refused. Archives are not extracted. Bounded folder verification always retains the aggregate `STATE`, `NOTE` and `TRUNCATED` footer, and the reported reason follows the worst package.
 
 CLI equivalent:
 

@@ -309,6 +309,28 @@ int main(int argc, char** argv) {
         fs::remove_all(state);
         return disabled.ok && refused.status == "refused" && enabled.ok ? 0 : 1;
     }
+    if (name == "adapter_git_security") {
+        const auto state = make_root();
+        const auto workspace = (fs::path(state) / "work").string();
+        fs::create_directories(workspace);
+        char* args[] = {const_cast<char*>("nanshe_extension_adapter"), const_cast<char*>("git-security-demo"),
+                        const_cast<char*>("--state"), const_cast<char*>(state.c_str()),
+                        const_cast<char*>("--workspace"), const_cast<char*>(workspace.c_str())};
+        const int rc = run_extension_adapter(6, args);
+        fs::remove_all(state);
+        return rc == 0 ? 0 : 1;
+    }
+    if (name == "adapter_integrity_security") {
+        const auto state = make_root();
+        const auto workspace = (fs::path(state) / "work").string();
+        fs::create_directories(workspace);
+        char* args[] = {const_cast<char*>("nanshe_extension_adapter"), const_cast<char*>("integrity-security-demo"),
+                        const_cast<char*>("--state"), const_cast<char*>(state.c_str()),
+                        const_cast<char*>("--workspace"), const_cast<char*>(workspace.c_str())};
+        const int rc = run_extension_adapter(6, args);
+        fs::remove_all(state);
+        return rc == 0 ? 0 : 1;
+    }
     if (name == "adapter_git_demo") {
         const auto state = make_root();
         const auto workspace = (fs::path(state) / "work").string();

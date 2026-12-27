@@ -2,6 +2,7 @@
 #ifdef _WIN32
 #include <datapacket/windows/research/ExtensionHost.h>
 #include <windows.h>
+#include <wchar.h>
 #endif
 #include <algorithm>
 #include <chrono>
@@ -27,7 +28,6 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
-extern char** environ;
 #endif
 
 namespace nanshe::extensions {
@@ -290,8 +290,9 @@ bool credential_name(const fs::path& path) {
     for (char& c : name) {
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
     }
-    return name == ".env" || name == "id_rsa" || name == "id_ed25519" || name == "credentials" ||
-           name == "credentials.json" || name == ".git-credentials";
+    if (name == ".env" || name.compare(0, 5, ".env.") == 0) return true;
+    return name == "id_rsa" || name == "id_ed25519" || name == "id_ecdsa" || name == "credentials" ||
+           name == "credentials.json" || name == ".git-credentials" || name == ".netrc" || name == ".npmrc";
 }
 
 std::string relative_display(const fs::path& root, const fs::path& path) {
@@ -892,7 +893,8 @@ bool hex_object(const std::string& text) {
 
 bool safe_git_path_arg(const std::string& path) {
     if (path.empty() || path.find("..") != std::string::npos) return false;
-    if (path[0] == '/' || path[0] == '\\') return false;
+    if (path[0] == '/' || path[0] == '\\' || path[0] == ':') return false;
+    if (path.find(':') != std::string::npos) return false;
     if (path.size() >= 2 && path[1] == ':') return false;
     return true;
 }
@@ -952,15 +954,44 @@ bool allow_git_inspect(const std::vector<std::string>& args) {
     return false;
 }
 
-bool git_env_blocked(std::string key) {
-    for (char& c : key) {
-        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+constexpr std::size_t kGitMaxOverrides = 128;
+
+std::string path_utf8(const fs::path& path) {
+#ifdef _WIN32
+    const std::wstring wide = path.wstring();
+    if (wide.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), nullptr, 0, nullptr,
+                                      nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<std::size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), out.data(), n, nullptr, nullptr);
+    return out;
+#else
+    return path.string();
+#endif
+}
+
+std::string fold_ascii(std::string text) {
+    for (char& c : text) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
     }
-    return key == "GIT_DIR" || key == "GIT_WORK_TREE" || key == "GIT_OBJECT_DIRECTORY" ||
-           key == "GIT_INDEX_FILE" || key == "GIT_COMMON_DIR" || key == "GIT_ASKPASS" ||
-           key == "SSH_ASKPASS" || key == "GIT_OPTIONAL_LOCKS" || key == "GIT_TERMINAL_PROMPT" ||
-           key == "GIT_PAGER" || key == "GIT_CEILING_DIRECTORIES" ||
-           key == "GIT_DISCOVERY_ACROSS_FILESYSTEM";
+    return text;
+}
+
+bool unsafe_git_config_token(const std::string& text) {
+    return text.find_first_of("=\n\r") != std::string::npos;
+}
+
+bool starts_with_folded(const std::string& key, const char* prefix) {
+    const std::string folded = fold_ascii(key);
+    const std::string want = prefix;
+    return folded.size() >= want.size() && folded.compare(0, want.size(), want) == 0;
+}
+
+bool ends_with_folded(const std::string& key, const char* suffix) {
+    const std::string folded = fold_ascii(key);
+    const std::string want = suffix;
+    return folded.size() >= want.size() && folded.compare(folded.size() - want.size(), want.size(), want) == 0;
 }
 
 #ifdef _WIN32
@@ -986,73 +1017,70 @@ std::wstring find_git_exe() {
     return {};
 }
 
+std::wstring env_or_empty(const wchar_t* name) {
+    wchar_t buffer[32768];
+    const DWORD n = GetEnvironmentVariableW(name, buffer, 32768);
+    if (n == 0 || n >= 32768) return {};
+    return std::wstring(buffer, n);
+}
+
 std::wstring git_environment(const fs::path& root) {
-    LPWCH raw = GetEnvironmentStringsW();
-    std::wstring block;
-    if (raw) {
-        for (LPWCH cursor = raw; *cursor; cursor += wcslen(cursor) + 1) {
-            std::wstring entry = cursor;
-            const auto eq = entry.find(L'=');
-            std::wstring key = eq == std::wstring::npos ? entry : entry.substr(0, eq);
-            for (wchar_t& c : key) {
-                if (c >= L'a' && c <= L'z') c = static_cast<wchar_t>(c - L'a' + L'A');
-            }
-            std::string folded;
-            folded.reserve(key.size());
-            for (wchar_t c : key) folded.push_back(c < 128 ? static_cast<char>(c) : '?');
-            if (git_env_blocked(folded)) continue;
-            block.append(entry);
-            block.push_back(L'\0');
-        }
-        FreeEnvironmentStringsW(raw);
+    std::vector<std::wstring> entries;
+    const auto add = [&](const std::wstring& key, const std::wstring& value) {
+        if (!value.empty()) entries.push_back(key + L"=" + value);
+    };
+    add(L"SYSTEMROOT", env_or_empty(L"SYSTEMROOT"));
+    add(L"WINDIR", env_or_empty(L"WINDIR"));
+    add(L"SYSTEMDRIVE", env_or_empty(L"SYSTEMDRIVE"));
+    add(L"TEMP", env_or_empty(L"TEMP"));
+    add(L"TMP", env_or_empty(L"TMP"));
+    std::wstring path = L"C:\\Windows\\System32;C:\\Windows";
+    const auto git = find_git_exe();
+    if (!git.empty()) {
+        const auto slash = git.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) path = git.substr(0, slash) + L";" + path;
     }
-    const auto parent = root.parent_path();
-    const std::wstring extras[] = {L"GIT_OPTIONAL_LOCKS=0",
-                                   L"GIT_TERMINAL_PROMPT=0",
-                                   L"GIT_PAGER=cat",
-                                   L"GIT_DISCOVERY_ACROSS_FILESYSTEM=0",
-                                   L"GIT_CEILING_DIRECTORIES=" + parent.wstring(),
-                                   L"GCM_INTERACTIVE=never"};
-    for (const auto& extra : extras) {
-        block.append(extra);
+    add(L"PATH", path);
+    add(L"GIT_CONFIG_NOSYSTEM", L"1");
+    add(L"GIT_CONFIG_GLOBAL", L"NUL");
+    add(L"GIT_OPTIONAL_LOCKS", L"0");
+    add(L"GIT_TERMINAL_PROMPT", L"0");
+    add(L"GIT_PAGER", L"cat");
+    add(L"GIT_NO_LAZY_FETCH", L"1");
+    add(L"GIT_DISCOVERY_ACROSS_FILESYSTEM", L"0");
+    add(L"GIT_CEILING_DIRECTORIES", root.parent_path().wstring());
+    add(L"GCM_INTERACTIVE", L"never");
+    std::sort(entries.begin(), entries.end(), [](const std::wstring& a, const std::wstring& b) {
+        return _wcsicmp(a.c_str(), b.c_str()) < 0;
+    });
+    std::wstring block;
+    for (const auto& entry : entries) {
+        block.append(entry);
         block.push_back(L'\0');
     }
     block.push_back(L'\0');
     return block;
 }
 
-bool run_git(const fs::path& root, const std::vector<std::string>& args, std::string& output, std::string& error,
-             bool& truncated, int& exit_code) {
+HANDLE open_nul_handle(DWORD access) {
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    return CreateFileW(L"NUL", access, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+}
+
+bool spawn_git_raw(const fs::path& root, const std::vector<std::string>& git_args, std::string& output,
+                   std::string& error, bool& truncated, int& exit_code) {
     truncated = false;
     output.clear();
     exit_code = 1;
-    if (!allow_git_inspect(args)) {
-        error = "git inspection refused";
-        return false;
-    }
     const auto git = find_git_exe();
     if (git.empty()) {
         error = "git executable unavailable";
         return false;
     }
     std::wstring cmd = quote_win_arg(git);
-    const std::wstring fixed[] = {L"--no-pager",
-                                  L"--no-optional-locks",
-                                  L"-c",
-                                  L"core.hooksPath=NUL",
-                                  L"-c",
-                                  L"core.fsmonitor=false",
-                                  L"-c",
-                                  L"credential.helper=",
-                                  L"-c",
-                                  L"protocol.allow=never",
-                                  L"-C",
-                                  root.wstring()};
-    for (const auto& item : fixed) {
-        cmd.push_back(L' ');
-        cmd += quote_win_arg(item);
-    }
-    for (const auto& arg : args) {
+    for (const auto& arg : git_args) {
         cmd.push_back(L' ');
         cmd += quote_win_arg(utf8_to_wide(arg));
     }
@@ -1066,29 +1094,93 @@ bool run_git(const fs::path& root, const std::vector<std::string>& args, std::st
         return false;
     }
     SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = write_pipe;
-    si.hStdError = write_pipe;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE stdin_nul = open_nul_handle(GENERIC_READ);
+    HANDLE stderr_nul = open_nul_handle(GENERIC_WRITE);
+    if (stdin_nul == INVALID_HANDLE_VALUE || stderr_nul == INVALID_HANDLE_VALUE) {
+        CloseHandle(read_pipe);
+        CloseHandle(write_pipe);
+        if (stdin_nul != INVALID_HANDLE_VALUE) CloseHandle(stdin_nul);
+        if (stderr_nul != INVALID_HANDLE_VALUE) CloseHandle(stderr_nul);
+        error = "git process failed";
+        return false;
+    }
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (!job) {
+        CloseHandle(read_pipe);
+        CloseHandle(write_pipe);
+        CloseHandle(stdin_nul);
+        CloseHandle(stderr_nul);
+        error = "git process failed";
+        return false;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+        CloseHandle(job);
+        CloseHandle(read_pipe);
+        CloseHandle(write_pipe);
+        CloseHandle(stdin_nul);
+        CloseHandle(stderr_nul);
+        error = "git process failed";
+        return false;
+    }
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+    std::vector<char> attr_buf(attr_size);
+    auto* attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+    HANDLE inherit[3] = {stdin_nul, write_pipe, stderr_nul};
+    if (!InitializeProcThreadAttributeList(attrs, 1, 0, &attr_size) ||
+        !UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, sizeof(inherit), nullptr,
+                                   nullptr)) {
+        if (attr_size) DeleteProcThreadAttributeList(attrs);
+        CloseHandle(job);
+        CloseHandle(read_pipe);
+        CloseHandle(write_pipe);
+        CloseHandle(stdin_nul);
+        CloseHandle(stderr_nul);
+        error = "git process failed";
+        return false;
+    }
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = stdin_nul;
+    si.StartupInfo.hStdOutput = write_pipe;
+    si.StartupInfo.hStdError = stderr_nul;
+    si.lpAttributeList = attrs;
     PROCESS_INFORMATION pi{};
     std::wstring env = git_environment(root);
     std::vector<wchar_t> mutable_cmd(cmd.begin(), cmd.end());
     mutable_cmd.push_back(L'\0');
-    const BOOL started = CreateProcessW(git.c_str(), mutable_cmd.data(), nullptr, nullptr, TRUE,
-                                        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, env.data(),
-                                        root.wstring().c_str(), &si, &pi);
+    const BOOL started =
+        CreateProcessW(git.c_str(), mutable_cmd.data(), nullptr, nullptr, TRUE,
+                       CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
+                       env.data(), root.wstring().c_str(), &si.StartupInfo, &pi);
+    DeleteProcThreadAttributeList(attrs);
     CloseHandle(write_pipe);
+    CloseHandle(stdin_nul);
+    CloseHandle(stderr_nul);
     if (!started) {
+        CloseHandle(job);
         CloseHandle(read_pipe);
         error = "git process failed";
         return false;
     }
+    if (!AssignProcessToJobObject(job, pi.hProcess)) {
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        CloseHandle(job);
+        CloseHandle(read_pipe);
+        error = "git process failed";
+        return false;
+    }
+    ResumeThread(pi.hThread);
     std::string collected;
     char buffer[1024];
     DWORD got = 0;
-    const DWORD started_at = GetTickCount();
+    const ULONGLONG started_at = GetTickCount64();
+    bool timed_out = false;
     while (true) {
         DWORD avail = 0;
         if (!PeekNamedPipe(read_pipe, nullptr, 0, nullptr, &avail, nullptr)) break;
@@ -1097,7 +1189,7 @@ bool run_git(const fs::path& root, const std::vector<std::string>& args, std::st
             if (collected.size() + got > kGitMaxOutput) {
                 collected.append(buffer, kGitMaxOutput - collected.size());
                 truncated = true;
-                TerminateProcess(pi.hProcess, 1);
+                TerminateJobObject(job, 1);
                 break;
             }
             collected.append(buffer, got);
@@ -1105,6 +1197,7 @@ bool run_git(const fs::path& root, const std::vector<std::string>& args, std::st
         }
         const DWORD wait = WaitForSingleObject(pi.hProcess, 20);
         if (wait == WAIT_OBJECT_0) {
+            TerminateJobObject(job, 1);
             while (ReadFile(read_pipe, buffer, sizeof(buffer), &got, nullptr) && got > 0) {
                 if (collected.size() + got > kGitMaxOutput) {
                     collected.append(buffer, kGitMaxOutput - collected.size());
@@ -1115,13 +1208,11 @@ bool run_git(const fs::path& root, const std::vector<std::string>& args, std::st
             }
             break;
         }
-        if (GetTickCount() - started_at > static_cast<DWORD>(kGitTimeoutMs)) {
-            TerminateProcess(pi.hProcess, 1);
-            error = "git inspection timed out";
-            CloseHandle(read_pipe);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-            return false;
+        if (GetTickCount64() - started_at > static_cast<ULONGLONG>(kGitTimeoutMs)) {
+            timed_out = true;
+            TerminateJobObject(job, 1);
+            WaitForSingleObject(pi.hProcess, 2000);
+            break;
         }
     }
     DWORD code = 1;
@@ -1129,8 +1220,13 @@ bool run_git(const fs::path& root, const std::vector<std::string>& args, std::st
     CloseHandle(read_pipe);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    CloseHandle(job);
+    if (timed_out) {
+        error = "git inspection timed out";
+        return false;
+    }
     output = collected;
-    exit_code = static_cast<int>(code);
+    exit_code = truncated ? 0 : static_cast<int>(code);
     return true;
 }
 #else
@@ -1143,54 +1239,36 @@ std::string find_git_exe() {
 }
 
 std::vector<std::string> git_environment(const fs::path& root) {
-    std::vector<std::string> env;
-    if (environ) {
-        for (char** cursor = environ; *cursor; ++cursor) {
-            std::string entry = *cursor;
-            const auto eq = entry.find('=');
-            const std::string key = eq == std::string::npos ? entry : entry.substr(0, eq);
-            if (git_env_blocked(key)) continue;
-            env.push_back(entry);
-        }
-    }
-    const auto parent = root.parent_path().string();
-    env.push_back("GIT_OPTIONAL_LOCKS=0");
-    env.push_back("GIT_TERMINAL_PROMPT=0");
-    env.push_back("GIT_PAGER=cat");
-    env.push_back("GIT_DISCOVERY_ACROSS_FILESYSTEM=0");
-    env.push_back("GIT_CEILING_DIRECTORIES=" + parent);
-    env.push_back("GCM_INTERACTIVE=never");
-    return env;
+    return {"PATH=/usr/bin:/bin",
+            "GIT_CONFIG_NOSYSTEM=1",
+            "GIT_CONFIG_GLOBAL=/dev/null",
+            "GIT_OPTIONAL_LOCKS=0",
+            "GIT_TERMINAL_PROMPT=0",
+            "GIT_PAGER=cat",
+            "GIT_NO_LAZY_FETCH=1",
+            "GIT_DISCOVERY_ACROSS_FILESYSTEM=0",
+            "GIT_CEILING_DIRECTORIES=" + root.parent_path().string(),
+            "GCM_INTERACTIVE=never"};
 }
 
-bool run_git(const fs::path& root, const std::vector<std::string>& args, std::string& output, std::string& error,
-             bool& truncated, int& exit_code) {
+bool set_cloexec(int fd) {
+    const int flags = fcntl(fd, F_GETFD);
+    return flags >= 0 && fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == 0;
+}
+
+bool spawn_git_raw(const fs::path& root, const std::vector<std::string>& git_args, std::string& output,
+                   std::string& error, bool& truncated, int& exit_code) {
     truncated = false;
     output.clear();
     exit_code = 1;
-    if (!allow_git_inspect(args)) {
-        error = "git inspection refused";
-        return false;
-    }
     const auto git = find_git_exe();
     if (git.empty()) {
         error = "git executable unavailable";
         return false;
     }
-    std::vector<std::string> owned{git,
-                                   "--no-pager",
-                                   "--no-optional-locks",
-                                   "-c",
-                                   "core.hooksPath=/dev/null",
-                                   "-c",
-                                   "core.fsmonitor=false",
-                                   "-c",
-                                   "credential.helper=",
-                                   "-c",
-                                   "protocol.allow=never",
-                                   "-C",
-                                   root.string()};
-    owned.insert(owned.end(), args.begin(), args.end());
+    std::vector<std::string> owned;
+    owned.push_back(git);
+    owned.insert(owned.end(), git_args.begin(), git_args.end());
     std::vector<char*> argv;
     argv.reserve(owned.size() + 1);
     for (auto& item : owned) argv.push_back(item.data());
@@ -1205,98 +1283,228 @@ bool run_git(const fs::path& root, const std::vector<std::string>& args, std::st
         error = "git pipe failed";
         return false;
     }
+    if (!set_cloexec(pipes[0]) || !set_cloexec(pipes[1])) {
+        close(pipes[0]);
+        close(pipes[1]);
+        error = "git pipe failed";
+        return false;
+    }
+    const int read_flags = fcntl(pipes[0], F_GETFL);
+    if (read_flags >= 0) fcntl(pipes[0], F_SETFL, read_flags | O_NONBLOCK);
     posix_spawn_file_actions_t actions;
-    if (posix_spawn_file_actions_init(&actions) != 0) {
+    posix_spawnattr_t attributes;
+    if (posix_spawn_file_actions_init(&actions) != 0 || posix_spawnattr_init(&attributes) != 0) {
         close(pipes[0]);
         close(pipes[1]);
         error = "git process failed";
         return false;
     }
     posix_spawn_file_actions_adddup2(&actions, pipes[1], STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, pipes[1], STDERR_FILENO);
     posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
     posix_spawn_file_actions_addclose(&actions, pipes[0]);
     posix_spawn_file_actions_addclose(&actions, pipes[1]);
+    long maxfd = sysconf(_SC_OPEN_MAX);
+    if (maxfd < 0 || maxfd > 1024) maxfd = 1024;
+    for (int fd = 3; fd < static_cast<int>(maxfd); ++fd) {
+        if (fd == pipes[0] || fd == pipes[1]) continue;
+        if (fcntl(fd, F_GETFD) != -1) posix_spawn_file_actions_addclose(&actions, fd);
+    }
+    posix_spawnattr_setpgroup(&attributes, 0);
+    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
     pid_t child = -1;
-    const int spawned = posix_spawn(&child, git.c_str(), &actions, nullptr, argv.data(), envp.data());
+    const int spawned = posix_spawn(&child, git.c_str(), &actions, &attributes, argv.data(), envp.data());
     posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attributes);
     close(pipes[1]);
     if (spawned != 0 || child < 1) {
         close(pipes[0]);
         error = "git process failed";
         return false;
     }
-    const auto started = std::chrono::steady_clock::now();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kGitTimeoutMs);
     std::string collected;
     char buffer[1024];
     bool timed_out = false;
+    bool exited = false;
+    int status = 0;
     while (true) {
-        pollfd pfd{};
-        pfd.fd = pipes[0];
-        pfd.events = POLLIN;
-        const int ready = poll(&pfd, 1, 20);
-        if (ready > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
-            const ssize_t got = read(pipes[0], buffer, sizeof(buffer));
-            if (got < 0) {
-                if (errno == EINTR) continue;
-                break;
-            }
-            if (got == 0) break;
+        if (!exited) {
+            const pid_t waited = waitpid(child, &status, WNOHANG);
+            if (waited == child) exited = true;
+        }
+        const ssize_t got = read(pipes[0], buffer, sizeof(buffer));
+        if (got > 0) {
             if (collected.size() + static_cast<std::size_t>(got) > kGitMaxOutput) {
                 collected.append(buffer, kGitMaxOutput - collected.size());
                 truncated = true;
-                kill(child, SIGKILL);
                 break;
             }
             collected.append(buffer, static_cast<std::size_t>(got));
             continue;
         }
-        int status = 0;
-        const pid_t waited = waitpid(child, &status, WNOHANG);
-        if (waited == child) {
-            while (true) {
-                const ssize_t got = read(pipes[0], buffer, sizeof(buffer));
-                if (got <= 0) break;
-                if (collected.size() + static_cast<std::size_t>(got) > kGitMaxOutput) {
-                    collected.append(buffer, kGitMaxOutput - collected.size());
-                    truncated = true;
-                    break;
-                }
-                collected.append(buffer, static_cast<std::size_t>(got));
-            }
-            if (WIFEXITED(status)) exit_code = WEXITSTATUS(status);
-            else exit_code = 1;
-            close(pipes[0]);
-            output = collected;
-            return true;
-        }
-        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                 std::chrono::steady_clock::now() - started)
-                                 .count();
-        if (elapsed > static_cast<long long>(kGitTimeoutMs)) {
+        if (got < 0 && errno == EINTR) continue;
+        if (exited && (got == 0 || errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        if (std::chrono::steady_clock::now() >= deadline) {
             timed_out = true;
-            kill(child, SIGKILL);
             break;
         }
-    }
-    int status = 0;
-    while (true) {
-        const pid_t waited = waitpid(child, &status, 0);
-        if (waited == child) break;
-        if (waited < 0 && errno == EINTR) continue;
-        break;
+        pollfd pfd{};
+        pfd.fd = pipes[0];
+        pfd.events = POLLIN;
+        poll(&pfd, 1, 20);
     }
     close(pipes[0]);
+    kill(-child, SIGKILL);
+    while (!exited && waitpid(child, &status, 0) < 0 && errno == EINTR) {
+    }
+    if (!exited) waitpid(child, &status, WNOHANG);
     if (timed_out) {
         error = "git inspection timed out";
         return false;
     }
     output = collected;
-    if (WIFEXITED(status)) exit_code = WEXITSTATUS(status);
+    if (truncated) exit_code = 0;
+    else if (WIFEXITED(status)) exit_code = WEXITSTATUS(status);
     else exit_code = 1;
     return true;
 }
 #endif
+
+bool collect_git_overrides(const fs::path& root, std::vector<std::string>& overrides, std::string& error) {
+    overrides.clear();
+#ifdef _WIN32
+    const std::string hooks = "core.hooksPath=NUL";
+#else
+    const std::string hooks = "core.hooksPath=/dev/null";
+#endif
+    overrides.push_back(hooks);
+    overrides.push_back("core.fsmonitor=false");
+    overrides.push_back("credential.helper=");
+    overrides.push_back("protocol.allow=never");
+    overrides.push_back("core.pager=cat");
+    overrides.push_back("diff.external=");
+    overrides.push_back("core.sshCommand=");
+    overrides.push_back("submodule.recurse=false");
+    std::string names;
+    bool clipped = false;
+    int code = 1;
+    const std::vector<std::string> list_args{"--no-pager",
+                                             "--no-optional-locks",
+                                             "-c",
+                                             hooks,
+                                             "-c",
+                                             "core.fsmonitor=false",
+                                             "-c",
+                                             "alias.config=",
+                                             "-C",
+                                             path_utf8(root),
+                                             "config",
+                                             "-z",
+                                             "--name-only",
+                                             "--get-regexp",
+                                             "^(filter\\.|alias\\.|diff\\.|pager\\.|include\\.|includeif\\.|credential\\.helper|core\\.(pager|fsmonitor|hookspath|sshcommand|editor|attributesfile|excludesfile)|sequence\\.editor|gpg\\.program|uploadpack\\.packobjectshook)"};
+    if (!spawn_git_raw(root, list_args, names, error, clipped, code) || clipped || (code != 0 && code != 1)) {
+        error = "git configuration unreadable";
+        return false;
+    }
+    std::set<std::string> drivers;
+    std::size_t start = 0;
+    for (std::size_t i = 0; i <= names.size(); ++i) {
+        if (i != names.size() && names[i] != '\0') continue;
+        if (i == start) {
+            start = i + 1;
+            continue;
+        }
+        const std::string key = names.substr(start, i - start);
+        start = i + 1;
+        if (unsafe_git_config_token(key)) {
+            error = "unsupported git configuration name";
+            return false;
+        }
+        if (starts_with_folded(key, "include.") || starts_with_folded(key, "includeif.")) {
+            error = "repository include configuration refused";
+            return false;
+        }
+        if (starts_with_folded(key, "filter.") &&
+            (ends_with_folded(key, ".clean") || ends_with_folded(key, ".smudge") || ends_with_folded(key, ".process") ||
+             ends_with_folded(key, ".required"))) {
+            const auto last = key.rfind('.');
+            if (last == std::string::npos || last < 8) {
+                error = "unsupported git filter name";
+                return false;
+            }
+            drivers.insert(key.substr(0, last));
+            continue;
+        }
+        if (starts_with_folded(key, "alias.") || starts_with_folded(key, "pager.") ||
+            fold_ascii(key) == "diff.external" || ends_with_folded(key, ".command") ||
+            ends_with_folded(key, ".textconv") || fold_ascii(key) == "credential.helper" ||
+            fold_ascii(key) == "core.pager" || fold_ascii(key) == "core.sshcommand" ||
+            fold_ascii(key) == "core.editor" || fold_ascii(key) == "core.attributesfile" ||
+            fold_ascii(key) == "core.excludesfile" || fold_ascii(key) == "sequence.editor" ||
+            fold_ascii(key) == "gpg.program" || fold_ascii(key) == "uploadpack.packobjectshook") {
+            overrides.push_back(key + "=");
+        }
+        if (overrides.size() + drivers.size() * 4 > kGitMaxOverrides) {
+            error = "git configuration exceeds inspection limit";
+            return false;
+        }
+    }
+    for (const auto& driver : drivers) {
+        overrides.push_back(driver + ".clean=");
+        overrides.push_back(driver + ".smudge=");
+        overrides.push_back(driver + ".process=");
+        overrides.push_back(driver + ".required=false");
+    }
+    return true;
+}
+
+bool run_git(const fs::path& root, const std::vector<std::string>& args, std::string& output, std::string& error,
+             bool& truncated, int& exit_code) {
+    truncated = false;
+    output.clear();
+    exit_code = 1;
+    if (!allow_git_inspect(args)) {
+        error = "git inspection refused";
+        return false;
+    }
+    std::vector<std::string> overrides;
+    if (!collect_git_overrides(root, overrides, error)) return false;
+    std::vector<std::string> git_args{"--no-pager", "--no-optional-locks"};
+    for (const auto& item : overrides) {
+        git_args.push_back("-c");
+        git_args.push_back(item);
+    }
+    git_args.push_back("-C");
+    git_args.push_back(path_utf8(root));
+    const bool names_only = std::find(args.begin(), args.end(), "--name-status") != args.end();
+    const auto dashes = std::find(args.begin(), args.end(), "--");
+    git_args.insert(git_args.end(), args.begin(), dashes);
+    if (!args.empty() && args[0] == "status") git_args.push_back("--ignore-submodules=all");
+    if (!args.empty() && args[0] == "diff") git_args.push_back("--ignore-submodules=all");
+    if (!args.empty() && (args[0] == "diff" || args[0] == "show") && !names_only) {
+        git_args.push_back("--");
+        if (dashes != args.end() && dashes + 1 != args.end()) {
+            git_args.insert(git_args.end(), dashes + 1, args.end());
+        } else {
+            git_args.push_back(".");
+        }
+        git_args.push_back(":(exclude,icase,glob)**/.env");
+        git_args.push_back(":(exclude,icase,glob)**/.env.*");
+        git_args.push_back(":(exclude,icase,glob)**/id_rsa");
+        git_args.push_back(":(exclude,icase,glob)**/id_ed25519");
+        git_args.push_back(":(exclude,icase,glob)**/id_ecdsa");
+        git_args.push_back(":(exclude,icase,glob)**/credentials");
+        git_args.push_back(":(exclude,icase,glob)**/credentials.json");
+        git_args.push_back(":(exclude,icase,glob)**/.git-credentials");
+        git_args.push_back(":(exclude,icase,glob)**/.netrc");
+        git_args.push_back(":(exclude,icase,glob)**/.npmrc");
+    } else if (dashes != args.end()) {
+        git_args.insert(git_args.end(), dashes, args.end());
+    }
+    return spawn_git_raw(root, git_args, output, error, truncated, exit_code);
+}
 
 bool git_text(const fs::path& root, const std::vector<std::string>& args, std::string& output, std::string& error,
               bool& truncated) {
@@ -1377,6 +1585,29 @@ std::string redact_git_path(const std::string& path) {
     return path;
 }
 
+std::string redact_name_status_line(std::string line) {
+    const auto tab = line.find('\t');
+    if (tab == std::string::npos) return line;
+    std::string path = line.substr(tab + 1);
+    const auto arrow = path.find(" -> ");
+    if (arrow != std::string::npos) {
+        return line.substr(0, tab + 1) + redact_git_path(path.substr(0, arrow)) + " -> " +
+               redact_git_path(path.substr(arrow + 4));
+    }
+    return line.substr(0, tab + 1) + redact_git_path(path);
+}
+
+bool diff_header_secret(const std::string& line) {
+    if (line.compare(0, 11, "diff --git ") != 0) return false;
+    std::istringstream in(line.substr(11));
+    std::string left;
+    std::string right;
+    if (!(in >> left >> right)) return false;
+    if (left.compare(0, 2, "a/") == 0) left = left.substr(2);
+    if (right.compare(0, 2, "b/") == 0) right = right.substr(2);
+    return credential_name(fs::path(left)) || credential_name(fs::path(right));
+}
+
 void emit_status_paths(std::ostringstream& payload, const std::string& porcelain, bool& truncated, std::size_t& staged,
                        std::size_t& unstaged, std::size_t& untracked) {
     std::istringstream in(porcelain);
@@ -1438,8 +1669,11 @@ ExtensionResponse git_workspace_invoke(const ExtensionRequest& request) {
     if (path_it != request.args.end() && !path_it->second.empty()) {
         fs::path confined_path;
         if (!confine_path(root, path_it->second, confined_path, error)) return files_error(request.id, error);
-        if (path_it->second.find("..") != std::string::npos) {
+        if (!safe_git_path_arg(path_it->second) || path_it->second.find("..") != std::string::npos) {
             return files_error(request.id, "path outside authorised workspace");
+        }
+        if (credential_name(fs::path(path_it->second))) {
+            return files_error(request.id, "credential path refused");
         }
     }
 
@@ -1576,14 +1810,19 @@ ExtensionResponse git_workspace_invoke(const ExtensionRequest& request) {
                 return files_error(request.id, "invalid revision");
             }
         } else if (revision == "STAGED") {
-            git_text(toplevel, {"diff", "--cached", "--name-status", "--no-ext-diff", "--no-textconv"}, names, error,
-                     truncated);
+            if (!git_text(toplevel, {"diff", "--cached", "--name-status", "--no-ext-diff", "--no-textconv"}, names, error,
+                          truncated)) {
+                return files_error(request.id, "git diff failed");
+            }
         } else if (revision == "WORKTREE" || request.op == "diff") {
             if (revision == "WORKTREE" || revision == "STAGED") {
-                git_text(toplevel, {"diff", "--name-status", "--no-ext-diff", "--no-textconv"}, names, error, truncated);
-            } else {
-                git_text(toplevel, {"diff-tree", "--root", "--no-commit-id", "--name-status", "-r", revision}, names,
-                         error, truncated);
+                if (!git_text(toplevel, {"diff", "--name-status", "--no-ext-diff", "--no-textconv"}, names, error,
+                              truncated)) {
+                    return files_error(request.id, "git diff failed");
+                }
+            } else if (!git_text(toplevel, {"diff-tree", "--root", "--no-commit-id", "--name-status", "-r", revision},
+                                 names, error, truncated)) {
+                return files_error(request.id, "git diff failed");
             }
         }
         std::istringstream name_in(names);
@@ -1596,7 +1835,7 @@ ExtensionResponse git_workspace_invoke(const ExtensionRequest& request) {
                 truncated = true;
                 break;
             }
-            append_git_bounded(payload, "FILE " + line + "\n", truncated);
+            append_git_bounded(payload, "FILE " + redact_name_status_line(line) + "\n", truncated);
             ++files;
         }
         std::vector<std::string> diff_args;
@@ -1607,16 +1846,21 @@ ExtensionResponse git_workspace_invoke(const ExtensionRequest& request) {
         } else {
             diff_args = {"show", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=2", "--format=", revision};
         }
-        if (path_it != request.args.end() && !path_it->second.empty() && !credential_name(fs::path(path_it->second))) {
+        if (path_it != request.args.end() && !path_it->second.empty()) {
             diff_args.push_back("--");
             diff_args.push_back(path_it->second);
         }
         std::string diff;
-        git_text(toplevel, diff_args, diff, error, truncated);
+        if (!git_text(toplevel, diff_args, diff, error, truncated)) {
+            return files_error(request.id, "git diff failed");
+        }
         std::istringstream diff_in(diff);
         std::size_t lines = 0;
+        bool skip_secret = false;
         while (std::getline(diff_in, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.compare(0, 11, "diff --git ") == 0) skip_secret = diff_header_secret(line);
+            if (skip_secret) continue;
             if (lines >= kGitMaxDiffLines) {
                 truncated = true;
                 break;
@@ -2193,6 +2437,7 @@ ExtensionResponse build_evidence_invoke(const ExtensionRequest& request) {
 }
 
 constexpr std::size_t kIntegrityMaxPayload = 8192;
+constexpr std::size_t kIntegrityFooterReserve = 512;
 constexpr std::size_t kIntegrityMaxVisit = 1024;
 constexpr std::size_t kIntegrityMaxPackages = 32;
 constexpr std::size_t kIntegrityMaxEntries = 256;
@@ -2315,7 +2560,7 @@ bool integrity_timed_out(const std::chrono::steady_clock::time_point& start) {
 
 bool append_integrity_bounded(std::ostringstream& payload, const std::string& line, bool& truncated) {
     if (payload.tellp() >= 0 &&
-        static_cast<std::size_t>(payload.tellp()) + line.size() + 1 > kIntegrityMaxPayload) {
+        static_cast<std::size_t>(payload.tellp()) + line.size() + 1 > kIntegrityMaxPayload - kIntegrityFooterReserve) {
         truncated = true;
         return false;
     }
@@ -2409,6 +2654,20 @@ bool parse_sidecar_digest(const std::string& text, std::string& digest) {
     if (!hex64(token)) return false;
     digest = token;
     return true;
+}
+
+bool sidecar_binds_zip(const std::string& text, const std::string& expected) {
+    std::istringstream in(text);
+    std::string token;
+    std::string name;
+    if (!(in >> token)) return false;
+    std::getline(in >> std::ws, name);
+    while (!name.empty() && (name.back() == '\r' || name.back() == ' ' || name.back() == '\t')) name.pop_back();
+    if (!name.empty() && name.front() == '*') name.erase(0, 1);
+    if (name.empty()) return false;
+    const auto slash = name.find_last_of("/\\");
+    if (slash != std::string::npos) name = name.substr(slash + 1);
+    return fold_ascii(name) == fold_ascii(expected);
 }
 
 bool zip_name_unsafe(const std::string& name) {
@@ -2973,7 +3232,8 @@ bool verify_one_package(const fs::path& root, const fs::path& zip, const std::st
             checksum_reason = "checksum sidecar unreadable";
         } else {
             std::string declared;
-            if (!parse_sidecar_digest(side_text, declared)) {
+            if (!parse_sidecar_digest(side_text, declared) ||
+                !sidecar_binds_zip(side_text, zip.filename().string())) {
                 checksum_state = "UNSUPPORTED";
                 checksum_reason = "incorrect checksum sidecar";
             } else if (declared != digest) {
@@ -3092,7 +3352,6 @@ bool verify_one_package(const fs::path& root, const fs::path& zip, const std::st
                              truncated);
     state = worse_state(state, package_state);
     if (integrity_rank(package_state) >= integrity_rank(state) || reason.empty()) reason = package_reason;
-    reason = package_reason;
     return true;
 }
 
@@ -3151,8 +3410,8 @@ ExtensionResponse evidence_integrity_invoke(const ExtensionRequest& request) {
             held.exit_code = 2;
             return held;
         }
-        append_integrity_bounded(payload, "STATE kind=complete packages=" + std::to_string(packages) + "\n", truncated);
-        append_integrity_bounded(payload, truncated ? "TRUNCATED yes\n" : "TRUNCATED no\n", truncated);
+        payload << "STATE kind=complete packages=" << packages << "\n"
+                << (truncated ? "TRUNCATED yes\n" : "TRUNCATED no\n");
         auto response = files_ok(request.id, payload.str());
         if (truncated) response.detail = "completed with truncation";
         return response;
@@ -3182,12 +3441,10 @@ ExtensionResponse evidence_integrity_invoke(const ExtensionRequest& request) {
             return files_error(request.id, error);
         }
     }
-    append_integrity_bounded(payload, "STATE kind=" + state + " reason=" + reason + "\n", truncated);
-    append_integrity_bounded(payload,
-                             "NOTE matching SHA-256 proves byte consistency with that checksum, not authorship or "
-                             "remote publication\n",
-                             truncated);
-    append_integrity_bounded(payload, truncated ? "TRUNCATED yes\n" : "TRUNCATED no\n", truncated);
+    payload << "STATE kind=" << state << " reason=" << reason << "\n"
+            << "NOTE matching SHA-256 proves byte consistency with that checksum, not authorship or "
+               "remote publication\n"
+            << (truncated ? "TRUNCATED yes\n" : "TRUNCATED no\n");
     auto response = integrity_result(request.id, state, reason, payload.str());
     if (truncated && response.ok) response.detail = "completed with truncation";
     return response;
@@ -3295,8 +3552,10 @@ void print_help() {
         << "  nanshe_extension_adapter files-demo --state <dir> --workspace <dir>\n"
         << "  nanshe_extension_adapter context-demo --state <dir> --workspace <dir>\n"
         << "  nanshe_extension_adapter git-demo --state <dir> --workspace <dir>\n"
+        << "  nanshe_extension_adapter git-security-demo --state <dir> --workspace <dir>\n"
         << "  nanshe_extension_adapter evidence-demo --state <dir> --workspace <dir>\n"
-        << "  nanshe_extension_adapter integrity-demo --state <dir> --workspace <dir>\n";
+        << "  nanshe_extension_adapter integrity-demo --state <dir> --workspace <dir>\n"
+        << "  nanshe_extension_adapter integrity-security-demo --state <dir> --workspace <dir>\n";
 }
 
 int cmd_demo(const std::string& state, const std::string& workspace) {
@@ -3764,6 +4023,131 @@ int cmd_git_demo(const std::string& state, const std::string& workspace) {
     return 0;
 }
 
+void set_process_env(const char* key, const char* value) {
+#ifdef _WIN32
+    SetEnvironmentVariableA(key, value);
+#else
+    if (value) setenv(key, value, 1);
+    else unsetenv(key);
+#endif
+}
+
+int cmd_git_security_demo(const std::string& state, const std::string& workspace) {
+    std::cout << "DEMO begin git_workspace security regression\n";
+    const fs::path root = workspace;
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+    const fs::path marker = fs::path(workspace).parent_path() / "filter_ran.txt";
+    fs::remove(marker, ec);
+    if (!write_text(root / "README.md", "willow\n") || !run_git_setup(root, {"init", "-b", "main"}) ||
+        !run_git_setup(root, {"config", "user.name", "Nanshe Fixture"}) ||
+        !run_git_setup(root, {"config", "user.email", "nanshe-fixture@local"}) ||
+        !run_git_setup(root, {"add", "README.md"}) || !run_git_setup(root, {"commit", "-m", "init"})) {
+        std::cout << "ERROR security fixture unwritable\n";
+        return 1;
+    }
+    const std::string marker_git = marker.generic_string();
+    if (!write_text(root / ".gitattributes", "* filter=x\n") ||
+        !run_git_setup(root, {"config", "filter.x.clean", "echo FILTER_RAN > " + marker_git}) ||
+        !run_git_setup(root, {"config", "filter.x.required", "true"}) ||
+        !run_git_setup(root, {"add", ".gitattributes"}) || !run_git_setup(root, {"commit", "-m", "attrs"})) {
+        std::cout << "ERROR filter fixture unwritable\n";
+        return 1;
+    }
+    fs::remove(marker, ec);
+    if (!write_text(root / "README.md", "willow changed\n")) return 1;
+    ExtensionRequest status;
+    status.id = kGitWorkspace;
+    status.op = "status";
+    status.state_dir = state;
+    status.args["root"] = workspace;
+    auto filtered = invoke_extension(status);
+    std::cout << render_response(filtered);
+    if (!filtered.ok || fs::exists(marker) || filtered.payload.find("FILTER_RAN") != std::string::npos) return 1;
+
+    const std::string secret = "willow-secret-token-m08r1";
+    if (!write_text(root / ".env", "SECRET=" + secret + "\n") || !run_git_setup(root, {"add", ".env"}) ||
+        !run_git_setup(root, {"commit", "-m", "secret"})) {
+        return 1;
+    }
+    if (!write_text(root / ".env", "SECRET=" + secret + "-changed\n")) return 1;
+    ExtensionRequest diff;
+    diff.id = kGitWorkspace;
+    diff.op = "diff";
+    diff.state_dir = state;
+    diff.args["root"] = workspace;
+    diff.args["rev"] = "WORKTREE";
+    auto leaked = invoke_extension(diff);
+    std::cout << render_response(leaked);
+    if (!leaked.ok || leaked.payload.find(secret) != std::string::npos) return 1;
+    ExtensionRequest show;
+    show.id = kGitWorkspace;
+    show.op = "show";
+    show.state_dir = state;
+    show.args["root"] = workspace;
+    show.args["rev"] = "HEAD";
+    auto shown = invoke_extension(show);
+    std::cout << render_response(shown);
+    if (!shown.ok || shown.payload.find(secret) != std::string::npos) return 1;
+    ExtensionRequest secret_path = diff;
+    secret_path.args["path"] = ".env";
+    auto refused_secret = invoke_extension(secret_path);
+    std::cout << render_response(refused_secret);
+    if (refused_secret.ok || refused_secret.detail.find("credential") == std::string::npos) return 1;
+    ExtensionRequest colon = diff;
+    colon.args["path"] = ":/README.md";
+    auto refused_colon = invoke_extension(colon);
+    std::cout << render_response(refused_colon);
+    if (refused_colon.ok) return 1;
+
+    if (!run_git_setup(root, {"config", "alias.diff", "!echo ALIAS_DIFF_RAN"}) ||
+        !run_git_setup(root, {"config", "alias.status", "!echo ALIAS_STATUS_RAN"})) {
+        return 1;
+    }
+    auto aliased = invoke_extension(diff);
+    std::cout << render_response(aliased);
+    if (!aliased.ok || aliased.payload.find("ALIAS_DIFF_RAN") != std::string::npos) return 1;
+    auto aliased_status = invoke_extension(status);
+    if (!aliased_status.ok || aliased_status.payload.find("ALIAS_STATUS_RAN") != std::string::npos) return 1;
+
+    set_process_env("GIT_TRACE", "1");
+    auto traced = invoke_extension(status);
+    set_process_env("GIT_TRACE", nullptr);
+    std::cout << render_response(traced);
+    if (!traced.ok) return 1;
+    const fs::path trace_file = fs::path(workspace).parent_path() / "git-trace.txt";
+    fs::remove(trace_file, ec);
+    set_process_env("GIT_TRACE", trace_file.string().c_str());
+    auto traced_file = invoke_extension(status);
+    set_process_env("GIT_TRACE", nullptr);
+    if (!traced_file.ok || fs::exists(trace_file)) return 1;
+
+    if (!run_git_setup(root, {"config", "filter.x.clean", "sleep 12"})) return 1;
+    const auto started = std::chrono::steady_clock::now();
+    auto timed = invoke_extension(diff);
+    const auto elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+    std::cout << "TIMEOUT_ELAPSED_MS " << elapsed << "\n";
+    std::cout << render_response(timed);
+    if (!timed.ok || elapsed > 8000) return 1;
+
+    if (!run_git_setup(root, {"config", "diff.algorithm", "bogus"})) return 1;
+    auto failed_diff = invoke_extension(diff);
+    std::cout << render_response(failed_diff);
+    if (failed_diff.ok || (failed_diff.detail.find("git diff failed") == std::string::npos &&
+                           failed_diff.detail.find("git status failed") == std::string::npos)) {
+        return 1;
+    }
+
+    auto disabled = set_extension_enabled(state, kGitWorkspace, false);
+    auto refused = invoke_extension(status);
+    auto enabled = set_extension_enabled(state, kGitWorkspace, true);
+    if (!disabled.ok || refused.status != "refused" || !enabled.ok) return 1;
+    std::cout << "DEMO complete git_workspace security regression\n";
+    return 0;
+}
+
 int cmd_evidence_demo(const std::string& state, const std::string& workspace) {
     std::cout << "DEMO begin Core-facing build_evidence workflow\n";
     const fs::path root = workspace;
@@ -4001,6 +4385,80 @@ bool write_sidecar_for(const fs::path& zip) {
     std::string error;
     if (!stream_sha256_file(zip, kIntegrityMaxArchive, hex, error, std::chrono::steady_clock::now())) return false;
     return write_text(fs::path(zip.string() + ".sha256"), hex + "  " + zip.filename().string() + "\n");
+}
+
+int cmd_integrity_security_demo(const std::string& state, const std::string& workspace) {
+    std::cout << "DEMO begin evidence_integrity security regression\n";
+    const fs::path root = workspace;
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "valid", ec);
+    const std::string manifest = "source_head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+    if (!write_demo_zip(root / "valid" / "pkg.zip", {{"manifest.txt", manifest, 0}, {"notes.txt", "willow\n", 0}}) ||
+        !write_sidecar_for(root / "valid" / "pkg.zip") ||
+        !write_text(root / "valid" / "receipt.md", "commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")) {
+        return 1;
+    }
+    ExtensionRequest verify;
+    verify.id = kEvidenceIntegrity;
+    verify.op = "verify";
+    verify.state_dir = state;
+    verify.args["root"] = workspace;
+    verify.args["path"] = "valid/pkg.zip";
+    auto good = invoke_extension(verify);
+    std::cout << render_response(good);
+    if (!good.ok || good.payload.find("STATE kind=VERIFIED") == std::string::npos) return 1;
+
+    std::string hex;
+    std::string error;
+    if (!stream_sha256_file(root / "valid" / "pkg.zip", kIntegrityMaxArchive, hex, error,
+                            std::chrono::steady_clock::now())) {
+        return 1;
+    }
+    if (!write_text(root / "valid" / "pkg.zip.sha256", hex + "  other.zip\n")) return 1;
+    auto wrong_name = invoke_extension(verify);
+    std::cout << render_response(wrong_name);
+    if (wrong_name.ok || wrong_name.payload.find("STATE kind=VERIFIED") != std::string::npos) return 1;
+    if (!write_text(root / "valid" / "pkg.zip.sha256", hex + "\n")) return 1;
+    auto hash_only = invoke_extension(verify);
+    std::cout << render_response(hash_only);
+    if (hash_only.ok) return 1;
+    if (!write_sidecar_for(root / "valid" / "pkg.zip")) return 1;
+
+    const fs::path many = root / "many";
+    for (int i = 0; i < 24; ++i) {
+        const auto dir = many / ("package-with-a-very-long-directory-name-" + std::to_string(i));
+        fs::create_directories(dir, ec);
+        fs::copy_file(root / "valid" / "pkg.zip", dir / "pkg.zip", fs::copy_options::overwrite_existing, ec);
+        if (!write_sidecar_for(dir / "pkg.zip") ||
+            !write_text(dir / "receipt.md", "commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")) {
+            return 1;
+        }
+    }
+    if (!write_text(many / "package-with-a-very-long-directory-name-0" / "pkg.zip.sha256", hex + "  other.zip\n")) {
+        return 1;
+    }
+    ExtensionRequest folder;
+    folder.id = kEvidenceIntegrity;
+    folder.op = "verify";
+    folder.state_dir = state;
+    folder.args["root"] = workspace;
+    folder.args["path"] = "many";
+    auto bounded = invoke_extension(folder);
+    std::cout << render_response(bounded);
+    if (bounded.payload.find("STATE kind=") == std::string::npos ||
+        bounded.payload.find("NOTE matching SHA-256") == std::string::npos ||
+        bounded.payload.find("TRUNCATED yes") == std::string::npos) {
+        return 1;
+    }
+    if (bounded.ok || bounded.payload.find("STATE kind=VERIFIED") != std::string::npos) return 1;
+
+    auto disabled = set_extension_enabled(state, kEvidenceIntegrity, false);
+    auto refused = invoke_extension(verify);
+    auto enabled = set_extension_enabled(state, kEvidenceIntegrity, true);
+    if (!disabled.ok || refused.status != "refused" || !enabled.ok) return 1;
+    std::cout << "DEMO complete evidence_integrity security regression\n";
+    return 0;
 }
 
 int cmd_integrity_demo(const std::string& state, const std::string& workspace) {
@@ -4335,6 +4793,14 @@ int run_extension_adapter(int argc, char** argv) {
         }
         return cmd_git_demo(state, workspace);
     }
+    if (cmd == "git-security-demo") {
+        const char* workspace = arg_value(argc, argv, "--workspace");
+        if (!state || !workspace) {
+            print_help();
+            return 1;
+        }
+        return cmd_git_security_demo(state, workspace);
+    }
     if (cmd == "evidence-demo") {
         const char* workspace = arg_value(argc, argv, "--workspace");
         if (!state || !workspace) {
@@ -4350,6 +4816,14 @@ int run_extension_adapter(int argc, char** argv) {
             return 1;
         }
         return cmd_integrity_demo(state, workspace);
+    }
+    if (cmd == "integrity-security-demo") {
+        const char* workspace = arg_value(argc, argv, "--workspace");
+        if (!state || !workspace) {
+            print_help();
+            return 1;
+        }
+        return cmd_integrity_security_demo(state, workspace);
     }
     if (!state) {
         print_help();

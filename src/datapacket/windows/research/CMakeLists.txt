@@ -283,10 +283,12 @@ set(_adapter_cases
     adapter_git_status
     adapter_git_disable
     adapter_git_demo
+    adapter_git_security
     adapter_evidence_disable
     adapter_evidence_demo
     adapter_integrity_disable
-    adapter_integrity_demo)
+    adapter_integrity_demo
+    adapter_integrity_security)
 foreach(_case IN LISTS _adapter_cases)
     add_test(NAME "nanshe.win_research.pdfium_${_case}"
              COMMAND nanshe_extension_adapter_tests "${_case}")

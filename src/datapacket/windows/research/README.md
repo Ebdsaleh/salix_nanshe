@@ -174,7 +174,11 @@ nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m08 --id git_workspace
 nanshe_extension_adapter invoke --state %TEMP%\nanshe-ext-m08 --id git_workspace --op diff --root %TEMP%\nanshe-ext-m08-work --rev WORKTREE
 nanshe_extension_adapter disable --state %TEMP%\nanshe-ext-m08 --id git_workspace
 nanshe_extension_adapter enable --state %TEMP%\nanshe-ext-m08 --id git_workspace
+nanshe_extension_adapter git-security-demo --state %TEMP%\nanshe-ext-m08r1 --workspace %TEMP%\nanshe-ext-m08r1-work
+nanshe_extension_adapter integrity-security-demo --state %TEMP%\nanshe-ext-m08r1 --workspace %TEMP%\nanshe-ext-m08r1-pkg
 ```
+
+M08-R1 keeps inspection read-only and treats repositories as untrusted. User and system Git configuration are ignored. See `src/extensions/ExtensionContract.md` for the trust model and the legitimate workflows that change when global Git settings are not applied.
 
 ## PDFium real worker (opt-in)
 
