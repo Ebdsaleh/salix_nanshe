@@ -1,3 +1,4 @@
+#include <engine/llama/QuickChatBudget.h>
 #include <engine/llama/GraniteConversationEngine.h>
 #include <algorithm>
 #include <engine/llama/Granite33TextChat.h>
@@ -166,7 +167,8 @@ nanshe::core::GenerationResult GraniteConversationEngine::generate_stage(
         in.client_max_body_bytes = typed.client_max_body_bytes;
         in.client_deadline_ms = typed.client_deadline_ms;
         in.resource_token_ceiling = typed.max_total_tokens;
-        const TurnPlan p = plan_turn(in, policy);
+        const TurnPlan p = detail::stage_plan(in, policy, model_.backend_kind(),
+                                              typed.pressure && *typed.pressure);
         if (p.admitted) plan_text = describe_plan(p);
         return p;
     };
