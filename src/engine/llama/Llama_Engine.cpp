@@ -489,10 +489,15 @@ EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnReq
     };
     if (!batch.valid()) return failed("Error: Cannot allocate decode batch.");
 
-    // Cancellation during prefill (NANSHE-INTERRUPTIBLE-INFERENCE-M01). On ERIDU CPU a long
-    // prompt takes 20-26 s to prefill, before the first token boundary. Each 512-token batch
-    // is a checkpoint, and llama.cpp's abort callback lets the CPU backend stop inside a batch.
-    // The KV state left by an aborted batch is cleared at the start of the next request.
+    // A resident pressure probe also renews its non-revivable reservation.
+    // One 512-token CPU decode can outlive that reservation. Keep the physical
+    // allocation unchanged, but yield to the owner between smaller logical
+    // batches. Never call the observer from a llama kernel or a second thread.
+    const bool governed_cpu = backend == BackendKind::Cpu && request.pressure && *request.pressure;
+    std::size_t quantum = governed_cpu ? 64u : BatchTokens;
+    // A slow completed slice can only shorten later slices. This is a polling
+    // target, never a new deadline or authority to renew an expired lease.
+    constexpr std::uint64_t TargetSliceMs = 4000;
     auto interrupted = [&](StopReason reason) {
         EngineTurn t;
         t.result.outcome = reason == StopReason::Cancelled ? TurnOutcome::Cancelled : TurnOutcome::Failed;
@@ -535,8 +540,9 @@ EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnReq
         for (std::size_t offset = 0; offset < tokens.size();) {
             if (auto reason = stop(); reason != StopReason::None) return interrupted(reason);
             const auto take = std::min<std::size_t>(
-                BatchTokens, tokens.size() - offset);
+                quantum, tokens.size() - offset);
             detail::fill_prefill(batch, tokens, offset, take);
+            const auto slice_start = governed_cpu ? clock.now_ms() : 0;
             const int32_t decoded = llama_decode(pimpl->context, batch.value);
             if (decoded == 0) evaluated += static_cast<std::uint32_t>(take);
             else uncertain = true;
@@ -545,6 +551,12 @@ EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnReq
                 return failed("Error: Cannot decode prompt.");
             }
             offset += take;
+            if (governed_cpu && offset < tokens.size()) {
+                const auto elapsed = clock.now_ms() - slice_start;
+                if (elapsed > TargetSliceMs)
+                    quantum = std::max<std::size_t>(1, static_cast<std::size_t>(
+                        take * TargetSliceMs / elapsed));
+            }
         }
     }
     const std::uint64_t prefill_done = clock.now_ms();
