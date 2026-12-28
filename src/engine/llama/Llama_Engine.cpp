@@ -14,6 +14,7 @@
 #endif
 
 #include "LlamaDecodePort.h"
+#include "QuickChatBudget.h"
 #include "LlamaDevicePolicy.h"
 
 #include <algorithm>
@@ -378,6 +379,7 @@ std::string Llama_Engine::predict_impl(const std::string& input, bool parse_spec
 // ACTUAL token count. Used per history window so the window can be chosen for output room.
 struct Llama_Engine::PreparedTurn {
     bool admitted = false;
+    bool stage = false;
     EngineTurn refusal;
     std::vector<llama_token> tokens;
     nanshe::core::TurnPlan plan;
@@ -494,6 +496,20 @@ EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnReq
     // allocation unchanged, but yield to the owner between smaller logical
     // batches. Never call the observer from a llama kernel or a second thread.
     const bool governed_cpu = backend == BackendKind::Cpu && request.pressure && *request.pressure;
+    const bool phased = prepared.stage && governed_cpu && plan.intent == TaskIntent::QuickChat;
+    std::uint32_t completed_batches = 0;
+    std::uint64_t longest_batch_ms = 0;
+    auto phase_description = [&](std::uint64_t decode_deadline) {
+        auto text = describe_plan(plan);
+        if (phased) {
+            text += " threads=" + std::to_string(pimpl->threads) +
+                    " prefill_batches=" + std::to_string(completed_batches) +
+                    " max_batch_ms=" + std::to_string(longest_batch_ms) +
+                    " turn_deadline_ms=" + std::to_string(plan.deadline_ms) +
+                    " decode_deadline_ms=" + std::to_string(decode_deadline);
+        }
+        return text;
+    };
     std::size_t quantum = governed_cpu ? 64u : BatchTokens;
     // A slow completed slice can only shorten later slices. This is a polling
     // target, never a new deadline or authority to renew an expired lease.
@@ -508,7 +524,7 @@ EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnReq
         t.result.counters.prompt_tokens = static_cast<std::uint32_t>(count);
         t.result.counters.context_tokens = n_ctx;
         t.result.timings.prefill_ms = clock.now_ms() - started;
-        t.result.plan = describe_plan(plan);
+        t.result.plan = phase_description(0);
         return record(std::move(t));
     };
     auto stop = [&]() {
@@ -544,7 +560,11 @@ EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnReq
             detail::fill_prefill(batch, tokens, offset, take);
             const auto slice_start = governed_cpu ? clock.now_ms() : 0;
             const int32_t decoded = llama_decode(pimpl->context, batch.value);
-            if (decoded == 0) evaluated += static_cast<std::uint32_t>(take);
+            if (phased) longest_batch_ms = std::max(longest_batch_ms, clock.now_ms() - slice_start);
+            if (decoded == 0) {
+                evaluated += static_cast<std::uint32_t>(take);
+                ++completed_batches;
+            }
             else uncertain = true;
             if (auto reason = stop(); reason != StopReason::None) return interrupted(reason);
             if (decoded != 0) {
@@ -568,12 +588,13 @@ EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnReq
     // time including token sampling/decode; no GPU-only speed attribution.
     detail::LlamaTokenBackend port(pimpl->context, pimpl->vocab, sampler.get(), batch, MaxOutputBytes);
     const std::uint32_t capacity = std::min<std::uint32_t>(n_ctx, plan.context_tokens == 0 ? n_ctx : plan.context_tokens);
-    GenerationTurn turn(port, clock, static_cast<std::uint32_t>(count), capacity, plan.limits());
+    const auto limits = phased ? detail::decode_limits(plan, prefill_done) : plan.limits();
+    GenerationTurn turn(port, clock, static_cast<std::uint32_t>(count), capacity, limits);
     EngineTurn out;
     turn.set_preview(request.preview);
     out.result = run_generation_turn(turn, plan.continuation(), request.intent, backend, request.cancel, request.pressure);
     out.result.timings.prefill_ms = prefill_done - started;
-    out.result.plan = describe_plan(plan);
+    out.result.plan = phase_description(limits.deadline_ms);
     if (out.result.stop == StopReason::DecodeError)
         out.legacy_error = port.sample_failed ? "Error: Invalid token sampled." : "Error: Cannot decode next token.";
     else if (out.result.stop == StopReason::OutputBytes)
@@ -861,6 +882,7 @@ EngineTurn Llama_Engine::generate_stage(std::string_view system, std::string_vie
             return refuse("Error: Qwen4 native chat template is unavailable.", InferenceFailureCode::FormatRejected, DiagnosticCode::UnsupportedProfile);
     }
     PreparedTurn prepared = prepare_formatted(formatted, true, request);
+    prepared.stage = true;
     return run_prepared(prepared, request);   // fresh KV: no state shared with any other request
 }
 
