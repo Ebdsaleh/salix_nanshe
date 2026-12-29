@@ -609,8 +609,7 @@ int launch(int argc, char **argv) {
     }
     turn.policy = options(backend, std::vector<std::string>(argv + first, argv + argc));
     if (resident)
-        require(supervised && !turn.ledger.report && !turn.policy.gpuLayers &&
-                route == "chat" && network == "offline");
+        turn.policy.validateResident(supervised, turn.ledger.report, !turn.fixture && route == "chat" && network == "offline");
     turn.online = network == "online";
     turn.scriptedWeb = network == "scripted";
     require(network == "offline" || (turn.mode != Mode::Chat &&

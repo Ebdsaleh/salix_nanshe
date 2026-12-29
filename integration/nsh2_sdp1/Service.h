@@ -12,7 +12,10 @@ struct ModelPolicy {
     unsigned ramMiB = 0, loadMs = 120000;
     unsigned context = 2048, rssMiB = 0, vramMiB = 0;
     unsigned poolMiB = 0, poolVramMiB = 0, leaseMs = 30000, poolWaitMs = 0;
+    // Nonzero physical PCI bucket required for supervised resident CUDA.
+    unsigned cudaKey = 0;
     void validate(bool fixture) const;
+    void validateResident(bool supervised, bool report, bool offlineChat) const;
     std::vector<std::string> arguments(bool fixture) const;
 };
 ModelPolicy options(const std::string &backend, const std::vector<std::string> &args);

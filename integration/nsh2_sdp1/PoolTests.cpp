@@ -1,4 +1,6 @@
 #include "Reservations.h"
+#include "ResidentCuda.h"
+#include "Turn.h"
 #include "WinRuntimePolicy.h"
 #include <array>
 #include <future>
@@ -29,6 +31,32 @@ HostUse recovering(Id t) {
 }
 }
 int main() try {
+    {
+        ModelPolicy policy;
+        policy.validateResident(true, false, true);
+        policy.gpuLayers = 12;
+        const auto refused = [](const ModelPolicy &p) {
+            try { p.validateResident(true, false, true); } catch (...) { return true; }
+            return false;
+        };
+        CHECK_POOL(refused(policy));
+        policy.cudaKey = pciKey("0000:01:00.0");
+        policy.poolVramMiB = 4096;
+        const auto parsed = options("qwen4", policy.arguments(false));
+        parsed.validateResident(true, false, true);
+        CHECK_POOL(parsed.cudaKey == 257 && parsed.poolVramMiB == 4096 && parsed.gpuLayers == 12);
+        std::string proof = "requested_gpu_layers=12 configured_gpu_layers=12 cpu_fallback_used=no "
+                            "cuda_failure=none resident=yes cuda_placement_rejected=no cuda_pci=00000000:01:00.0";
+        CHECK_POOL(cudaPlacement(parsed, 257, proof, false));
+        CHECK_POOL(!cudaPlacement(parsed, 257, proof, true));
+        proof += " actual_gpu_layers=12 cuda_prefill_layers=12 cuda_decode_layers=12";
+        CHECK_POOL(cudaPlacement(parsed, 257, proof, true));
+        CHECK_POOL(!cudaPlacement(parsed, 258, proof, true));
+        CHECK_POOL(!cudaPlacement(parsed, 257, proof + " cpu_fallback_used=yes", true));
+        CHECK_POOL(!cudaPlacement(parsed, 257, proof.substr(0, proof.size()-1), true));
+        policy.gpuLayers = 0;
+        CHECK_POOL(refused(policy));
+    }
     constexpr Id mb = Id{1} << 20;
     {
         using namespace interop::win;
@@ -198,6 +226,29 @@ int main() try {
         CHECK_POOL(a.sample(p, u, l) == Limit::Device && !a.valid());
     }
     CHECK_POOL(Reservation::snapshot() == snapshot);
+    // Renew a loaded model through the actual resident path, then retire and re-admit.
+    for (int failure = 0; failure < 4; ++failure) {
+        Turn t;
+        t.policy = p;
+        t.policy.cudaKey = 257;
+        t.ledger = l;
+        t.ledger.limit = Limit::None;
+        t.ledger.deviceKey = 257;
+        t.ledger.buffers.device_total = 65 * mb;
+        t.ledger.buffers.total_vram = 4096 * mb;
+        DeviceSample live{1800 * mb, 4096 * mb, 257};
+        t.deviceProbe = [&] { return live; };
+        CHECK_POOL(t.renew(u) && t.reservation.valid());
+        CHECK_POOL(t.ledger.buffers.free_vram == live.available);
+        if (failure == 0) live.key = 258;
+        if (failure == 1) live.available = mb;
+        if (failure == 2) live.total = 0;
+        if (failure == 3) t.deviceProbe = {};
+        CHECK_POOL(!t.renew(u) && !t.reservation.valid() && t.ledger.limit == Limit::Device);
+        t.reservation.retire();
+        CHECK_POOL(Reservation::snapshot() == snapshot);
+    }
+    std::cout << "PASS resident PCI drift, VRAM pressure, lost telemetry, retire and re-admit" << std::endl;
     {
         auto gpuPolicy = p;
         gpuPolicy.poolMiB = 512;

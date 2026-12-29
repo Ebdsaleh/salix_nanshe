@@ -61,7 +61,7 @@ def commands(inbox, signal):
         post(None)
 
 
-def discover(exe, profile):
+def discover(exe, profile, layers=0, pci=None):
     def query(name):
         result = subprocess.run([exe, "--describe-" + name], stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=5, check=True)
@@ -77,11 +77,14 @@ def discover(exe, profile):
           and caps.get("max_prompt") == 1024 and caps.get("max_body") == 16384
           and type(caps.get("profiles")) is list and profile in caps["profiles"]
           and cpu.get("contract") == "nanshe.resources/1" and cpu.get("cpu_build") is True)
+    if layers:
+        check(caps.get("cuda_build") is True and cpu.get("cuda_device") is True
+              and 0 < (cpu.get("vram_free_bytes") or 0) <= (cpu.get("vram_total_bytes") or 0))
     mode = subprocess.run([exe, "--describe-resident-research"], stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, timeout=5, check=True).stdout.strip()
     check(mode in (b"live", b"scripted", b"unavailable"))
     return dict(resident_research=mode.decode("ascii"), service=caps["contract"], mask=48, experimental=True, profile=profile,
-                backend="cpu", online=False, evidence_integrity="held", max_prompt=1024, max_body=16384,
+                backend="cuda" if layers else "cpu", requested_layers=layers, cuda_pci=pci, online=False, evidence_integrity="held", max_prompt=1024, max_body=16384,
                 max_pairs=caps.get("max_pairs"), preview="SDP1", cancel=True, parallel=1)
 
 
@@ -111,7 +114,7 @@ class Connection(Session):
         self.ack_sequence = request.cancels + 1
         self.backend = {1: "cpu", 2: "cuda", 3: "unverified", 4: "mock"}[request.final[3]]
         self.diagnostic = int.from_bytes(request.final[32:36], "little")
-        check(self.backend in ("cpu", "unverified"))
+        # Session.exchange already validated placement before settlement.
         if request.outcome != 1:
             c.phase = "retiring"
             c.send("settling", outcome=request.outcome)
@@ -216,7 +219,7 @@ class Bridge:
         self.args.transition = False
         self.phase = "connecting"
         self.send("connecting")
-        self.capabilities = discover(self.args.endpoint, self.args.profile)
+        self.capabilities = discover(self.args.endpoint, self.args.profile, self.args.gpu_layers, self.args.cuda_pci)
         self.book = None
         self.conn = Connection(self)
         self.book = self.conn.book
@@ -309,7 +312,7 @@ class Bridge:
         candidate = None
         code = None
         try:
-            caps = discover(self.args.endpoint, self.args.profile)
+            caps = discover(self.args.endpoint, self.args.profile, self.args.gpu_layers, self.args.cuda_pci)
             self.args.transition = True
             candidate = Connection(self)
             if not candidate.port:

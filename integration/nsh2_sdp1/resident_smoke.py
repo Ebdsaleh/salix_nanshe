@@ -51,7 +51,7 @@ class Client:
         self.proc.stdin.flush()
 
     def next(self, *events):
-        raw = self.events.get(timeout=15)
+        raw = self.events.get(timeout=getattr(self, "event_timeout", 15))
         check(raw and len(raw) < 110000)
         e = json.loads(raw)
         self.seq += 1
@@ -64,11 +64,11 @@ class Client:
             raise AssertionError((events, e["event"], e.get("reason"), e.get("exit")))
         return e
 
-    def ready(self):
+    def ready(self, backend="cpu"):
         self.next("connecting")
         e = self.next("ready")
         c = e["capabilities"]
-        check(e["pid"] > 0 and e["remaining"] == 16 and c["backend"] == "cpu"
+        check(e["pid"] > 0 and e["remaining"] == 16 and c["backend"] == backend
               and c["mask"] == 48 and c["preview"] == "SDP1" and not c["online"])
         self.pid = e["pid"]
         return e

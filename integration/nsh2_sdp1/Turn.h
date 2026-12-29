@@ -19,9 +19,28 @@ struct Turn {
     Startup startup{};
     Ledger ledger;
     Reservation reservation;
+    // Sequential ownership passes between startup, worker and idle controller.
+    std::function<DeviceSample()> deviceProbe;
     bool renew(const HostUse &u) {
         if (ledger.limit != Limit::None)
             return false;
+        if (policy.cudaKey && ledger.buffers.device) {
+            try {
+                const auto device = deviceProbe();
+                if (device.key != policy.cudaKey || device.key != ledger.deviceKey ||
+                    device.total != ledger.buffers.total_vram ||
+                    !ledger.deviceRoom(policy, device.available, device.total, false))
+                    ledger.blocked(Limit::Device);
+                else
+                    ledger.buffers.free_vram = device.available;
+            } catch (...) {
+                ledger.blocked(Limit::Device);
+            }
+            if (ledger.limit != Limit::None) {
+                reservation.withdraw(u, ledger.buffers);
+                return false;
+            }
+        }
         const auto why = reservation.sample(policy, u, ledger);
         if (why == Limit::None)
             return true;

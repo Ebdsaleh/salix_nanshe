@@ -8,7 +8,12 @@
 
 namespace interop {
 using namespace core;
+void ModelPolicy::validateResident(bool supervised, bool report, bool offlineChat) const {
+    validate(false);
+    require(supervised && !report && offlineChat && ((gpuLayers != 0) == (cudaKey != 0)));
+}
 void ModelPolicy::validate(bool fixture) const {
+    require(!cudaKey || gpuLayers);
     require(poolWaitMs <= 5000 && (!fixture || !poolWaitMs));
     require(leaseMs >= 250 && leaseMs <= 30000 && (!poolVramMiB || gpuLayers));
     require(!fixture || (!poolMiB && !poolVramMiB && leaseMs == 30000));
@@ -45,6 +50,8 @@ std::vector<std::string> ModelPolicy::arguments(bool fixture) const {
         result.push_back("--threads=" + std::to_string(threads));
     if (modelMiB)
         result.push_back("--model-mib=" + std::to_string(modelMiB));
+    if (cudaKey)
+        result.push_back("--cuda-key=" + std::to_string(cudaKey));
     if (gpuLayers)
         result.push_back("--gpu-layers=" + std::to_string(gpuLayers));
     return result;
@@ -84,6 +91,8 @@ ModelPolicy options(const std::string &backend, const std::vector<std::string> &
             p.ramMiB = n;
         else if (!fixture && name == "--load-ms")
             p.loadMs = n;
+        else if (!fixture && name == "--cuda-key" && n)
+            p.cudaKey = n;
         else if (!fixture && name == "--gpu-layers")
             p.gpuLayers = n;
         else if (!fixture && name == "--threads")

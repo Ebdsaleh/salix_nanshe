@@ -54,7 +54,8 @@ template<class F> int checked(F f) noexcept {
 #define API_FN extern "C" __declspec(dllexport) int __cdecl
 static int start(bool defer, Operator **out, const wchar_t *exe, const wchar_t *path, const char *key,
                       const char *pin, const wchar_t *model, unsigned qwen, unsigned threads,
-                      unsigned tokens, unsigned pool, DWORD *pid) noexcept {
+                      unsigned tokens, unsigned pool, DWORD *pid, unsigned layers = 0,
+                      unsigned pci = 0, unsigned vram = 0) noexcept {
     return checked([&] {
         NSH_LOCAL_CHECK(out && !*out && exe && path && *path && key && pin && model && pid && qwen <= 1);
         Options o;
@@ -67,6 +68,9 @@ static int start(bool defer, Operator **out, const wchar_t *exe, const wchar_t *
         o.policy.qwen = qwen != 0;
         o.policy.threads = threads;
         o.policy.tokens = tokens;
+        o.policy.gpuLayers = layers;
+        o.policy.cudaKey = pci;
+        o.policy.poolVramMiB = vram;
         o.policy.poolMiB = pool;
         o.policy.poolWaitMs = pool ? 5000 : 0;
         auto instance = std::make_unique<Operator>(o, defer);
@@ -84,6 +88,15 @@ API_FN resident_begin(Operator **out, const wchar_t *exe, const wchar_t *path, c
                       const char *pin, const wchar_t *model, unsigned qwen, unsigned threads,
                       unsigned tokens, unsigned pool, DWORD *pid) noexcept {
     return start(true, out, exe, path, key, pin, model, qwen, threads, tokens, pool, pid);
+}
+// Additive ABI. Existing resident_start/resident_begin remain CPU only.
+API_FN resident_cuda(Operator **out, const wchar_t *exe, const wchar_t *path, const char *key,
+                     const char *pin, const wchar_t *model, unsigned qwen, unsigned threads,
+                     unsigned tokens, unsigned pool, unsigned layers, unsigned pci, unsigned vram,
+                     unsigned defer, DWORD *pid) noexcept {
+    if (!layers || layers > 128 || !pci || defer > 1) return -1;
+    return start(defer != 0, out, exe, path, key, pin, model, qwen, threads, tokens, pool,
+                 pid, layers, pci, vram);
 }
 // Buffer length is either input length or output capacity. Never share
 // ownership of a C++ object or a pending kernel buffer with Python.

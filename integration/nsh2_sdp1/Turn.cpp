@@ -1,4 +1,5 @@
 #include "Turn.h"
+#include "ResidentCuda.h"
 #include <chrono>
 #include <core/GenerationTurn.h>
 #include <core/Utf8Path.h>
@@ -45,11 +46,11 @@ class Tokens final : public ITokenBackend {
 using namespace nanshe::engine::llama;
 // Mirror Llama_Engine's strict selection of the first CUDA registry device.
 // Never use the process-local ordinal as a physical pool identity.
-DeviceSample selectedDevice() {
+DeviceSample selectedDevice(bool single) {
     const auto probe = Llama_Engine::probe_cuda();
     demand(probe.device, Start::Cuda);
     auto reg = ggml_backend_reg_by_name("CUDA");
-    demand(reg && ggml_backend_reg_dev_count(reg), Start::Cuda);
+    demand(reg && ggml_backend_reg_dev_count(reg) && (!single || ggml_backend_reg_dev_count(reg) == 1), Start::Cuda);
     auto dev = ggml_backend_reg_dev_get(reg, 0);
     demand(dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU, Start::Cuda);
     ggml_backend_dev_props props{};
@@ -73,7 +74,7 @@ class CheckLoad final : public LoadObserver {
                 fault = turn.policy.gpuLayers ? Start::Cuda : Start::Backend;
             if (point == LoadPoint::Device || (point == LoadPoint::Ready && turn.policy.gpuLayers)) {
                 if (point == LoadPoint::Device)
-                    demand(turn.ledger.deviceKey == selectedDevice().key, Start::DeviceBudget);
+                    demand(turn.ledger.deviceKey == turn.deviceProbe().key, Start::DeviceBudget);
                 demand(turn.ledger.deviceRoom(turn.policy, available, total, point == LoadPoint::Device),
                        Start::DeviceBudget);
             }
@@ -139,7 +140,14 @@ class Engine final : public IEngine, public ITypedEngine {
         const auto modified = std::filesystem::last_write_time(file);
         auto &ledger = turn.ledger;
         ledger.prepare(turn.policy, footprint, turn.startup);
-        turn.reservation.acquire(turn.policy, turn.startup, ledger, selectedDevice);
+        if (turn.policy.cudaKey)
+            demand(turn.policy.gpuLayers <= footprint.layers + 1u, Start::DeviceBudget);
+        turn.deviceProbe = [expected = turn.policy.cudaKey] {
+            const auto device = selectedDevice(expected != 0);
+            demand(!expected || expected == device.key, Start::DeviceBudget);
+            return device;
+        };
+        turn.reservation.acquire(turn.policy, turn.startup, ledger, turn.deviceProbe);
         turn.startup.check();
         const auto profile =
             turn.policy.qwen ? ConversationModelProfile::Qwen4 : ConversationModelProfile::Granite33;
@@ -152,6 +160,9 @@ class Engine final : public IEngine, public ITypedEngine {
         turn.startup.check();
         demand(pending->residency().loaded, Start::ModelLoad);
         const auto usage = pending->usage();
+        if (turn.policy.cudaKey)
+            demand(cudaPlacement(turn.policy, ledger.deviceKey, pending->backend_diagnostics(), false),
+                   Start::DeviceBudget);
         auto sample = observe(clock.now_ms());
         ledger.loaded = sample.rss;
         if (ledger.update(turn.policy, sample, clock.now_ms())) {
@@ -323,6 +334,27 @@ class Engine final : public IEngine, public ITypedEngine {
 #ifdef PACKET_LLAMA
         if (model) {
             auto result = model->generate_stage(systemText, composed, opts);
+            if (turn.policy.cudaKey && result.outcome == TurnOutcome::Completed) {
+                const auto &policy = turn.policy;
+                const auto &ledger = turn.ledger;
+                if (result.backend != BackendKind::VerifiedCuda ||
+                    !cudaPlacement(policy, ledger.deviceKey, model->backend_diagnostics(), true)) {
+                    turn.ledger.blocked(Limit::Device);
+                    turn.reservation.withdraw(observe(SteadyMonoClock{}.now_ms()), ledger.buffers);
+                    result.outcome = result.body.empty() ? TurnOutcome::Failed : TurnOutcome::Partial;
+                    result.stop = StopReason::DecodeError;
+                    result.check = StructureCheck::NotRun;
+                    result.backend = BackendKind::Unverified;
+                } else {
+                    turn.report("cuda " + std::to_string(policy.gpuLayers) + " " +
+                                std::to_string(ledger.deviceKey) + " " +
+                                std::to_string(ledger.buffers.device_model) + " " +
+                                std::to_string(ledger.buffers.device_total) + " " +
+                                std::to_string(result.timings.prefill_ms) + " " +
+                                std::to_string(result.timings.first_token_ms) + " " +
+                                std::to_string(result.timings.total_ms));
+                }
+            }
             // Recheck even when prefill and decode both finished between samples.
             if (poll(true) && result.outcome == TurnOutcome::Completed) {
                 result.outcome = result.body.empty() ? TurnOutcome::Failed : TurnOutcome::Partial;

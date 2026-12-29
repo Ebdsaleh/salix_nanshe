@@ -14,13 +14,18 @@ class WindowsPort:
         u = c.c_uint32
         pid = u()
         launch = self.dll.resident_begin if getattr(args, "transition", False) else self.dll.resident_start
+        gpu = getattr(args, "gpu_layers", 0)
+        if gpu:
+            launch = self.dll.resident_cuda
         launch.argtypes = [
             c.POINTER(c.c_void_p), c.c_wchar_p, c.c_wchar_p, c.c_char_p, c.c_char_p,
-            c.c_wchar_p, u, u, u, u, c.POINTER(u)]
+            c.c_wchar_p, u, u, u, u] + [u] * (4 if gpu else 0) + [c.POINTER(u)]
         self.dll.resident_io.argtypes = [c.c_void_p, c.c_char, c.c_void_p, u, u]
         self.dll.resident_close.argtypes = [c.c_void_p]
         values = (args.threads, args.tokens, args.pool_mib or 0)
-        check(all(0 <= v < 2**32 for v in values) and args.tokens > 0)
+        if gpu:
+            values += (gpu, args.cuda_key, args.pool_vram_mib or 0, int(getattr(args, "transition", False)))
+        check(all(0 <= v < 2**32 for v in values))
         if launch(c.byref(self.handle), str(exe), str(args.store.absolute()),
                                    args.key.encode(), args.pin.encode(), str(args.model.absolute()),
                                    args.profile == "qwen4", *values, c.byref(pid)):

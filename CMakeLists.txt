@@ -725,8 +725,10 @@ if(NANSHE_CUDA_BUILD AND WIN32)
         nanshe.llama.granite_template_conformance
         nanshe.llama.granite_history_template
         nanshe.windows_model_loopback.unavailable_model)
-    set_tests_properties(${_nanshe_cuda_runtime_tests} PROPERTIES
-        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${CUDAToolkit_ROOT}/bin")
+    if(BUILD_TESTING)
+        set_tests_properties(${_nanshe_cuda_runtime_tests} PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${CUDAToolkit_ROOT}/bin")
+    endif()
 endif()
 
 message(STATUS "Nanshe runtime enabled: ${NANSHE_BUILD_RUNTIME}")

@@ -29,7 +29,7 @@ def emit(event, **values):
     if not INTERACTIVE:
         print(json.dumps(dict(event=event, **values), ensure_ascii=True), flush=True)
     elif event == "ready":
-        print("Offline CPU ready. Enter a prompt. Ctrl+C stops generation. /quit exits.")
+        print("Offline", values["backend"].upper(), "ready. Enter a prompt. Ctrl+C stops generation. /quit exits.")
     elif event == "accepted":
         print("Nanshe (preview)> ", end="", flush=True)
     elif event == "preview":
@@ -147,6 +147,9 @@ class Session:
         self.key, self.model = args.key, args.model
         self.book = Accounting(self.key, self.client.epoch if hasattr(self, "client") else secrets.token_hex(16),
                                args.profile)
+        self.layers = getattr(args, "gpu_layers", 0)
+        if self.layers:
+            self.book.meta.update(backend="cuda", requested_layers=self.layers, pci_key=args.cuda_key)
         self.serial, self.stop = None, False
         self.peer = Tests(args.store, args.endpoint, Codec())
         self.peer.pins[self.key] = args.pin
@@ -163,6 +166,12 @@ class Session:
         argv = [args.endpoint, launch, args.store, args.key, args.pin, "chat", "offline",
                 args.profile, args.model, ",".join(map(str, fds)), "--startup-v1",
                 "--threads=" + str(args.threads), "--tokens=" + str(args.tokens)]
+        if not args.tokens:
+            argv.pop()  # use the engine's adaptive generation policy
+        if self.layers:
+            argv.extend(["--gpu-layers=" + str(self.layers), "--cuda-key=" + str(args.cuda_key)])
+            if args.pool_vram_mib:
+                argv.append("--pool-vram-mib=" + str(args.pool_vram_mib))
         if args.pool_mib:
             argv += ["--pool-mib=" + str(args.pool_mib), "--pool-wait-ms=5000"]
         try:
@@ -270,6 +279,7 @@ class Session:
             request.result()
         if request.outcome == 1:
             check(request.body.startswith(request.preview))
+        validate_backend(request.final[3], request.outcome, self.layers)
         self.settling(request)
         request.ack()
         if request.outcome == 1:
@@ -284,7 +294,7 @@ class Session:
 
     def run(self):
         check(self.notice(125) == b"\0")
-        emit("ready", pid=self.proc.pid, key=self.key, backend="cpu", turns=16)
+        emit("ready", pid=self.proc.pid, key=self.key, backend=self.book.meta["backend"], turns=16)
         channels = iter(self.channels)
         while len(self.book.turns) < len(self.channels):
             if INTERACTIVE:
@@ -321,6 +331,25 @@ class Session:
         return self.proc.wait(timeout=12)
 
 
+def validate_backend(backend, outcome, layers):
+    check(backend == (2 if layers else 1) or (backend == 3 and outcome != 1))
+
+
+def device_key(pci):
+    m = re.fullmatch(r"(?:0000)?([0-9a-fA-F]{4}):([0-9a-fA-F]{2}):([01][0-9a-fA-F])[.]([0-7])", pci)
+    check(m)
+    domain, bus, device, function = (int(v, 16) for v in m.groups())
+    key = 1 + (domain << 16 | bus << 8 | device << 3 | function)
+    check(key < 2**32)
+    return key
+
+
+def device_options(p):
+    p.add_argument("--gpu-layers", type=int, default=0)
+    p.add_argument("--cuda-pci", help="required physical PCI address for positive offload")
+    p.add_argument("--pool-vram-mib", type=int)
+
+
 def arguments(*, catalog=False):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("endpoint", type=Path)
@@ -332,12 +361,18 @@ def arguments(*, catalog=False):
     p.add_argument("--threads", type=int, default=2)
     p.add_argument("--tokens", type=int, default=128)
     p.add_argument("--pool-mib", type=int)
+    device_options(p)
     if catalog:
         p.add_argument("--catalog", type=Path)
     args = p.parse_args()
     check(re.fullmatch("[a-f0-9]{32}", args.key) and int(args.key, 16))
     check(args.pin == "new" or re.fullmatch("[a-f0-9]{64}", args.pin))
-    check(args.pool_mib is None or args.pool_mib > 0)
+    check(args.pool_mib is None or 0 < args.pool_mib < 2**32)
+    check(1 <= args.threads <= 4 and 0 <= args.tokens < 2**32)
+    check(0 <= args.gpu_layers <= 128 and bool(args.gpu_layers) == (args.cuda_pci is not None))
+    check(args.pool_vram_mib is None or (args.gpu_layers and 0 < args.pool_vram_mib < 2**32))
+    check(not args.gpu_layers or not getattr(args, "catalog", None))
+    args.cuda_key = device_key(args.cuda_pci) if args.gpu_layers else 0
     if os.name != "nt":
         args.store.mkdir(mode=0o700, exist_ok=True)
     return args

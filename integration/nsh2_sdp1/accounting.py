@@ -94,6 +94,16 @@ class Accounting:
                               provisional=ops[-1]["operation"] == "draft", superseded=False,
                               retried=False, input=None, output=None, complete=False, provenance="unknown"))
             ops[-1]["result"] = "active"
+        elif name == "cuda":
+            layers, key, weights, buffers, prefill, first, total = map(int, values)
+            call = ops[-1]["calls"][-1]
+            if ("cuda" in call or call["result"] != "active" or layers != self.meta["requested_layers"]
+                    or key != self.meta["pci_key"] or not 0 < weights <= buffers or min(prefill, first, total) < 0):
+                raise ValueError()
+            # Core emits this record only after matching both observed layer counts.
+            call["cuda"] = dict(prefill_layers=layers, decode_layers=layers, pci_key=key,
+                                device_weight_bytes=weights, device_buffer_bytes=buffers,
+                                prefill_ms=prefill, first_token_ms=first, total_ms=total)
         elif name == "call":
             n, evaluated, samples, out, uncertain, outcome, ms, stop = map(int, values)
             if min(n, evaluated, samples, out, ms) < 0 or evaluated > n or samples < out:

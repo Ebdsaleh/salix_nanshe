@@ -341,6 +341,7 @@ class Console:
             "remaining",e["remaining"],"research",self.mode,"RSS",book.get("resources",{}).get("rss_bytes"))
         if not self.verbose:
             return
+        say("Backend",caps.get("backend"),"layers",caps.get("requested_layers"),"PCI",caps.get("cuda_pci"))
         say("Effective",self.settings())
         self.verbose=False
         say("Roles",self.catalog.get("roles",{}),"routes",self.catalog.get("routes",{}))
@@ -426,6 +427,9 @@ class Console:
                 t=step["tokens"]
                 say("Step",step["id"],step["operation"],step["result"],"calls",t["calls"],
                     "input",t["input"],"output",t["output"],t["provenance"],step.get("reason",""))
+                for call in step["calls"]:
+                    if "cuda" in call:
+                        say("Verified CUDA",call["cuda"])
         elif name=="rejected":
             say("Refused",e["reason"])
             op=e.get("operation")
@@ -592,6 +596,8 @@ def main():
     action.add_argument("--attach",nargs=2,type=int,metavar=("READ_FD","WRITE_FD"))
     p.add_argument("--model",type=Path)
     p.add_argument("--profile",choices=["granite","qwen4"])
+    from resident import device_options
+    device_options(p)
     p.add_argument("--catalog",type=Path)
     p.add_argument("--workspace",type=Path)
     p.add_argument("--enable",help="Create new extension state only, comma-separated IDs")
@@ -610,7 +616,7 @@ def main():
         journal=Journal(store,args.key,args.pin)
         proc=None
         if args.attach:
-            check(not any((args.model,args.profile,args.catalog,args.workspace,args.enable)))
+            check(not any((args.model,args.profile,args.catalog,args.workspace,args.enable,args.gpu_layers,args.cuda_pci,args.pool_vram_mib)))
             check(all(fd>2 and stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in args.attach))
         else:
             check(args.profile and args.model)
@@ -621,6 +627,11 @@ def main():
         else:
             cmd=[sys.executable,"-B",Path(__file__).with_name("resident_client.py"),
                  args.start.resolve(),store,args.key,args.profile,args.model.resolve(),"--pin",journal.pin]
+            cmd.extend(["--gpu-layers",str(args.gpu_layers)])
+            if args.cuda_pci is not None:
+                cmd.extend(["--cuda-pci",args.cuda_pci])
+            if args.pool_vram_mib is not None:
+                cmd.extend(["--pool-vram-mib",str(args.pool_vram_mib)])
             if args.catalog:
                 cmd.extend(["--catalog",args.catalog])
             proc=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
