@@ -110,7 +110,7 @@ class CheckLoad final : public LoadObserver {
 #endif
 class Engine final : public IEngine, public ITypedEngine {
     Turn &turn;
-    const History &history;
+    std::function<std::vector<ConversationHistory::Message>()> snapshotOf;
 #ifdef PACKET_LLAMA
     std::unique_ptr<nanshe::engine::llama::GraniteConversationEngine> model;
     bool poll(bool force) {
@@ -131,7 +131,7 @@ class Engine final : public IEngine, public ITypedEngine {
     std::function<bool()> probe = [this] { return poll(false); };
 #endif
   public:
-    Engine(Turn &route, const History &h) : turn(route), history(h) {}
+    Engine(Turn &route, decltype(snapshotOf) read) : turn(route), snapshotOf(std::move(read)) {}
     bool load_model_asset(const std::string &path) override {
 #ifdef PACKET_LLAMA
         const SteadyMonoClock clock;
@@ -221,6 +221,10 @@ class Engine final : public IEngine, public ITypedEngine {
     }
     GenerationResult generate(std::string_view prompt, const TypedTurnOptions &opts) {
         std::string input(prompt);
+#ifdef NANSHE_EMBEDDED
+        // Embedding grants inference only. No extension or network authority.
+        constexpr auto route = Route::Chat;
+#else
         const auto route = plan(turn.permissions, input);
         turn.report("route");
         auto extension = [&](Route selected) {
@@ -264,7 +268,8 @@ class Engine final : public IEngine, public ITypedEngine {
 #endif
             if (!ok || opts.cancel->load()) return refuse();
         }
-        auto snapshot = history.context().snapshot();
+#endif
+        auto snapshot = snapshotOf();
         require(snapshot.size() % 2 == 0);
         std::vector<PairText> pairs;
         for (std::size_t i = 0; i < snapshot.size(); i += 2)
@@ -298,6 +303,7 @@ class Engine final : public IEngine, public ITypedEngine {
             return result;
         };
         auto answer = stage(route == Route::Inspect ? "draft" : "answer");
+#ifndef NANSHE_EMBEDDED
         if (answer.outcome == TurnOutcome::Completed) {
             if (route == Route::Inspect && uncertain(answer.body)) {
                 turn.report("superseded");
@@ -327,6 +333,7 @@ class Engine final : public IEngine, public ITypedEngine {
                 checkOutput(answer, false);
             }
         }
+#endif
         return answer;
     }
     GenerationResult infer(const std::string &composed, const TypedTurnOptions &opts, std::string_view prompt,
@@ -384,10 +391,19 @@ class Engine final : public IEngine, public ITypedEngine {
     }
 };
 } // namespace
+#ifdef NANSHE_EMBEDDED
+std::unique_ptr<core::ITypedEngine> makeEmbedded(
+    Turn &t, std::function<std::vector<core::ConversationHistory::Message>()> read) {
+    auto engine = std::make_unique<Engine>(t, std::move(read));
+    require(!t.fixture && !t.model.empty() && engine->load_model_asset(t.model));
+    return engine;
+}
+#else
 std::unique_ptr<core::IEngine> makeEngine(Turn &t, const History &h) {
-    auto engine = std::make_unique<Engine>(t, h);
+    auto engine = std::make_unique<Engine>(t, [&h] { return h.context().snapshot(); });
     if (!t.fixture)
         require(!t.model.empty() && engine->load_model_asset(t.model));
     return engine;
 }
+#endif
 } // namespace interop
