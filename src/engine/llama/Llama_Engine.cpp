@@ -6,6 +6,8 @@
 #include <llama.h>
 #ifdef NANSHE_PACKET_MEMORY
 #include <llama-ext.h>
+#elif defined(NANSHE_WITH_CUDA) && NANSHE_WITH_CUDA
+#include "../../../vendor/llama-cpp/src/llama-ext.h"
 #endif
 #include <ggml-backend.h>
 // OpenBSD's pre-existing nanshe-d directly compiles this translation unit.
@@ -63,6 +65,9 @@ struct Llama_Engine::Pimpl {
     llama_model* model = nullptr;
     llama_context* context = nullptr;
     ggml_backend_dev_t selected[2]{};
+    detail::CudaWork work{};
+    std::string pci = "none";
+    std::string gpu_failure = "none";
     const llama_vocab* vocab = nullptr;
     GpuOffloadPolicy gpu_policy{};
     bool cpu_fallback_used = false;
@@ -118,7 +123,32 @@ std::string Llama_Engine::backend_diagnostics() const {
             << (pimpl->gpu_free_bytes - pimpl->gpu_free_after_load_bytes);
     else
         out << " observed_device_free_delta_bytes=unavailable";
-    out << " actual_gpu_layers=UNVERIFIED"
+    const auto& work = pimpl->work;
+    out << " cuda_pci=" << pimpl->pci
+        << " cuda_failure=" << pimpl->gpu_failure
+        << " load_serial=" << pimpl->load_serial.load()
+        << " unload_count=" << pimpl->unload_count.load()
+        << " resident=" << (pimpl->resident.load() ? "yes" : "no")
+        << " cuda_prefill_layers=" << work.prefill_layers
+        << " cuda_decode_layers=" << work.decode_layers
+        << " cuda_placement_rejected=" << (work.rejected ? "yes" : "no");
+    if (pimpl->context) {
+        const auto u = usage();
+        char arch[48]{};
+        const auto length = llama_model_meta_val_str(pimpl->model, "general.architecture", arch, sizeof(arch));
+        const std::string_view id = length > 0 && static_cast<std::size_t>(length) < sizeof(arch)
+            ? std::string_view(arch, static_cast<std::size_t>(length)) : std::string_view{};
+        const bool safe = !id.empty() && id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-")
+            == std::string_view::npos;
+        out << " model_arch=" << (safe ? id : std::string_view{"unknown"})
+            << " model_parameters=" << llama_model_n_params(pimpl->model)
+            << " model_tensor_bytes=" << u.tensor_bytes
+            << " device_weight_bytes=" << u.device_model
+            << " device_buffer_bytes=" << u.device_total
+            << " device_free_now=" << u.free_vram;
+    }
+    out << " actual_gpu_layers=" << (work.prefill_layers && !work.rejected
+            ? std::to_string(work.prefill_layers) : "UNVERIFIED")
         << " status=" << pimpl->load_status;
     return out.str();
 }
@@ -134,6 +164,19 @@ std::string Llama_Engine::last_generation_metrics() const {
                 pimpl->generation_seconds);
     else
         out << " generated_tokens_per_second=unavailable";
+    if (pimpl->has_last_result) {
+        const auto& r = pimpl->last_result;
+        out << " prompt_tokens=" << r.counters.prompt_tokens
+            << " evaluated_input=" << r.counters.evaluated_input
+            << " sampled_tokens=" << r.counters.sampled
+            << " accepted_tokens=" << r.counters.accepted
+            << " prefill_ms=" << r.timings.prefill_ms
+            << " first_token_from_decode_ms=" << r.timings.first_token_ms
+            << " total_ms=" << r.timings.total_ms
+            << " terminal_reason=" << static_cast<unsigned>(r.stop)
+            << " cuda_prefill_layers=" << pimpl->work.prefill_layers
+            << " cuda_decode_layers=" << pimpl->work.decode_layers;
+    }
     return out.str();
 }
 
@@ -165,7 +208,7 @@ ModelUsage Llama_Engine::usage() const {
     use.device = probe.device != nullptr;
     use.free_vram = probe.free_bytes;
     use.total_vram = probe.total_bytes;
-#ifdef NANSHE_PACKET_MEMORY
+#if defined(NANSHE_PACKET_MEMORY) || NANSHE_WITH_CUDA
     // Pinned vendor extension. Report the allocated buffers separately from
     // logical tensor size and occupied sequence positions.
     for (const auto& entry : llama_get_memory_breakdown(pimpl->context)) {
@@ -187,6 +230,8 @@ ModelUsage Llama_Engine::usage() const {
 bool Llama_Engine::load_supervised(const std::string& asset_path, LoadObserver* observer) {
     unload_model_asset();
     pimpl->load_status = "invalid_model_path";
+    pimpl->gpu_failure = "none";
+    pimpl->pci = "none";
     pimpl->cpu_fallback_used = false;
     pimpl->configured_layers = 0;
     pimpl->model_layers = 0;
@@ -199,21 +244,24 @@ bool Llama_Engine::load_supervised(const std::string& asset_path, LoadObserver* 
     if (asset_path.empty() || !valid_gpu_policy(pimpl->gpu_policy))
         return false;
 
+    pimpl->load_status = "load_observer_veto";
     if (observer && !observer->proceed(LoadPoint::Backend)) return false;
-    const bool gpu_supported = pimpl->cuda_compiled && llama_supports_gpu_offload();
-    // An available GPU backend is necessary but NOT evidence of actual
-    // offloaded model layers; rely on llama.cpp's native per-layer logs.
-    // Legacy compatibility: retain default placement until physical comparison.
-    ggml_backend_dev_t legacy_gpu = gpu_supported
-        ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)
-        : nullptr;
-    auto gpu = legacy_gpu;
-    pimpl->selected[0] = nullptr;
-    if (observer) {
-        // Pin a single real CUDA device. The generic GPU class may contain
-        // non-CUDA backends. An explicit CPU request gets an empty device list.
-        gpu = pimpl->gpu_policy.layers > 0 ? detail::selected_cuda() : nullptr;
-        pimpl->selected[0] = gpu;
+    // Single visible CUDA ordinal, identical to Core's reservation probe.
+    // Neither generic GPU discovery nor an implicit split can choose a peer.
+    const int requested = pimpl->gpu_policy.layers;
+    auto gpu = requested > 0 ? detail::selected_cuda() : nullptr;
+    pimpl->gpu_failure = requested && !gpu ? "cuda_unavailable" : "none";
+    pimpl->pci = "none";
+    if (gpu) {
+        ggml_backend_dev_props props{};
+        ggml_backend_dev_get_props(gpu, &props);
+        const auto memory = detail::observe_device(gpu);
+        if (!memory.total_bytes || !memory.free_bytes || memory.free_bytes > memory.total_bytes) {
+            pimpl->gpu_failure = "cuda_memory_unavailable";
+            gpu = nullptr;
+        } else if (props.device_id) {
+            pimpl->pci = props.device_id;
+        }
     }
     if (gpu) {
         pimpl->gpu_runtime_available = true;
@@ -223,7 +271,6 @@ bool Llama_Engine::load_supervised(const std::string& asset_path, LoadObserver* 
         pimpl->gpu_free_bytes = probe.free_bytes;
         pimpl->gpu_total_bytes = probe.total_bytes;
     }
-    const int requested = pimpl->gpu_policy.layers;
     if (requested > 0 && !pimpl->gpu_runtime_available &&
         (observer || !pimpl->gpu_policy.allow_cpu_fallback)) {
         pimpl->load_status = "gpu_backend_unavailable_strict";
@@ -239,13 +286,15 @@ bool Llama_Engine::load_supervised(const std::string& asset_path, LoadObserver* 
         bool published = false;
         ~Pending() { if (!published) engine.unload_model_asset(); }
     } pending{*this};
-    const auto try_load = [this, &asset_path, observer](int layers) -> bool {
+    const auto try_load = [this, &asset_path, observer, gpu](int layers) -> bool {
+        pimpl->selected[0] = layers ? gpu : nullptr;
+        if (layers) pimpl->gpu_failure = "cuda_weights";
         llama_model_params model_params = llama_model_default_params();
         model_params.n_gpu_layers = layers;
+        model_params.devices = pimpl->selected;
+        model_params.split_mode = LLAMA_SPLIT_MODE_NONE;
+        model_params.main_gpu = layers ? 0 : -1;
         if (observer) {
-            model_params.devices = pimpl->selected;
-            model_params.split_mode = LLAMA_SPLIT_MODE_NONE;
-            model_params.main_gpu = layers ? 0 : -1;
             if (!observer->proceed(LoadPoint::Weights)) return false;
             model_params.progress_callback = [](float, void* opaque) noexcept {
                 return static_cast<LoadObserver*>(opaque)->proceed(LoadPoint::Tensor);
@@ -253,20 +302,42 @@ bool Llama_Engine::load_supervised(const std::string& asset_path, LoadObserver* 
             model_params.progress_callback_user_data = observer;
         }
         pimpl->model = llama_model_load_from_file(asset_path.c_str(), model_params);
-        if (!pimpl->model) return false;
+        if (!pimpl->model) {
+            pimpl->load_status = layers ? "gpu_model_load_failed" : "cpu_model_load_failed";
+            return false;
+        }
         if (observer && !observer->proceed(LoadPoint::Vocabulary)) return false;
         pimpl->vocab = llama_model_get_vocab(pimpl->model);
         if (!pimpl->vocab) {
+            pimpl->load_status = "vocabulary_unavailable";
             unload_model_asset();
             return false;
         }
         if (observer && !observer->proceed(LoadPoint::Context)) return false;
         llama_context_params context_params = llama_context_default_params();
         context_params.n_ctx = observer ? observer->context_tokens() : ContextTokens;
-        if (context_params.n_ctx < 256 || context_params.n_ctx > ContextTokens) return false;
-        if (observer && !layers) {
-            context_params.offload_kqv = false;
-            context_params.op_offload = false;
+        if (context_params.n_ctx < 256 || context_params.n_ctx > ContextTokens) {
+            pimpl->load_status = "context_limit";
+            return false;
+        }
+        context_params.offload_kqv = layers > 0;
+        context_params.op_offload = layers > 0;
+        if (layers) {
+            pimpl->gpu_failure = "cuda_device_mismatch";
+#if NANSHE_WITH_CUDA
+            if (llama_model_n_devices(pimpl->model) != 1 ||
+                llama_model_get_device(pimpl->model, 0) != gpu) return false;
+            auto& work = pimpl->work;
+            work.device = gpu;
+            work.blocks = llama_model_n_layer(pimpl->model);
+            if (work.blocks <= 0 || work.blocks == INT_MAX) return false;
+            work.expected = std::min(layers, work.blocks + 1);
+            context_params.cb_eval = detail::CudaWork::observe;
+            context_params.cb_eval_user_data = &work;
+            pimpl->gpu_failure = "cuda_context";
+#else
+            return false;
+#endif
         }
         context_params.n_batch = BatchTokens;
         context_params.n_ubatch = BatchTokens;
@@ -274,8 +345,16 @@ bool Llama_Engine::load_supervised(const std::string& asset_path, LoadObserver* 
         if (observer || pimpl->threads != 4) context_params.n_threads_batch = static_cast<int32_t>(pimpl->threads);
         pimpl->context = llama_init_from_model(pimpl->model, context_params);
         if (!pimpl->context) {
+            pimpl->load_status = layers ? "gpu_context_load_failed" : "cpu_context_load_failed";
             unload_model_asset();
             return false;
+        }
+        if (layers) {
+            pimpl->gpu_failure = "cuda_placement";
+            const auto buffers = usage();
+            if (!buffers.breakdown || !buffers.device_model || !buffers.device_total ||
+                !buffers.total_vram || buffers.free_vram > buffers.total_vram) return false;
+            pimpl->gpu_failure = "none";
         }
         pimpl->configured_layers = layers;
         pimpl->model_layers = llama_model_n_layer(pimpl->model);
@@ -297,6 +376,8 @@ bool Llama_Engine::load_supervised(const std::string& asset_path, LoadObserver* 
         pending.published = true;
         return true;
     }
+    // A failed placement may already own both a context and model.
+    unload_model_asset();
     if (!observer && attempt_gpu && pimpl->gpu_policy.allow_cpu_fallback && try_load(0)) {
         if (gpu) {
             pimpl->gpu_free_after_load_bytes = detail::observe_device(gpu).free_bytes;
@@ -308,8 +389,8 @@ bool Llama_Engine::load_supervised(const std::string& asset_path, LoadObserver* 
         pending.published = true;
         return true;
     }
-    pimpl->load_status = attempt_gpu ? "gpu_model_or_context_load_failed"
-                                    : "cpu_model_or_context_load_failed";
+    if (pimpl->gpu_failure == "cuda_placement" || pimpl->gpu_failure == "cuda_device_mismatch")
+        pimpl->load_status = "cuda_placement_failed";
     return false;
 }
 
@@ -325,7 +406,8 @@ nanshe::core::ModelResidency Llama_Engine::residency() const noexcept {
 
 void Llama_Engine::unload_model_asset() {
     if (pimpl->model) {
-        pimpl->resident.store(nullptr);
+        if (pimpl->resident.exchange(nullptr)) pimpl->load_status = "unloaded";
+        // Includes disposal of unpublished weights after observer veto.
         pimpl->unload_count.fetch_add(1);
     }
     if (pimpl->context) {
@@ -337,6 +419,12 @@ void Llama_Engine::unload_model_asset() {
         pimpl->model = nullptr;
     }
     pimpl->vocab = nullptr;
+    pimpl->selected[0] = nullptr;
+    pimpl->work = {};
+    pimpl->configured_layers = pimpl->model_layers = 0;
+    pimpl->has_last_result = false;
+    pimpl->generated_tokens = 0;
+    pimpl->generation_seconds = 0.0;
 }
 
 std::string Llama_Engine::predict_next_sequence(const std::string& input) {
@@ -456,6 +544,9 @@ EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnReq
     const std::uint64_t started = clock.now_ms();
     pimpl->generated_tokens = 0;
     pimpl->generation_seconds = 0.0;
+    auto& work = pimpl->work;
+    work.prefill_layers = work.decode_layers = 0;
+    work.rejected = false;
     const BackendKind backend = backend_kind();
     std::uint32_t evaluated = 0;
     bool uncertain = false;
@@ -510,7 +601,9 @@ EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnReq
         }
         return text;
     };
-    std::size_t quantum = governed_cpu ? 64u : BatchTokens;
+    // CUDA kernels cannot be interrupted by the CPU abort callback. Bound
+    // work between host cancellation, deadline and reservation checks.
+    std::size_t quantum = (governed_cpu || work.device) ? 64u : BatchTokens;
     // A slow completed slice can only shorten later slices. This is a polling
     // target, never a new deadline or authority to renew an expired lease.
     constexpr std::uint64_t TargetSliceMs = 4000;
@@ -558,8 +651,9 @@ EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnReq
             const auto take = std::min<std::size_t>(
                 quantum, tokens.size() - offset);
             detail::fill_prefill(batch, tokens, offset, take);
-            const auto slice_start = governed_cpu ? clock.now_ms() : 0;
-            const int32_t decoded = llama_decode(pimpl->context, batch.value);
+            const auto slice_start = (governed_cpu || work.device) ? clock.now_ms() : 0;
+            const int32_t decoded = work.execute(pimpl->context, batch.value, true,
+                                                 offset + take == tokens.size());
             if (phased) longest_batch_ms = std::max(longest_batch_ms, clock.now_ms() - slice_start);
             if (decoded == 0) {
                 evaluated += static_cast<std::uint32_t>(take);
@@ -568,10 +662,11 @@ EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnReq
             else uncertain = true;
             if (auto reason = stop(); reason != StopReason::None) return interrupted(reason);
             if (decoded != 0) {
-                return failed("Error: Cannot decode prompt.");
+                return failed(work.rejected ? "Error: CUDA prefill placement unconfirmed."
+                                            : "Error: Cannot decode prompt.");
             }
             offset += take;
-            if (governed_cpu && offset < tokens.size()) {
+            if ((governed_cpu || work.device) && offset < tokens.size()) {
                 const auto elapsed = clock.now_ms() - slice_start;
                 if (elapsed > TargetSliceMs)
                     quantum = std::max<std::size_t>(1, static_cast<std::size_t>(
@@ -586,17 +681,20 @@ EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnReq
 
     // Measure generated output, not prompt prefill. This is per-request wall
     // time including token sampling/decode; no GPU-only speed attribution.
-    detail::LlamaTokenBackend port(pimpl->context, pimpl->vocab, sampler.get(), batch, MaxOutputBytes);
+    detail::LlamaTokenBackend port(pimpl->context, pimpl->vocab, sampler.get(), batch, MaxOutputBytes, work);
     const std::uint32_t capacity = std::min<std::uint32_t>(n_ctx, plan.context_tokens == 0 ? n_ctx : plan.context_tokens);
     const auto limits = phased ? detail::decode_limits(plan, prefill_done) : plan.limits();
     GenerationTurn turn(port, clock, static_cast<std::uint32_t>(count), capacity, limits);
     EngineTurn out;
     turn.set_preview(request.preview);
     out.result = run_generation_turn(turn, plan.continuation(), request.intent, backend, request.cancel, request.pressure);
+    if (work.prefill_layers && !work.rejected && out.result.counters.sampled)
+        out.result.backend = BackendKind::VerifiedCuda;
     out.result.timings.prefill_ms = prefill_done - started;
     out.result.plan = phase_description(limits.deadline_ms);
     if (out.result.stop == StopReason::DecodeError)
-        out.legacy_error = port.sample_failed ? "Error: Invalid token sampled." : "Error: Cannot decode next token.";
+        out.legacy_error = work.rejected ? "Error: CUDA decode placement unconfirmed." :
+                           port.sample_failed ? "Error: Invalid token sampled." : "Error: Cannot decode next token.";
     else if (out.result.stop == StopReason::OutputBytes)
         out.legacy_error = "Error: Response exceeds maximum size.";
     else if (out.result.stop == StopReason::InvalidOutput)

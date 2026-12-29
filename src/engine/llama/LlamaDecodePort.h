@@ -2,6 +2,7 @@
 
 #include <core/GenerationTurn.h>
 #include <llama.h>
+#include "LlamaDevicePolicy.h"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -45,8 +46,9 @@ inline std::string token_piece(const llama_vocab* vocab, llama_token token, std:
 // llama.cpp adapter for the portable GenerationTurn loop (adaptive checkpoint 01).
 struct LlamaTokenBackend final : nanshe::core::ITokenBackend {
     LlamaTokenBackend(llama_context* c, const llama_vocab* v, llama_sampler* s, Batch& b,
-                      std::size_t limit)
-        : context(c), vocab(v), sampler(s), batch(b), max_piece_bytes(limit) {}
+                      std::size_t limit, CudaWork& work)
+        : cuda(work), context(c), vocab(v), sampler(s), batch(b), max_piece_bytes(limit) {}
+    CudaWork& cuda;
     llama_context* context;
     const llama_vocab* vocab;
     llama_sampler* sampler;
@@ -71,7 +73,7 @@ struct LlamaTokenBackend final : nanshe::core::ITokenBackend {
         batch.value.n_seq_id[0] = 1;
         batch.value.seq_id[0][0] = 0;
         batch.value.logits[0] = 1;
-        return llama_decode(context, batch.value) == 0;
+        return cuda.execute(context, batch.value, false, true) == 0;
     }
 };
 
