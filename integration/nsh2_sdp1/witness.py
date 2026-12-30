@@ -775,6 +775,17 @@ class Tests:
             path.write_bytes(invalid)
             expected = self.pins[A] if invalid == prior else digest(invalid).hex()
             Client(self, expected=expected).finish()
+        # Re-encode the outer SDP1 and pin after changing only the CTX mode.
+        # A truthiness comparison would accept 2 or 255 as scripted.
+        check(original[124] == 1)
+        for flag in (0, 2, 255):
+            body = bytearray(original[88:])
+            body[36] = flag
+            altered = packet(struct.unpack_from("<Q", original, 12)[0], body, b"application/octet-stream", 2)
+            path.write_bytes(altered)
+            Client(self, expected=digest(altered).hex()).finish()
+            check(path.read_bytes() == altered)
+        print("PASS scripted CTX mode 1, opposite mode 0 and noncanonical bytes 2/255 refused")
         # A forged Partial with recomputed enclosing SDP1 still fails typed replay.
         modified = bytearray(original)
         offset = 64 + len(b"application/octet-stream")

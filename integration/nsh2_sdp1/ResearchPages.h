@@ -1,5 +1,7 @@
 #pragma once
 #include <nlohmann/json.hpp>
+#include <charconv>
+#include <cstddef>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -16,8 +18,11 @@ class ResearchPages {
         if (!ok) throw std::runtime_error("inconsistent research records");
     }
     static std::size_t number(const Json &v) {
-        check(v.is_number_unsigned() && v <= 65536);
-        return v.get<std::size_t>();
+        check(v.is_number_unsigned());
+        const auto raw = v.get<Json::number_unsigned_t>();
+        // Validate the original JSON width before conversion on any host.
+        check(raw <= 65536u);
+        return static_cast<std::size_t>(raw);
     }
 public:
     static constexpr unsigned pageLimit = 6, pageBytes = 8192;
@@ -96,8 +101,8 @@ public:
             {"synthetic",synthetic},{"untrusted",true},{"pages",count},{"bytes",bytes},
             {"summary",rows.front()},{"sources",Json::array()},{"claims",Json::array()},
             {"conflicts",Json::array()},{"unknowns",Json::array()},{"failures",Json::array()}};
-        std::map<unsigned,std::string> sources;
-        std::map<std::string,unsigned> claims;
+        std::map<std::size_t,std::string> sources;
+        std::map<std::string,std::size_t> claims;
         Json parts=Json::array(), summary;
         for (auto r: rows) {
             const auto type=r.at("type").get<std::string>();
@@ -138,7 +143,11 @@ public:
             const auto end=shortText.find(']',i+1);
             if (end==std::string::npos || end==i+1 || end-i>4) continue;
             const auto s=shortText.substr(i+1,end-i-1);
-            if (s.find_first_not_of("0123456789")==s.npos) check(sources.count(std::stoul(s))==1);
+            if (s.find_first_not_of("0123456789")==s.npos) {
+                std::size_t index = 0;
+                const auto parsed = std::from_chars(s.data(), s.data()+s.size(), index);
+                check(parsed.ec == std::errc{} && parsed.ptr == s.data()+s.size() && sources.count(index)==1);
+            }
         }
         if (!summary.is_null() || !parts.empty()) {
             check(number(summary.at("parts"))==parts.size() && number(summary.at("cited"))==sources.size());

@@ -17,6 +17,10 @@ Fd::~Fd() {
 }
 #endif
 namespace {
+// CTX v1 encodes the mode as exactly one byte, never a truthy integer.
+constexpr std::uint8_t modeByte(bool scripted) noexcept {
+    return scripted ? std::uint8_t{1} : std::uint8_t{0};
+}
 constexpr std::size_t maxFile = 72 * 1024;
 constexpr char mime[] = "application/octet-stream";
 std::string hex(const dp::Digest &d) {
@@ -120,7 +124,7 @@ void History::restore(const Bytes &bytes, const std::string &expected) {
     const auto &b = p.payload;
     std::size_t at = 0;
     require(take(b, at, 4) == Bytes({'C', 'T', 'X', 1}) && take(b, at, 32) == Bytes(key.begin(), key.end()) &&
-            take(b, at, 1)[0] == scripted);
+            take(b, at, 1)[0] == modeByte(scripted));
     const auto count = take(b, at, 1)[0];
     require(count && count <= 4);
     for (unsigned i = 0; i < count; ++i) {
@@ -186,7 +190,7 @@ void History::publish(Id id, const std::string &user, const std::string &answer,
     auto &b = p.payload;
     b = {'C', 'T', 'X', 1};
     b.insert(b.end(), key.begin(), key.end());
-    put(b, scripted, 1);
+    put(b, modeByte(scripted), 1);
     put(b, rows.size(), 1);
     for (const auto &r : rows) {
         put(b, r.id, 8);
