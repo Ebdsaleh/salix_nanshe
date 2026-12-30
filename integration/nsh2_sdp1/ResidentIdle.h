@@ -20,16 +20,21 @@
 namespace interop {
 // Local operator preference. It cannot extend supervision, leases or turn deadlines.
 struct ResidentIdle {
-    bool enabled = true;
-    unsigned seconds = 60;
+    bool enabled = false;
+    unsigned seconds = 3600;
     const char *source = "default";
-    bool due(std::uint64_t elapsed, std::uint64_t age, bool waiting, bool healthy) const {
-        return !healthy || waiting || age >= 600000 || (enabled && elapsed >= seconds * 1000u);
+    enum class Decision { Stay, Governor, Contention, Idle };
+    Decision decide(std::uint64_t elapsedMs, bool waiting, bool healthy) const noexcept {
+        if (!healthy) return Decision::Governor;
+        if (waiting) return Decision::Contention;
+        return enabled && elapsedMs >= std::uint64_t{seconds} * 1000
+                   ? Decision::Idle : Decision::Stay;
     }
     static ResidentIdle parse(std::string_view bytes) {
-        constexpr std::string_view tag = "nanshe.idle/1 ";
-        ResidentIdle invalid{true, 60, "invalid"};
-        if (bytes.size() < tag.size()+4 || bytes.substr(0, tag.size()) != tag ||
+        constexpr std::string_view tag = "nanshe.idle/2 ";
+        const bool legacy = bytes.substr(0, tag.size()) == "nanshe.idle/1 ";
+        ResidentIdle invalid{false, 3600, "invalid"};
+        if (bytes.size() < tag.size()+4 || (!legacy && bytes.substr(0, tag.size()) != tag) ||
             bytes.back() != '\n') return invalid;
         bytes.remove_prefix(tag.size());
         bytes.remove_suffix(1);
@@ -38,11 +43,11 @@ struct ResidentIdle {
         unsigned value = 0;
         auto end = bytes.data()+bytes.size();
         auto r = std::from_chars(bytes.data()+2, end, value);
-        if (r.ec != std::errc{} || r.ptr != end || !value || value > 600) return invalid;
-        return {bytes.front() == '1', value, "saved"};
+        if (r.ec != std::errc{} || r.ptr != end || !value || value > (legacy ? 600u : 86400u)) return invalid;
+        return {bytes.front() == '1', value, legacy ? "legacy" : "saved"};
     }
     static ResidentIdle read() noexcept try {
-        ResidentIdle invalid{true, 60, "invalid"};
+        ResidentIdle invalid{false, 3600, "invalid"};
         std::array<char, 48> buf{};
 #ifdef _WIN32
         wchar_t home[32768];
@@ -77,6 +82,6 @@ struct ResidentIdle {
         if (size < 0 || static_cast<size_t>(size) == buf.size()) return invalid;
 #endif
         return parse({buf.data(), static_cast<size_t>(size)});
-    } catch (...) { return {true, 60, "invalid"}; }
+    } catch (...) { return {false, 3600, "invalid"}; }
 };
 } // namespace interop

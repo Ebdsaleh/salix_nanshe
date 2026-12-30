@@ -33,18 +33,37 @@ HostUse recovering(Id t) {
 }
 int main() try {
     {
-        const auto keep = ResidentIdle::parse("nanshe.idle/1 0 1\n");
-        CHECK_POOL(!keep.enabled && !keep.due(599999, 599999, false, true));
-        CHECK_POOL(keep.due(0, 0, false, false)); // mandatory governor refusal
-        CHECK_POOL(keep.due(0, 0, true, true));   // queued controller
-        CHECK_POOL(keep.due(0, 600000, false, true));
-        CHECK_POOL(!ResidentIdle{}.due(59999, 59999, false, true));
-        CHECK_POOL(ResidentIdle{}.due(60000, 60000, false, true));
-        for (auto bad : {"", "nanshe.idle/1 0 0\n", "nanshe.idle/1 0 601\n",
-                         "nanshe.idle/1 0 1\nextra", "nanshe.idle/1 0 01\n"}) {
-            auto fallback = ResidentIdle::parse(bad);
-            CHECK_POOL(fallback.enabled && fallback.seconds == 60);
+        using Decision = ResidentIdle::Decision;
+        const ResidentIdle fresh;
+        CHECK_POOL(!fresh.enabled && fresh.seconds == 3600);
+        for (auto elapsed : {0ull, 60000ull, 600000ull, 610000ull, 3600000ull, 86400000ull,
+                             4294967296ull, 18446744073709551615ull}) {
+            CHECK_POOL(fresh.decide(elapsed, false, true) == Decision::Stay);
+            CHECK_POOL(fresh.decide(elapsed, true, true) == Decision::Contention);
+            CHECK_POOL(fresh.decide(elapsed, true, false) == Decision::Governor);
+            CHECK_POOL(fresh.decide(elapsed, false, false) == Decision::Governor);
         }
+        const auto hour = ResidentIdle::parse("nanshe.idle/2 1 3600\n");
+        CHECK_POOL(hour.decide(600000, false, true) == Decision::Stay);
+        CHECK_POOL(hour.decide(3599999, false, true) == Decision::Stay);
+        CHECK_POOL(hour.decide(3600000, false, true) == Decision::Idle);
+        CHECK_POOL(hour.decide(3600000, false, false) == Decision::Governor);
+        const auto day = ResidentIdle::parse("nanshe.idle/2 1 86400\n");
+        CHECK_POOL(day.decide(86399999, false, true) == Decision::Stay);
+        CHECK_POOL(day.decide(86400000, false, true) == Decision::Idle);
+        const auto old = ResidentIdle::parse("nanshe.idle/1 1 60\n");
+        CHECK_POOL(old.decide(59999, false, true) == Decision::Stay);
+        CHECK_POOL(old.decide(60000, false, true) == Decision::Idle);
+        CHECK_POOL(ResidentIdle::parse("nanshe.idle/1 0 1\n").seconds == 1);
+        for (auto bad : {"", "nanshe.idle/1 0 0\n", "nanshe.idle/1 0 601\n",
+                         "nanshe.idle/1 1 1\nextra", "nanshe.idle/1 0 01\n",
+                         "nanshe.idle/2 1 0\n", "nanshe.idle/2 1 86401\n",
+                         "nanshe.idle/2 1 4294967296\n"}) {
+            auto fallback = ResidentIdle::parse(bad);
+            CHECK_POOL(!fallback.enabled && fallback.seconds == 3600 &&
+                       std::string_view(fallback.source) == "invalid");
+        }
+        std::cout << "PASS disabled without age limit, hour and day boundaries, governor first" << std::endl;
     }
     {
         ModelPolicy policy;

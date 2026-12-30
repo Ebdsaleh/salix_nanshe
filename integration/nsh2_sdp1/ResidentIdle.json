@@ -1,0 +1,40 @@
+{
+  "contract": "nanshe.idle/2",
+  "scope": "local-user",
+  "default": {"enabled": false, "seconds": 3600},
+  "interval": {"unit": "seconds", "minimum": 1, "maximum": 86400, "integer": true},
+  "helper": {
+    "script": "integration/nsh2_sdp1/resident_idle.py",
+    "python_flags": ["-I", "-B"],
+    "read": ["status"],
+    "enable_default": ["on"],
+    "enable_custom": ["on", "<seconds>"],
+    "disable": ["off"],
+    "disable_custom": ["off", "<seconds>"],
+    "disable_without_seconds": "retain_current_seconds",
+    "exit_success": 0,
+    "exit_refused": 1
+  },
+  "endpoint_read": ["--describe-idle"],
+  "readback": {
+    "required": ["contract", "enabled", "seconds", "source"],
+    "source": ["default", "saved", "legacy", "invalid"],
+    "example": {"contract": "nanshe.idle/2", "enabled": false, "seconds": 3600, "source": "default"}
+  },
+  "storage": {
+    "windows": "%LOCALAPPDATA%/SalixNanshe/resident.idle",
+    "linux": "$HOME/.config/SalixNanshe/resident.idle",
+    "encoding": "ASCII",
+    "record": "nanshe.idle/2 <0|1> <seconds>\n",
+    "legacy": {"contract": "nanshe.idle/1", "minimum": 1, "maximum": 600, "preserve_explicit": true},
+    "migrate_on": "explicit_save"
+  },
+  "resident": {
+    "absolute_age_limit_seconds": null,
+    "client_keepalive": false,
+    "idle_start": "ready_or_last_settlement",
+    "turn_limit": 16,
+    "controller_yield": "Y",
+    "yield_reason_on_wire": false
+  }
+}

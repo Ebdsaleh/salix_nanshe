@@ -84,7 +84,7 @@ A disconnected event invalidates the active stream. Missing terminal never
 means success. If uncertain or held, reconcile the journal and trusted snapshot
 before another launch. Do not guess a pin or replay a request. If recoverable,
 recover creates a fresh session using the last verified pin. Keep request IDs
-increasing. Idle yield, the [configured idle policy](ResidentPolicy.md), the ten-minute residence ceiling and the 16-turn limit can
+increasing. Idle yield, the [configured idle policy](ResidentPolicy.md), mandatory resource checks and the 16-turn limit can
 require recovery. An initial startup failure exits the bridge. Treat unexpected
 bridge EOF as unconfirmed, even if an earlier delivery was visible.
 

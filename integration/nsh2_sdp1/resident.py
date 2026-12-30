@@ -231,8 +231,8 @@ class Session:
                 lines.put(error)
 
         threading.Thread(target=read, daemon=True).start()
-        until = time.monotonic() + 610
-        while time.monotonic() < until:
+        # The live endpoint owns idle policy. Keep watching the peer and input.
+        while True:
             pending = self.port.io(b"C") if self.port else select.select([self.control], [], [], 0)[0]
             if pending:
                 check(self.notice(1) == b"Y")
@@ -248,9 +248,6 @@ class Session:
                 raise raw
             check(len(raw) <= 1050)
             return raw.decode().rstrip("\r")
-        self.command(b"Q")
-        emit("idle_timeout")
-        return None
 
     display_terminal = INTERACTIVE
 

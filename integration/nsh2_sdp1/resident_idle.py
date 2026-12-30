@@ -7,7 +7,9 @@ import stat
 import sys
 import tempfile
 
-VERSION = "nanshe.idle/1"
+VERSION = "nanshe.idle/2"
+DEFAULT_SECONDS = 3600
+MAX_SECONDS = 86400
 
 
 def location():
@@ -19,7 +21,7 @@ def location():
 
 
 def status():
-    result = dict(contract=VERSION, enabled=True, seconds=60, source="invalid")
+    result = dict(contract=VERSION, enabled=False, seconds=DEFAULT_SECONDS, source="invalid")
     try:
         path = location()
         info = path.lstat()
@@ -32,9 +34,10 @@ def status():
         with os.fdopen(fd, "rb") as f:
             if not os.path.samestat(info, os.fstat(fd)):
                 return result
-            m = re.fullmatch(rb"nanshe.idle/1 ([01]) ([1-9][0-9]{0,2})\n", f.read(48))
-        if m and int(m[2]) <= 600:
-            result.update(enabled=m[1] == b"1", seconds=int(m[2]), source="saved")
+            m = re.fullmatch(rb"nanshe\.idle/([12]) ([01]) ([1-9][0-9]{0,4})\n", f.read(48))
+        if m and int(m[3]) <= (600 if m[1] == b"1" else MAX_SECONDS):
+            result.update(enabled=m[2] == b"1", seconds=int(m[3]),
+                          source="legacy" if m[1] == b"1" else "saved")
     except FileNotFoundError:
         result.update(source="default")
     except (ValueError, OSError):
@@ -47,9 +50,9 @@ def configure(words):
         return status()
     if len(words) > 2 or words[0] not in ("on", "off"):
         raise ValueError("expected on [seconds], off [seconds] or status")
-    seconds = words[1] if len(words) == 2 else str(status()["seconds"])
-    if not re.fullmatch(r"[1-9][0-9]{0,2}", seconds) or int(seconds) > 600:
-        raise ValueError("expected 1..600 seconds")
+    seconds = words[1] if len(words) == 2 else str(DEFAULT_SECONDS if words[0] == "on" else status()["seconds"])
+    if not re.fullmatch(r"[1-9][0-9]{0,4}", seconds) or int(seconds) > MAX_SECONDS:
+        raise ValueError("expected 1..86400 seconds")
     path = location()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     enabled = words[0] == "on"

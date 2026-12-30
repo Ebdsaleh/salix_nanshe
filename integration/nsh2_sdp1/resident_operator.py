@@ -255,7 +255,7 @@ class Console:
             try:
                 say("Idle preference", resident_idle.configure(arg.split()))
             except (OSError, ValueError):
-                say("Idle setting refused. Use /idle on|off [1..600]")
+                say("Idle setting refused. Use /idle on|off [1..86400]")
             self.prompt()
             return
         if op=="/help":

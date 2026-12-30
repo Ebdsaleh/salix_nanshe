@@ -83,7 +83,7 @@ The observe request opts into extensions, planned and progress events.
 The registry probe runs the matched executable in metadata-only mode.
 No inference worker is started by that probe. The disconnect command retires
 the current worker while leaving the bridge available for explicit recover.
-Use `/idle`, `/idle off` or `/idle on 120` for the [resident preference](ResidentPolicy.md). The independent lifetime and turn limits still apply. Reconnection creates a new service
+Use `/idle`, `/idle off` or `/idle on 120` for the [resident preference](ResidentPolicy.md). Idle expiry defaults to OFF. `/idle on` selects 3600 seconds. The 16-turn limit and mandatory safety retirements still apply. Reconnection creates a new service
 epoch, clears accounting, and requires a verified pin. /diag or /diag NUMBER
 shows session-local operations, retries and tokens. Previews are provisional.
 

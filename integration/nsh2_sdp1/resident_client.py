@@ -200,7 +200,7 @@ class Bridge:
         self.remaining = self.last = self.seq = 0
         self.book = None
         self.capabilities = None
-        self.deadline = 0
+        self.unloaded_deadline = 0
 
     def send(self, event, **fields):
         self.seq += 1
@@ -231,7 +231,6 @@ class Bridge:
                            "loaded", self.catalog.pool)
         self.remaining = len(self.conn.channels)
         self.phase = "ready"
-        self.deadline = time.monotonic() + 610
         self.status("ready")
 
     def disconnect(self, reason, graceful=False):
@@ -378,7 +377,8 @@ class Bridge:
                   reason="cancelled" if cancelled else reason, exit=code, committed=False,
                   pin=self.args.pin, catalog=catalog.status())
         self.active = self.ticket = None
-        self.deadline = time.monotonic() + 610
+        # Bound an empty bridge after a failed model transition only.
+        self.unloaded_deadline = time.monotonic() + 610
         return False
 
     def dispatch(self, msg):
@@ -527,7 +527,6 @@ class Bridge:
         self.remaining -= 1
         check(self.conn.key == self.origin == self.args.key)
         self.conn.exchange(channel, text)
-        self.deadline = time.monotonic() + 610
         if not self.remaining:
             self.disconnect("session_limit")
         elif not self.closing:
@@ -542,10 +541,8 @@ class Bridge:
                     if self.conn:
                         if not self.conn.idle():
                             self.disconnect("yielded")
-                        elif time.monotonic() >= self.deadline:
-                            self.disconnect("idle_timeout", True)
-                    elif self.phase == "ready" and time.monotonic() >= self.deadline:
-                        self.disconnect("idle_timeout")
+                    elif self.phase == "ready" and time.monotonic() >= self.unloaded_deadline:
+                        self.disconnect("unloaded_supervision_timeout")
                     try:
                         msg = self.inbox.get(timeout=.025)
                     except queue.Empty:

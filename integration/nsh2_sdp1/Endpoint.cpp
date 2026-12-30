@@ -371,7 +371,6 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
              const std::string &key, const std::vector<int> &channels) {
     const auto loaded = worker->model_residency();
     require(loaded.loaded && loaded.reported && loaded.model);
-    const auto born = now();
     for (int fd : channels) {
         // Only settled time counts. A policy change cannot interrupt a turn.
         const auto settled = now();
@@ -386,7 +385,15 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
             }
             const auto sample = observe(clock);
             const bool healthy = !turn.ledger.update(turn.policy, sample, now()) && turn.renew(sample);
-            if (policy.due(clock - settled, clock - born, Reservation::waiting(), healthy)) {
+            // An idle model has no outstanding request. Continue checking peer,
+            // capacity and lease ownership regardless of optional expiry.
+            using Decision = ResidentIdle::Decision;
+            const auto decision = policy.decide(clock - settled, Reservation::waiting(), healthy);
+            if (decision != Decision::Stay) {
+                const char *why = decision == Decision::Governor ? "governor" :
+                                  decision == Decision::Contention ? "queue" : "idle_timeout";
+                std::fprintf(stderr, "NANSHE resident retirement=%s limit=%s\n",
+                             why, label(turn.ledger.limit));
                 control.notify(Bytes{'Y'});
 #ifdef _WIN32
                 // Keep the pinned process alive until the controller has consumed Yield.
@@ -397,8 +404,10 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
             if (ready) break;
         }
         const auto command = control.record(now() + 5000);
-        if (command == Bytes{'Q'})
-            break;
+        if (command == Bytes{'Q'}) {
+            std::fputs("NANSHE resident retirement=controller_shutdown\n", stderr);
+            return;
+        }
         require(turn.reservation.valid() && (command == Bytes{'N'} ||
                 ((command.size() == 2 || (command.size() == 3 && command[2] > 0 &&
                   command[2] <= 31 && (command[1] & 48) == 48)) && command[0] == 'N' && command[1] >= 16 && command[1] < 64 &&
@@ -467,16 +476,19 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
 #ifdef _WIN32
         require(control.record(now() + 5000) == Bytes{'R'});
 #endif
-        if (!turn.reservation.valid())
-            break;
+        if (!turn.reservation.valid()) {
+            std::fputs("NANSHE resident retirement=lease_invalid\n", stderr);
+            return;
+        }
     }
+    std::fputs("NANSHE resident retirement=channel_limit\n", stderr);
 }
 } // namespace
 
 int launch(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--describe-idle") {
         const auto idle = ResidentIdle::read();
-        std::printf(R"({"contract":"nanshe.idle/1","enabled":%s,"seconds":%u,"source":"%s"})",
+        std::printf(R"({"contract":"nanshe.idle/2","enabled":%s,"seconds":%u,"source":"%s"})",
                     idle.enabled ? "true" : "false", idle.seconds, idle.source);
         return 0;
     }
