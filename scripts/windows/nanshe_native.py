@@ -1,4 +1,4 @@
-"""Windows x64 evidence. Only the explicit backend profile uses local model settings."""
+"""Windows x64 evidence. Only explicit backend and resident profiles uses local model settings."""
 
 import contextlib
 import hashlib
@@ -56,7 +56,7 @@ class NativeGate(Gate):
 
     def run(self, stage, *argv, **kwargs):
         command = sanitize(subprocess.list2cmdline([str(v) for v in argv]))
-        if stage.startswith(("C0-", "C1-", "C2-")):
+        if stage.startswith(("C0-", "C1-", "C2-", "resident-pair")):
             command = "isolated local model smoke " + stage
         try:
             return super().run(stage, *argv, **kwargs)
@@ -439,6 +439,10 @@ def main():
                     run_backend_profile(r, work)
                 else:
                     campaign(r, work)
+                    if os.getenv("NANSHE_EVIDENCE_PROFILE") == "resident":
+                        r.gate.begin("resident-inputs", "resolve approved offline Qwen4 and CUDA 12")
+                        from resident_native import qualify
+                        qualify(r, work, ROOT, digest, verify_pe)
         with r.stage("postflight"):
             try:
                 r.identity_check(True)

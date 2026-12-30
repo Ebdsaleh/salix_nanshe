@@ -138,7 +138,7 @@ class NativeLauncher(unittest.TestCase):
             *(
                 INT / (name + ".py")
                 for name in (
-                    "golden", "compiler_guard", "resident_demo", "startup_assets",
+                    "golden", "compiler_guard", "resident_demo", "resident_native", "startup_assets",
                     "qualify_b03",
                     "b03_sources",
                     "b03_desktop",
@@ -206,6 +206,39 @@ class NativeLauncher(unittest.TestCase):
             if case == "test" or expected == 0:
                 self.assertIn("ctest.xml", z.namelist())
         return out
+
+    def test_resident_requires_explicit_local_model(self):
+        self.env["NANSHE_EVIDENCE_PROFILE"] = "resident"
+        self.env["NANSHE_QWEN4_MODEL"] = "invalid"
+        self.run_case("success", 0)
+        self.assertNotIn("resident", self.info)
+        self.run_case("success", 2, "Resident")
+        self.assertIn("PASS 15/15", self.info["rows"]["Native compile / CTest"])
+        self.assertEqual(self.info["resident"]["result"], "NOT_RUN")
+        self.run_case("success", 2, "resident", "extra")
+        self.assertNotIn("resident", self.info)
+
+    def test_resident_observer(self):
+        sys.path.insert(0, str(ROOT / INT))
+        from resident_native import observation
+        from gate_diagnostics import Refusal
+        marker = "CORAL-0123ABCD"
+        first = dict(backend="cuda", session="s", origin="a", ticket="1", pin="a", stop=1,
+                     committed=True, acknowledged=True, settled=True, load_serial="1", unloads=0)
+        second = dict(first, ticket="2", pin="b", text=marker)
+        start = dict(pid=42, fixture=False, marker=marker)
+        end = dict(pid=42, exact=True, marker=marker, observer="nanshe.recall/1", tickets=["1","2"])
+        def transcript(**changes):
+            return b"\n".join(json.dumps(row).encode() for row in
+                [start, dict(terminal=first), dict(terminal=dict(second, **changes)), end])
+        self.assertEqual(observation(transcript()), end)
+        for change in (dict(text="wrong"), dict(origin="b"), dict(backend="cpu"),
+                       dict(acknowledged=False), dict(load_serial="2"), dict(pin="a")):
+            with self.assertRaises(Refusal):
+                observation(transcript(**change))
+        start["fixture"] = True
+        with self.assertRaises(Refusal):
+            observation(transcript())
 
     def test_backend_explicit_only(self):
         self.env["NANSHE_EVIDENCE_PROFILE"] = "backend"

@@ -126,6 +126,7 @@ if /I "%NANSHE_ACTION%"=="coverage" goto :coverage
  set "NANSHE_EVIDENCE_PROFILE="
  set "NANSHE_EVIDENCE_REV=%~2"
  if /I "%~2"=="backend" set "NANSHE_EVIDENCE_PROFILE=backend"
+ if /I "%~2"=="resident" set "NANSHE_EVIDENCE_PROFILE=resident"
  if defined NANSHE_EVIDENCE_PROFILE set "NANSHE_EVIDENCE_REV="
  if not "%~3"=="" set "NANSHE_EVIDENCE_REV=invalid-extra-argument"
  set "NANSHE_B03_DRIVER=%~dp0nanshe_native.py"

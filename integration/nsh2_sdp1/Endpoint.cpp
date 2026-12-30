@@ -1,6 +1,7 @@
 // Single-use, controller-launched interoperability endpoint. No public
 // listener.
 #include "Turn.h"
+#include "ResidentIdle.h"
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
@@ -370,11 +371,22 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
              const std::string &key, const std::vector<int> &channels) {
     const auto loaded = worker->model_residency();
     require(loaded.loaded && loaded.reported && loaded.model);
-    const auto lifetime = now() + 600000;
+    const auto born = now();
     for (int fd : channels) {
-        const auto idle = std::min(lifetime, now() + 60000);
-        while (!control.ready(50)) {
-            if (now() >= idle || Reservation::waiting()) {
+        // Only settled time counts. A policy change cannot interrupt a turn.
+        const auto settled = now();
+        auto policy = ResidentIdle::read();
+        auto refresh = settled + 250;
+        for (;;) {
+            const bool ready = control.ready(50);
+            const auto clock = now();
+            if (clock >= refresh) {
+                policy = ResidentIdle::read();
+                refresh = clock + 250;
+            }
+            const auto sample = observe(clock);
+            const bool healthy = !turn.ledger.update(turn.policy, sample, now()) && turn.renew(sample);
+            if (policy.due(clock - settled, clock - born, Reservation::waiting(), healthy)) {
                 control.notify(Bytes{'Y'});
 #ifdef _WIN32
                 // Keep the pinned process alive until the controller has consumed Yield.
@@ -382,10 +394,9 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
 #endif
                 return;
             }
-            const auto sample = observe(now());
-            require(!turn.ledger.update(turn.policy, sample, now()) && turn.renew(sample));
+            if (ready) break;
         }
-        const auto command = control.record(idle);
+        const auto command = control.record(now() + 5000);
         if (command == Bytes{'Q'})
             break;
         require(turn.reservation.valid() && (command == Bytes{'N'} ||
@@ -463,6 +474,12 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
 } // namespace
 
 int launch(int argc, char **argv) {
+    if (argc == 2 && std::string(argv[1]) == "--describe-idle") {
+        const auto idle = ResidentIdle::read();
+        std::printf(R"({"contract":"nanshe.idle/1","enabled":%s,"seconds":%u,"source":"%s"})",
+                    idle.enabled ? "true" : "false", idle.seconds, idle.source);
+        return 0;
+    }
     if (argc == 3 && std::string(argv[1]) == "--resident-extensions") {
         describeExtensions(argv[2]);
         return 0;

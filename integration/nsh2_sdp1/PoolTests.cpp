@@ -1,4 +1,5 @@
 #include "Reservations.h"
+#include "ResidentIdle.h"
 #include "ResidentCuda.h"
 #include "Turn.h"
 #include "WinRuntimePolicy.h"
@@ -31,6 +32,20 @@ HostUse recovering(Id t) {
 }
 }
 int main() try {
+    {
+        const auto keep = ResidentIdle::parse("nanshe.idle/1 0 1\n");
+        CHECK_POOL(!keep.enabled && !keep.due(599999, 599999, false, true));
+        CHECK_POOL(keep.due(0, 0, false, false)); // mandatory governor refusal
+        CHECK_POOL(keep.due(0, 0, true, true));   // queued controller
+        CHECK_POOL(keep.due(0, 600000, false, true));
+        CHECK_POOL(!ResidentIdle{}.due(59999, 59999, false, true));
+        CHECK_POOL(ResidentIdle{}.due(60000, 60000, false, true));
+        for (auto bad : {"", "nanshe.idle/1 0 0\n", "nanshe.idle/1 0 601\n",
+                         "nanshe.idle/1 0 1\nextra", "nanshe.idle/1 0 01\n"}) {
+            auto fallback = ResidentIdle::parse(bad);
+            CHECK_POOL(fallback.enabled && fallback.seconds == 60);
+        }
+    }
     {
         ModelPolicy policy;
         policy.validateResident(true, false, true);

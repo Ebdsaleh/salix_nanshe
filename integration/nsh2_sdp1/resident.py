@@ -1,5 +1,6 @@
 """Linux and Windows local operator client. One model, fresh NSH2 connection per prompt."""
 import argparse
+import resident_idle
 import secrets
 from accounting import Accounting, OUTCOMES
 import json
@@ -230,7 +231,7 @@ class Session:
                 lines.put(error)
 
         threading.Thread(target=read, daemon=True).start()
-        until = time.monotonic() + 59
+        until = time.monotonic() + 610
         while time.monotonic() < until:
             pending = self.port.io(b"C") if self.port else select.select([self.control], [], [], 0)[0]
             if pending:
@@ -304,8 +305,14 @@ class Session:
                 return
             if not line or line == "/quit":
                 break
+            if line == "/idle" or line.startswith("/idle "):
+                try:
+                    print(json.dumps(resident_idle.configure(line.split()[1:])), flush=True)
+                except (OSError, ValueError):
+                    emit("idle_refused")
+                continue
             if line in ("/status", "status"):
-                print(json.dumps(self.book.status(True)), flush=True)
+                print(json.dumps(dict(self.book.status(True), idle=resident_idle.status())), flush=True)
                 continue
             if line in ("diag", "/diag") or line.startswith(("diag ", "/diag ")):
                 parts = line.split()

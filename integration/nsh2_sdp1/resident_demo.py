@@ -115,7 +115,9 @@ def main(root):
         check(resume[-1]["committed"] and len(snapshot_rows(saved.read_bytes(), KEY, False)) == 3)
         print("PASS", profile, "one load, tickets 1/2/3, Completed/Cancelled/Completed,",
               "stale pin refused, fresh process resumed 3 committed pairs")
-    idle_handoff(root)
+    from resident_policy_tests import exercise
+    exercise(root, EXE, root / "granite.gguf")
+    idle_handoff(root)  # preference remains off, queue pressure still yields
     repeat = root / "stream.gguf"
     write(repeat, "granite", repeat=True)
     stream_stop(root / "stream", repeat)
@@ -126,4 +128,6 @@ def main(root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="resident demo ") as directory:
+        # Private profile for this process tree. Never write the operator's settings.
+        os.environ["LOCALAPPDATA" if os.name == "nt" else "HOME"] = directory
         main(Path(directory))

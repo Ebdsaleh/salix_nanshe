@@ -63,7 +63,10 @@ def main():
         a, b = history
         check(a["session"] == b["session"] and a["ticket"] != b["ticket"] and a["pin"] != b["pin"])
         if not args.fixture:
-            check("twice" in a["text"] and b["text"].strip() == marker)
+            exact = b["text"].strip() == marker
+            print(json.dumps(dict(observer="nanshe.recall/1", exact=exact, pid=c.pid,
+                                  marker=marker, tickets=[a["ticket"], b["ticket"]])), flush=True)
+            check("twice" in a["text"] and exact)
         print("PASS synthetic transport only" if args.fixture else
               "PASS transport and exact recall. Inspect generated C++ for correctness. Do not execute it.")
 

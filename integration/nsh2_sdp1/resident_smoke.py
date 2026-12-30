@@ -18,14 +18,15 @@ KEY = "f" * 32
 
 
 class Client:
-    def __init__(self, root, model, pin="new", profile="granite", extra=()):
+    def __init__(self, root, model, pin="new", profile="granite", extra=(), key=KEY):
+        self.origin = key
         self.events = queue.Queue(128)
         self.expected_exit = 0
         self.seq = 0
         self.session = None
         self.proc = subprocess.Popen([
             sys.executable, "-B", Path(__file__).with_name("resident_client.py"), EXE,
-            root, KEY, profile, model, "--threads", "1", "--tokens", "512", "--pin", pin, *extra
+            root, key, profile, model, "--threads", "1", "--tokens", "512", "--pin", pin, *extra
         ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
         def read():
@@ -59,7 +60,7 @@ class Client:
         if e["event"] == "connecting":
             check(e["session"] != self.session)
             self.session = e["session"]
-        check(e["session"] == self.session)
+        check(e["session"] == self.session and e["origin"] == self.origin)
         if e["event"] not in events:
             raise AssertionError((events, e["event"], e.get("reason"), e.get("exit")))
         return e

@@ -1,5 +1,6 @@
 """Private interactive console for nanshe.resident-client/1. No network listener."""
 import argparse
+import resident_idle
 import hashlib
 import json
 import os
@@ -19,7 +20,7 @@ from witness import check, snapshot_rows
 
 WORK = ("local_files", "project_context", "git_workspace", "build_evidence")
 IDS = WORK + ("local_notes", "online_research")
-HELP = ("/status /plan QUESTION /readiness /models /extensions /role auto|answer|analysis /workspace on|off "
+HELP = ("/idle [on|off [seconds]] /status /plan QUESTION /readiness /models /extensions /role auto|answer|analysis /workspace on|off "
         "/extension ID on|off /save /config /online on|off /diag [turn] /history /stop /disconnect /reconnect /quit")
 SECRET = re.compile(r"(?i)(?:password|secret|authorization|api[_-]?key|access[_-]?token)\s*[:=]|"
                     r"-----BEGIN .*PRIVATE KEY|(?:ghp_|github_pat_|sk-)[\w-]{12,}")
@@ -250,6 +251,13 @@ class Console:
         if self.busy or self.waiting:
             say("Busy. Use /stop to cancel.")
             return
+        if op=="/idle":
+            try:
+                say("Idle preference", resident_idle.configure(arg.split()))
+            except (OSError, ValueError):
+                say("Idle setting refused. Use /idle on|off [1..600]")
+            self.prompt()
+            return
         if op=="/help":
             say(HELP)
         elif op=="/reconnect" and self.state=="disconnected":
@@ -339,6 +347,8 @@ class Console:
         book=e.get("accounting") or {}
         say("Resident",e["pid"],self.catalog.get("resident",caps.get("profile")),
             "remaining",e["remaining"],"research",self.mode,"RSS",book.get("resources",{}).get("rss_bytes"))
+        if "idle" in e:
+            say("Idle preference",e["idle"])
         if not self.verbose:
             return
         say("Backend",caps.get("backend"),"layers",caps.get("requested_layers"),"PCI",caps.get("cuda_pci"))

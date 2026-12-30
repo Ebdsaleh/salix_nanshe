@@ -1,6 +1,7 @@
 """Nanshe-owned private stdio bridge. Launch only with trusted local arguments."""
 import hashlib
 import json
+import resident_idle
 import os
 import queue
 import secrets
@@ -169,7 +170,6 @@ class Connection(Session):
         if self.port:
             pending = self.port.io(b"C")
         else:
-            check(self.proc.poll() is None)
             pending = select.select([self.control], [], [], 0)[0]
         if pending:
             check(self.notice(1) == b"Y")
@@ -182,6 +182,7 @@ class Connection(Session):
 class Bridge:
     def __init__(self, args):
         self.args = args
+        self.origin = args.key
         args.endpoint = args.endpoint.absolute()
         args.model = args.model.absolute()
         self.catalog = Catalog(args, unique) if args.catalog else None
@@ -203,14 +204,14 @@ class Bridge:
 
     def send(self, event, **fields):
         self.seq += 1
-        row = dict(contract=VERSION, session=self.epoch, seq=self.seq, event=event,
+        row = dict(contract=VERSION, origin=self.origin, session=self.epoch, seq=self.seq, event=event,
                    state=self.phase, request=self.active, ticket=self.ticket, correlation=self.cid)
         row.update(fields)
         print(json.dumps(row, ensure_ascii=True, separators=(",", ":")), flush=True)
 
     def status(self, event="status"):
         extra = {"catalog": self.catalog.status()} if self.catalog else {}
-        self.send(event, capabilities=self.capabilities, key=self.args.key, **extra,
+        self.send(event, capabilities=self.capabilities, key=self.origin, idle=resident_idle.status(), **extra,
                   accounting=self.book.status(bool(self.conn)) if self.book else None,
                   pid=self.conn.proc.pid if self.conn else None,
                   remaining=self.remaining, last=self.last, pin=self.args.pin)
@@ -230,7 +231,7 @@ class Bridge:
                            "loaded", self.catalog.pool)
         self.remaining = len(self.conn.channels)
         self.phase = "ready"
-        self.deadline = time.monotonic() + 59
+        self.deadline = time.monotonic() + 610
         self.status("ready")
 
     def disconnect(self, reason, graceful=False):
@@ -377,7 +378,7 @@ class Bridge:
                   reason="cancelled" if cancelled else reason, exit=code, committed=False,
                   pin=self.args.pin, catalog=catalog.status())
         self.active = self.ticket = None
-        self.deadline = time.monotonic() + 59
+        self.deadline = time.monotonic() + 610
         return False
 
     def dispatch(self, msg):
@@ -524,8 +525,9 @@ class Bridge:
         channel = self.conn.channels[self.conn.used]
         self.conn.used += 1
         self.remaining -= 1
+        check(self.conn.key == self.origin == self.args.key)
         self.conn.exchange(channel, text)
-        self.deadline = time.monotonic() + 59
+        self.deadline = time.monotonic() + 610
         if not self.remaining:
             self.disconnect("session_limit")
         elif not self.closing:
