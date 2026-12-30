@@ -10,7 +10,7 @@ Use the authenticated [Linux launcher](run_turn.py) or [Windows launcher](WinLau
 
 | Option | Applies to | Meaning |
 | --- | --- | --- |
-| `--tokens=N` | All | 1–2048. Omission preserves the existing backend budget. |
+| `--tokens=N` | All | 1–2048. Omission selects adaptive budgeting. See [resident automatic completion](AutomaticCompletion.md). |
 | `--threads=N` | Models | 1–4. The governor may lower the default ceiling of four. |
 | `--model-mib=N` | Models | Positive uint32 weight-file allowance in MiB. Omitted means only host admission applies. |
 | `--gpu-layers=N` | Models | 0–128. Default CPU. An unavailable GPU request fails without CPU fallback. |

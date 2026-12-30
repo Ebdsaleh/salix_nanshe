@@ -1,5 +1,6 @@
 #include "Resources.h"
 #include <core/GenerationTurn.h>
+#include <core/InferencePlanner.h>
 #include <iostream>
 
 using namespace interop;
@@ -27,6 +28,31 @@ GenerationResult cannotFit() {
 }
 } // namespace
 void serviceTests() {
+    {
+        PlanInput in;
+        in.input_tokens = 596;
+        in.runtime_context = 2048;
+        in.now_ms = 100;
+        const PlannerPolicy policy{};
+        require(plan_turn(in, policy).total_tokens == 256);
+        in.resident_automatic = true;
+        auto a = plan_turn(in, policy);
+        require(a.admitted && a.available_tokens == 1436 && a.total_tokens == 1024 &&
+                a.first_tokens == 384 && a.step_tokens == 384 && a.max_continuations == 2 &&
+                a.deadline_ms == 60100);
+        in.client_deadline_ms = 700;
+        in.resource_token_ceiling = 64;
+        require(plan_turn(in, policy).total_tokens == 64 && plan_turn(in, policy).deadline_ms == 700);
+        in.resource_token_ceiling = 0;
+        in.input_tokens = 1750;
+        require(plan_turn(in, policy).total_tokens == 282);
+        in.supported_context = 1766;
+        require(!plan_turn(in, policy).admitted);
+        in.supported_context = 0;
+        in.input_tokens = 596;
+        in.intent = TaskIntent::Explain;
+        require(plan_turn(in, policy).total_tokens == 768);
+    }
     auto p = options("qwen4", {"--threads=2", "--model-mib=1", "--tokens=2048", "--gpu-layers=0"});
     const auto args = options("qwen4", p.arguments(false));
     require(args.threads == 2 && args.tokens == 2048 && args.qwen && args.modelMiB == 1 && !args.gpuLayers);

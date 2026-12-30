@@ -115,6 +115,8 @@ def main(root):
         check(resume[-1]["committed"] and len(snapshot_rows(saved.read_bytes(), KEY, False)) == 3)
         print("PASS", profile, "one load, tickets 1/2/3, Completed/Cancelled/Completed,",
               "stale pin refused, fresh process resumed 3 committed pairs")
+    from auto_completion import exercise as completion
+    completion(root)
     from resident_policy_tests import exercise
     exercise(root, EXE, root / "granite.gguf")
     idle_handoff(root)  # preference remains off, queue pressure still yields

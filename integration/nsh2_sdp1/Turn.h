@@ -14,6 +14,7 @@ struct Turn {
     std::string researchSession;
     std::function<void(std::string_view)> preview;
     Id correlation = 0;
+    bool resident = false;
     Mode mode = Mode::Chat;
     ModelPolicy policy;
     Startup startup{};

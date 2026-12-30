@@ -14,7 +14,7 @@ def string(value):
     return struct.pack("<Q", len(raw)) + raw
 
 
-def write(path, arch, context=2048, *, repeat=False, invalid_output=False):
+def write(path, arch, context=2048, *, repeat=False, invalid_output=False, chain=()):
     # Standard GPT-2 mapping of byte values to reversible unicode symbols.
     visible = set(range(33, 127)) | set(range(161, 173)) | set(range(174, 256))
     other = iter(range(256, 512))
@@ -28,6 +28,8 @@ def write(path, arch, context=2048, *, repeat=False, invalid_output=False):
         "<|end_of_role|>",
         "<|end_of_text|>",
     ]
+    start = len(tokens)
+    tokens.extend(chain)
     template = (
         "system user assistant <|start_of_role|><|end_of_role|><|end_of_text|>"
         if arch == "granite"
@@ -70,7 +72,7 @@ def write(path, arch, context=2048, *, repeat=False, invalid_output=False):
         "tokenizer.ggml.token_type",
         9,
         struct.pack("<IQ", 5, len(tokens))
-        + b"".join(struct.pack("<i", 1 if i < eos else 3) for i in range(len(tokens))),
+        + b"".join(struct.pack("<i", 1 if i < eos or i >= start else 3) for i in range(len(tokens))),
     )
     add("tokenizer.ggml.merges", 9, struct.pack("<IQ", 8, 0))
     for name in ("bos", "eos"):
@@ -93,12 +95,27 @@ def write(path, arch, context=2048, *, repeat=False, invalid_output=False):
 
     embed = tensor("token_embd.weight", len(tokens))
     output = tensor("output.weight", len(tokens))
-    # Exercise the real invalid-output terminal via a non-text control byte.
-    chosen = 1 if invalid_output else ord("Z")
-    for i in range(len(tokens)):
-        struct.pack_into("<f", weights, embed + 4 * (i * d + int(i == chosen and not repeat)), 1)
-    struct.pack_into("<f", weights, output + 4 * chosen * d, 1)
-    struct.pack_into("<f", weights, output + 4 * (eos * d + 1), 1)
+    if chain:
+        # Test-only finite sequence. Greedy sampling selects the one matching
+        # signed bit vector. The final embedding predicts the real EOG token.
+        assert len(chain) < 2048 and not repeat and not invalid_output
+        def code(offset, token, state):
+            for bit in range(11):
+                value = 1.0 if state & (1 << bit) else -1.0
+                struct.pack_into("<f", weights, offset + 4 * (token*d + bit), value)
+        for i in range(start):
+            code(embed, i, 0)
+        for i in range(len(chain)):
+            code(output, start+i, i)
+            code(embed, start+i, i+1)
+        code(output, eos, len(chain))
+    else:
+        # Exercise the real invalid-output terminal via a non-text control byte.
+        chosen = 1 if invalid_output else ord("Z")
+        for i in range(len(tokens)):
+            struct.pack_into("<f", weights, embed + 4 * (i * d + int(i == chosen and not repeat)), 1)
+        struct.pack_into("<f", weights, output + 4 * chosen * d, 1)
+        struct.pack_into("<f", weights, output + 4 * (eos * d + 1), 1)
     for name in ("output_norm", "blk.0.attn_norm", "blk.0.ffn_norm"):
         tensor(name + ".weight", fill=1)
     for name in ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"):

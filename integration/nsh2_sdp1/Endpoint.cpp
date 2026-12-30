@@ -595,6 +595,7 @@ int launch(int argc, char **argv) {
     constexpr int modelIndex = 8;
 #endif
     Turn turn;
+    turn.resident = resident;
     const std::string route = argv[5], network = argv[6], backend = argv[7];
     if (route == "search-open-first")
         turn.mode = Mode::SearchAndOpenFirst;

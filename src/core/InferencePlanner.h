@@ -46,6 +46,7 @@ struct PlanInput {
     std::uint64_t client_max_body_bytes = 0;  // 0 = no client limit
     std::uint64_t client_deadline_ms = 0;     // absolute, 0 = none
     std::uint32_t resource_token_ceiling = 0; // governor ceiling, 0 = none
+    bool resident_automatic = false; // NSH2 only, never derived from prompt content
 };
 
 struct TurnPlan {

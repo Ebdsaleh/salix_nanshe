@@ -167,6 +167,7 @@ nanshe::core::GenerationResult GraniteConversationEngine::generate_stage(
         in.client_max_body_bytes = typed.client_max_body_bytes;
         in.client_deadline_ms = typed.client_deadline_ms;
         in.resource_token_ceiling = typed.max_total_tokens;
+        in.resident_automatic = typed.resident_automatic;
         const TurnPlan p = detail::stage_plan(in, policy, model_.backend_kind(),
                                               typed.pressure && *typed.pressure);
         if (p.admitted) plan_text = describe_plan(p);

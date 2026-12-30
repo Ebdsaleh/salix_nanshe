@@ -39,7 +39,13 @@ TurnPlan plan_turn(const PlanInput& in, const PlannerPolicy& policy) noexcept {
     const std::uint64_t need = static_cast<std::uint64_t>(in.input_tokens) + policy.guard_tokens;
     if (need >= ctx) return refuse(in, InferenceFailureCode::ContextLimit, DiagnosticCode::None);
     const auto available = static_cast<std::uint32_t>(ctx - need);
-    const IntentGrant g = candidate_grant(in.intent);
+    auto g = candidate_grant(in.intent);
+    // Only NSH2 automatic QuickChat. Keep equal slices for the repeated-output
+    // check, the same two continuation opportunities and original time grant.
+    if (in.resident_automatic && in.intent == TaskIntent::QuickChat) {
+        g.first_tokens = 384;
+        g.total_tokens = 1024;
+    }
     std::uint32_t total = std::min({g.total_tokens, available, policy.max_total_tokens});
     if (in.resource_token_ceiling != 0) total = std::min(total, in.resource_token_ceiling);
     if (total == 0) return refuse(in, InferenceFailureCode::ContextLimit, DiagnosticCode::None);

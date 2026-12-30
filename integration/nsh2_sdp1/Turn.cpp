@@ -280,6 +280,7 @@ class Engine final : public IEngine, public ITypedEngine {
         if (model) {
             poll(true);
             limits.pressure = &probe;
+            limits.resident_automatic = turn.resident && !opts.max_total_tokens;
             limits.max_total_tokens = turn.ledger.tokenLimit(opts.max_total_tokens);
             turn.ledger.tokens = limits.max_total_tokens;
         }
@@ -341,6 +342,9 @@ class Engine final : public IEngine, public ITypedEngine {
 #ifdef PACKET_LLAMA
         if (model) {
             auto result = model->generate_stage(systemText, composed, opts);
+            if (opts.resident_automatic && opts.intent == TaskIntent::QuickChat && !result.plan.empty())
+                std::fprintf(stderr, "NSH2 automatic QuickChat resource_cap=%u %s\n",
+                             opts.max_total_tokens, result.plan.c_str());
             if (turn.policy.cudaKey && result.outcome == TurnOutcome::Completed) {
                 const auto &policy = turn.policy;
                 const auto &ledger = turn.ledger;
