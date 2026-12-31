@@ -23,8 +23,8 @@ before the PID pointer. Existing exports retain their signatures.
   selects automatic planning. Backend targets half the window with a floor
   of 1024 for QuickChat or 1536 otherwise. Formatted input including history,
   a 16-position guard, governor pressure and the 8192 ceiling constrain both
-  modes. The prompt and answer still have separate 1024 and 16384 byte limits.
-  Responses averaging over two bytes per token can hit the body bound first.
+  modes. Legacy offers use 1024 and 16384 bytes. See the capacity opt-in below.
+  On legacy offers, responses averaging over two bytes per token can hit the body bound first.
 * Setting generationMs to 1000..3600000 opts in. Zero in the C++ policy
   or omitting the CLI option keeps legacy launch behaviour. It bounds elapsed
   work from prompt completion, including prefill. Backend may grant less
@@ -73,3 +73,55 @@ These use synthetic GGUF weights and actual CPU inference. The deadline
 witness assumes 8191 tokens take longer than one second. Native MSVC,
 trained CUDA placement, long-answer quality and VCCC pairing require their
 own evidence.
+
+## Message capacity B01 — opt-in alongside long-form timing
+
+Query the authenticated peer's pinned executable locally with
+`--describe-capacity`. Require the exact values below before using this
+profile. Discovery does not authenticate a peer or change an established session.
+
+    {"contract":"nanshe.capacity/1","prompt_bytes":4082,"body_bytes":65536,"snapshot_bytes":73728,"max_pairs":4,"mask":48}
+
+Offer Hello payload little-endian u32 **65536, 4082, 48** (body first).
+Require exact Caps echo and existing Session verification. Wire.cpp accepts
+this pair or the legacy positive limits up to 16384 and 1024. Mixed and
+larger offers fail closed. Legacy --describe-service and --describe-longform
+still report their base values. The new pair overrides byte ceilings only.
+An older endpoint rejects this offer. Never auto-resubmit to downgrade.
+No new frame types or fields. The old NSH1 and generic worker limits remain.
+
+Count UTF-8 octets after encoding and before SDP1. No terminator counts.
+Keep the whole literal user string. Service.cpp reserves 14 bytes for
+"Current user: " inside the existing 4096-byte stage. Optional prior pairs
+fit whole, newest first. Evidence must also fit or the operation can be
+refused. The existing user URL bound remains 1024. Model context can still
+refuse a byte-valid message. A larger prompt needs Backend agreement on
+MaxStageUserBytes and MaxHistoryFormattedBytes and the actual tokenizer path.
+Output remains subject to GenerationTurn, the negotiated cap, Backend's
+65536-byte maximum, tokens, pressure and time. 128 KiB would also exceed
+the current single record and snapshot limits.
+
+* Allow 4180 bytes per framed prompt, 65634 per framed Body and 65611
+  per P preview including discriminator. Each text packet has 74 bytes
+  overhead and the NSH2 header is 24 bytes. The 73840-byte transport
+  maximum remains unchanged. The final body stays atomic. Multiple P
+  packets are provisional complete UTF-8 prefixes, never independent
+  transcript fragments. Verify monotonic extension and display only the
+  delta. Verify the entire Body, ticket, 80-byte Final length and SHA-256,
+  positive end and receipt before advancing the pin. Stop 6 is the byte
+  limit. No partial, cancellation, malformed or missing receipt can commit.
+* Snapshot CTX1 is still a single SDP1 object. Start with 73728 minus
+  126 bytes. Starting at the newest acknowledged pair and going backwards,
+  charge 245 + user bytes + reply bytes per pair. Stop at the first pair
+  that cannot fit or four pairs. Keep that suffix in chronological order.
+  A maximum pair uses 69989 bytes inclusive. Do not trim individual rows.
+  Recompute this suffix during receipt validation. Store the complete
+  display transcript separately. The model's marked assistant replay
+  projection remains 1024 bytes. Older clients cannot safely reopen
+  expanded rows. Preserve the pin and require a capacity-aware client.
+* VCCC must update its matching compile-time constants, composer limit,
+  input buffers (plus NUL), journal bounds, replay and copy checks together.
+  Rebuild all linked Core C++ objects. Exercise mixed-version refusal,
+  cancellation, full UTF-8 copy, restart and byte-limited partial output.
+  The synthetic CPU test runs as part of sdp1.resident and separately via
+  `python3 -B integration/nsh2_sdp1/capacity_demo.py i/nanshe-packet`.

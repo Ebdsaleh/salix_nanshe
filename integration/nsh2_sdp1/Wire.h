@@ -12,7 +12,10 @@ namespace core = nanshe::core;
 using Worker = core::InferenceWorker;
 using Bytes = std::vector<std::uint8_t>;
 using Id = std::uint64_t;
-constexpr unsigned maxPrompt = 1024, maxBody = 16384, textOverhead = 74;
+constexpr unsigned legacyPrompt = 1024, legacyBody = 16384, textOverhead = 74;
+constexpr unsigned maxPrompt = 4082, maxBody = 65536;
+constexpr unsigned snapshotBytes = 72 * 1024;
+static_assert(maxBody + textOverhead <= snapshotBytes + 88);
 constexpr unsigned features = 0x30; // Experimental. Never interpret plain Profile 1 as packet mode.
 enum Type : unsigned {
     Hello = 1,

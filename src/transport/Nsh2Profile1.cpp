@@ -15,7 +15,7 @@ constexpr std::uint32_t kCancelRecorded = 1u << 0;
 constexpr std::uint32_t kHistoryCommitted = 1u << 1;
 constexpr std::uint32_t kCountersUnavailable = 1u << 2;
 constexpr std::uint32_t kHistoryUnknown = 1u << 3;
-constexpr std::size_t kMaxBody = 16384;
+constexpr std::size_t kMaxBody = 65536;
 
 struct Fields {
     std::uint8_t outcome = 0, stop = 0, check = 0, backend = 0;
@@ -109,7 +109,7 @@ bool legacy_code_consistent(const Worker::Result& r) noexcept {
     return false;
 }
 
-FinalDecision encode_typed(const Worker::Result& r, std::uint64_t ticket, bool scripted, bool recorded) {
+FinalDecision encode_typed(const Worker::Result& r, std::uint64_t ticket, bool scripted, bool recorded, std::size_t limit) {
     if (!r.has_typed || !legacy_code_consistent(r)) return close();
     const GenerationResult& g = r.typed;
     if (!nanshe::core::result_invariants_hold(g)) return close();
@@ -117,7 +117,7 @@ FinalDecision encode_typed(const Worker::Result& r, std::uint64_t ticket, bool s
     const unsigned check = static_cast<unsigned>(g.check), backend = static_cast<unsigned>(g.backend);
     if (check < 1 || check > 5) return close();
     if (backend < 1 || backend > 4 || (backend == 4 && !scripted)) return close();
-    if (g.body.size() > kMaxBody || !nanshe::core::valid_utf8(g.body)) return close();
+    if (!limit || limit > kMaxBody || g.body.size() > limit || !nanshe::core::valid_utf8(g.body)) return close();
     if (!typed_tuple_legal(g, recorded)) return close();
     Fields f;
     f.outcome = static_cast<std::uint8_t>(g.outcome);
@@ -139,7 +139,7 @@ FinalDecision encode_typed(const Worker::Result& r, std::uint64_t ticket, bool s
 }
 } // namespace
 
-FinalDecision encode_final(const Worker::Result& r, const Worker::Ticket& expected, bool scripted) noexcept {
+FinalDecision encode_final(const Worker::Result& r, const Worker::Ticket& expected, bool scripted, std::size_t negotiated_body) noexcept {
     try {
         // NSH2-QA-001: bind before any digest or encoding. A Result settled by another worker or
         // for another ticket (or by no worker at all) never becomes this ticket's Final, and no
@@ -153,7 +153,7 @@ FinalDecision encode_final(const Worker::Result& r, const Worker::Ticket& expect
         using Origin = Worker::SettlementOrigin;
         switch (r.origin) {
         case Origin::TypedEngine:
-            return encode_typed(r, ticket, scripted, recorded);
+            return encode_typed(r, ticket, scripted, recorded, negotiated_body);
         case Origin::CancelledBeforeEngine: {
             // Normalised pre-engine Cancelled: zero counters are actual (the engine never ran).
             if (r.code != Worker::ResultCode::Cancelled || r.has_typed || !r.text.empty() || !recorded) return close();

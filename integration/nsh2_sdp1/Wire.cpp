@@ -38,7 +38,9 @@ Limits negotiate(const Frame &f) {
     require(f.type == Hello && f.request == 1 && !f.sequence && f.payload.size() == 12 &&
             readLE(f.payload, 8, 4) == features);
     Limits limits{unsigned(readLE(f.payload, 0, 4)), unsigned(readLE(f.payload, 4, 4))};
-    require(limits.body && limits.body <= maxBody && limits.prompt && limits.prompt <= maxPrompt);
+    // Only the exact expanded pair opts in. Old and mixed offers cannot silently upgrade.
+    require((limits.body == maxBody && limits.prompt == maxPrompt) ||
+            (limits.body && limits.body <= legacyBody && limits.prompt && limits.prompt <= legacyPrompt));
     return limits;
 }
 bool literal(const std::string &s) {
@@ -61,7 +63,7 @@ Bytes packet(Id id, const std::string &s) {
 }
 static std::string decode(const Bytes &bytes, Id id, unsigned limit) {
     dp::Packet p;
-    require(bytes.size() <= limit + textOverhead && dp::decode_packet(bytes, p) &&
+    require(limit <= maxBody && bytes.size() <= limit + textOverhead && dp::decode_packet(bytes, p) &&
             p.kind == dp::PacketKind::PassiveText && p.mime == "text/plain" && p.correlation_id == id &&
             p.payload.size() <= limit);
     std::string s(p.payload.begin(), p.payload.end());

@@ -9,10 +9,11 @@
 namespace nanshe::core {
 
 InferenceDispatchQueue::InferenceDispatchQueue(std::size_t max_pending,
-                                               std::size_t max_prompt_bytes)
+                                               std::size_t max_prompt_bytes, Domain domain)
     : max_pending_(max_pending), max_prompt_bytes_(max_prompt_bytes) {
+    const auto limit = domain == Domain::ResidentChat && max_pending == 1 ? kMaxStageUserBytes : 1024;
     if (max_pending_ == 0 || max_pending_ > 64 ||
-        max_prompt_bytes_ == 0 || max_prompt_bytes_ > 1024) {
+        max_prompt_bytes_ == 0 || max_prompt_bytes_ > limit) {
         throw std::invalid_argument("invalid inference queue limits");
     }
 }

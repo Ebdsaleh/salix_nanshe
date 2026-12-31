@@ -32,9 +32,9 @@ The desktop client owns conversation selection and its durable journal.
 
 ## Host protocol
 
-Use UTF-8 JSON objects, one per LF line. Input limit 8192 bytes before LF,
+Use UTF-8 JSON objects, one per LF line. Input limit 32768 bytes before LF,
 queue depth 16. Use one writer. Drain stdout continuously and keep stderr
-separate. Allow 128 KiB per output line. Never render text as executable
+separate. Allow 512 KiB per output line. Never render text as executable
 markup. EOF or oversize input closes the connection. Do not log private data.
 
 Every event carries contract nanshe.resident-client/1, seq (increases from 1),
@@ -53,7 +53,7 @@ Send the current session in every command. Exact fields are required.
 | op | Additional fields | Effect |
 |---|---|---|
 | status | none | Snapshot of state, active identity and remaining capacity |
-| submit | request, text | Increasing positive 31-bit integer and up to 1024 UTF-8 bytes |
+| submit | request, text | Increasing positive 31-bit integer and up to 4082 UTF-8 bytes |
 | cancel | request, ticket | One Stop for the current accepted request |
 | receipt | request, ticket, correlation, sha256 | Confirm locally staged delivery |
 | recover | none | Explicit restart only from recoverable offline state |
@@ -262,7 +262,7 @@ projection only. Inconsistent, oversized or incomplete page chains are marked
 partial rather than spliced across sessions. The existing short research route is unchanged.
 
 Workflow prompts are capped at 200 UTF-8 bytes. Up to seven registered calls,
-no extension retries, 15-second cooperative workflow budget, 1024-byte composed
+no extension retries, 15-second cooperative workflow budget, 4082-byte composed
 input limit before history, one synthesis stage with at most four history
 reductions. Synchronous adapters can finish their bounded call before Stop
 is observed. Linux Git polls during subprocess waits. Research uses ScopedStopCheck.

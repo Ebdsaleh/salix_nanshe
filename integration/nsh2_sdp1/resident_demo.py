@@ -117,6 +117,8 @@ def main(root):
               "stale pin refused, fresh process resumed 3 committed pairs")
     from longform_demo import regression
     regression(root)
+    from capacity_demo import exercise as capacity
+    capacity(root)
     from auto_completion import exercise as completion
     completion(root)
     from resident_policy_tests import exercise

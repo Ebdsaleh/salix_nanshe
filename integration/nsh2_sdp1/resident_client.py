@@ -15,12 +15,13 @@ import time
 
 from model_catalog import Catalog
 from resident import Session, arguments
-from witness import STARTUP_CODES, check, safe_literal
+from witness import STARTUP_CODES, check, safe_literal, PROMPT_BYTES, BODY_BYTES
 
 VERSION = "nanshe.resident-client/1"
 OUTCOMES = {1: "completed", 2: "partial", 3: "refused", 4: "failed", 5: "cancelled"}
 ERRORS = (ValueError, OSError, RuntimeError, struct.error, subprocess.SubprocessError)
-MAX_LINE = 8192
+
+MAX_LINE = 32768  # includes escaped JSON text and bounded settings
 
 
 def unique(items):
@@ -72,6 +73,9 @@ def discover(exe, profile, layers=0, pci=None, policy=None):
         return data
 
     caps = query("service")
+    capacity = query("capacity")
+    check(capacity == dict(contract="nanshe.capacity/1", prompt_bytes=PROMPT_BYTES,
+                           body_bytes=BODY_BYTES, snapshot_bytes=73728, max_pairs=4, mask=48))
     cpu = query("resources")
     check(caps.get("contract") == "nanshe.nsh2-sdp1/1" and caps.get("mask") == 48
           and caps.get("experimental") is True and caps.get("online_default") is False
@@ -95,7 +99,7 @@ def discover(exe, profile, layers=0, pci=None, policy=None):
         extra["longform"] = dict(contract=limits["contract"], context=policy.context,
                                  output=policy.tokens, generation_ms=policy.generation_ms)
     return dict(**extra, resident_research=mode.decode("ascii"), service=caps["contract"], mask=48, experimental=True, profile=profile,
-                backend="cuda" if layers else "cpu", requested_layers=layers, cuda_pci=pci, online=False, evidence_integrity="held", max_prompt=1024, max_body=16384,
+                backend="cuda" if layers else "cpu", requested_layers=layers, cuda_pci=pci, online=False, evidence_integrity="held", max_prompt=PROMPT_BYTES, max_body=BODY_BYTES,
                 max_pairs=caps.get("max_pairs"), preview="SDP1", cancel=True, parallel=1)
 
 
@@ -479,7 +483,7 @@ class Bridge:
             return self.reject("replayed_request")
         text = msg["text"]
         try:
-            check(isinstance(text, str) and text.strip() and len(text.encode()) <= 1024
+            check(isinstance(text, str) and text.strip() and len(text.encode()) <= PROMPT_BYTES
                   and safe_literal(text.encode()) and not text.startswith("\ufeff")
                   and all(ch in "\r\n\t" or (ord(ch) >= 32 and ord(ch) != 127) for ch in text))
         except ValueError:

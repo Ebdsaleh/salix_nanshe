@@ -127,7 +127,8 @@ public:
 
     explicit InferenceWorker(std::unique_ptr<IEngine> engine,
                              std::size_t max_pending = 8,
-                             std::size_t max_prompt_bytes = 1024);
+                             std::size_t max_prompt_bytes = 1024,
+                             InferenceDispatchQueue::Domain domain = InferenceDispatchQueue::Domain::Legacy);
     ~InferenceWorker();
     InferenceWorker(const InferenceWorker&) = delete;
     InferenceWorker& operator=(const InferenceWorker&) = delete;
@@ -191,7 +192,8 @@ private:
     CancelObservation cancel_locked(std::uint64_t instance, std::uint64_t id);   // caller holds mutex_
     void mark_retired_locked(std::uint64_t id) noexcept;                         // caller holds mutex_
     InferenceWorker(std::unique_ptr<IEngine> engine, std::size_t max_pending,
-                    std::size_t max_prompt_bytes, const WorkerTestObservers& observers);
+                    std::size_t max_prompt_bytes, const WorkerTestObservers& observers,
+                    InferenceDispatchQueue::Domain domain = InferenceDispatchQueue::Domain::Legacy);
     struct Slot {
         std::promise<Result> completion;
         SubmitOptions options;

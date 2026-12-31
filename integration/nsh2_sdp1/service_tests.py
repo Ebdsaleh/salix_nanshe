@@ -91,6 +91,13 @@ class Service(unittest.TestCase):
                 self.assertEqual(len(body), struct.calcsize(fmt))
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_capacity(self):
+        caps = json.loads(subprocess.check_output([ENDPOINT, "--describe-capacity"], timeout=5))
+        self.assertEqual(caps, dict(contract="nanshe.capacity/1", prompt_bytes=4082,
+                                    body_bytes=65536, snapshot_bytes=73728, max_pairs=4, mask=48))
+        user = "a"*4078 + "🌿"
+        self.assertEqual(self.cli("--fixture", user=user)["answer"], "Fixture: " + user)
+
     def test_controls_are_local(self):
         for arg in (
             "--tokens=0",
@@ -106,7 +113,7 @@ class Service(unittest.TestCase):
         Client(self.peer, settings=["--tokens=1", "--tokens=2"]).finish()
         Client(self.peer, route="page", network="online").finish()
         self.cli("--fixture", "--page", code=2)
-        self.cli("--fixture", user="x" * 1025, code=1)
+        self.cli("--fixture", user="x" * 4083, code=1)
         self.assertEqual(list(self.root.iterdir()), [])
 
     def test_client_restart_in_an_empty_store(self):

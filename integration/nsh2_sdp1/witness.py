@@ -17,6 +17,9 @@ import time
 from pathlib import Path
 
 
+PROMPT_BYTES, BODY_BYTES = 4082, 65536
+
+
 def check(value):
     if not value:
         raise ValueError("protocol check failed")
@@ -185,7 +188,7 @@ def snapshot_rows(data, key, fixture):
         cid, ack = struct.unpack("<QB", take(9))
         check(cid and all(r[0] != cid for r in rows) and 1 <= ack <= 9)
         final = take(80)
-        user, answer = field(cid, 1024), field(cid, 16384)
+        user, answer = field(cid, PROMPT_BYTES), field(cid, BODY_BYTES)
         check(
             user.strip() and not user.lstrip().startswith(b"/") and not user.startswith(b"\xef\xbb\xbf")
         )
@@ -199,7 +202,10 @@ def snapshot_rows(data, key, fixture):
 
 def verify_snapshot(saved, key, fixture, previous, current):
 
-    if snapshot_rows(saved, key, fixture) != (previous + [current])[-4:]:
+    expected = (previous + [current])[-4:]
+    while 126 + sum(245 + len(row[3]) + len(row[4]) for row in expected) > 72 * 1024:
+        expected.pop(0)
+    if not expected or snapshot_rows(saved, key, fixture) != expected:
         raise ValueError("saved receipt differs from acknowledged transcript")
     return digest(saved).hex()
 
@@ -502,7 +508,7 @@ class Client:
 
     def record(self):
         self.remaining()
-        data, ancillary, flags, _ = self.s.recvmsg(16500, socket.CMSG_SPACE(12))
+        data, ancillary, flags, _ = self.s.recvmsg(24 + 74 + BODY_BYTES, socket.CMSG_SPACE(12))
         check(not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC))
         if not data and not ancillary:
             return None
@@ -876,6 +882,10 @@ class Tests:
             (16384, 0, 48),
             (16384, 1025, 48),
             (16384, 1024, 49),
+            (BODY_BYTES, 1024, 48),
+            (16384, PROMPT_BYTES, 48),
+            (BODY_BYTES + 1, PROMPT_BYTES, 48),
+            (BODY_BYTES, PROMPT_BYTES + 1, 48),
         ]:
             c = Client(self)
             c.connect()
@@ -890,6 +900,10 @@ class Tests:
         check(os.waitpid(pid, 0)[1] == 0 and c.record() is None)
         c.finish()
         print("PASS wrong writer PID, legacy/unknown features and invalid negotiated limits")
+        for raw in (b"x" * (PROMPT_BYTES + 1), b"x" * (PROMPT_BYTES - 1) + b"\xf0"):
+            c = Client(self)
+            c.start(BODY_BYTES, PROMPT_BYTES)
+            refused(c, frame(3, 2, 0, packet(c.cid, raw)))
         mutations = {
             "raw": lambda i: b"raw text",
             "magic": lambda i: b"bad!" + packet(i, b"x")[4:],

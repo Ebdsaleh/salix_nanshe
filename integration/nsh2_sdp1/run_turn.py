@@ -112,13 +112,13 @@ def main():
         check(digest(snapshot).hex() == args.expected)
         snapshot_rows(snapshot, args.conversation, args.fixture)
 
-    def read(raw):
+    def read(raw, limit=1024):
         raw = raw.removesuffix(b"\n").removesuffix(b"\r")
-        check(0 < len(raw) <= 1024)
+        check(0 < len(raw) <= limit)
         return raw.decode("utf-8")
 
     url = read(sys.stdin.buffer.readline(1027)) if args.page else ""
-    user = read(sys.stdin.buffer.read(1027))
+    user = read(sys.stdin.buffer.read(4085), 4082)
     peer = Tests(args.private_store, str(args.endpoint.absolute()), Codec(args.codec))
     click = None
 
@@ -144,7 +144,7 @@ def main():
             stop=lambda: click is not None,
             network="offline" if route == "chat" else "scripted" if args.scripted else "online",
         )
-        c.start()
+        c.start(65536, 4082)
         if click is not None:
             sys.exit("Stopped before sending a prompt")
         if snapshot:

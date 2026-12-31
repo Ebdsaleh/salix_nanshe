@@ -21,7 +21,10 @@ namespace {
 constexpr std::uint8_t modeByte(bool scripted) noexcept {
     return scripted ? std::uint8_t{1} : std::uint8_t{0};
 }
-constexpr std::size_t maxFile = 72 * 1024;
+constexpr std::size_t maxFile = snapshotBytes;
+// Binary SDP1 envelope and CTX1 header. Per row: id, Ack, Final and two counted text packets.
+constexpr std::size_t headerBytes = 88 + 38, rowBytes = 8 + 1 + 80 + 2 * (4 + textOverhead);
+static_assert(headerBytes + rowBytes + maxPrompt + maxBody <= maxFile);
 constexpr char mime[] = "application/octet-stream";
 std::string hex(const dp::Digest &d) {
     const char alphabet[] = "0123456789abcdef";
@@ -150,7 +153,12 @@ void History::restore(const Bytes &bytes, const std::string &expected) {
 }
 core::ConversationHistory History::context() const {
     require(!supplied());
-    core::ConversationHistory c;
+    // Preserve legacy replay for short questions, including its existing total budget.
+    const bool extended = std::any_of(rows.begin(), rows.end(), [](const Pair &r) {
+        return r.user.size() > legacyPrompt;
+    });
+    using Limits = core::ConversationHistory::Limits;
+    core::ConversationHistory c(extended ? Limits{4, maxPrompt, 4 * (maxPrompt + 1024)} : Limits{});
     for (const auto &r : rows) {
         bool excerpt = false;
         auto answer = core::replay_projection(r.answer, false, 1024, excerpt);
@@ -180,8 +188,16 @@ void History::publish(Id id, const std::string &user, const std::string &answer,
         require(r.id != id);
     rows.push_back({id, user, answer, final, ack});
     validate(rows.back());
-    if (rows.size() > 4)
-        rows.pop_front();
+    // Keep the maximal newest suffix of whole acknowledged pairs. Never clip text.
+    std::size_t room = maxFile - headerBytes, keep = 0;
+    for (auto i = rows.rbegin(); i != rows.rend() && keep < 4; ++i) {
+        const auto cost = rowBytes + i->user.size() + i->answer.size();
+        if (cost > room) break;
+        room -= cost;
+        ++keep;
+    }
+    require(keep != 0);
+    while (rows.size() > keep) rows.pop_front();
     (void)context();
     dp::Packet p;
     p.kind = dp::PacketKind::PassiveBinary;

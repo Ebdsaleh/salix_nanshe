@@ -22,14 +22,14 @@ std::uint64_t new_instance() {
 
 InferenceWorker::InferenceWorker(std::unique_ptr<IEngine> engine,
                                  std::size_t max_pending,
-                                 std::size_t max_prompt_bytes)
-    : InferenceWorker(std::move(engine), max_pending, max_prompt_bytes, WorkerTestObservers{}) {}
+                                 std::size_t max_prompt_bytes, InferenceDispatchQueue::Domain domain)
+    : InferenceWorker(std::move(engine), max_pending, max_prompt_bytes, WorkerTestObservers{}, domain) {}
 
 InferenceWorker::InferenceWorker(std::unique_ptr<IEngine> engine,
                                  std::size_t max_pending,
                                  std::size_t max_prompt_bytes,
-                                 const WorkerTestObservers& observers)
-    : queue_(max_pending, max_prompt_bytes), engine_(std::move(engine)),
+                                 const WorkerTestObservers& observers, InferenceDispatchQueue::Domain domain)
+    : queue_(max_pending, max_prompt_bytes, domain), engine_(std::move(engine)),
       max_outstanding_(max_pending + 1), instance_(new_instance()), observers_(observers) {
     if (!engine_) throw std::invalid_argument("inference worker needs engine ownership");
     typed_ = dynamic_cast<ITypedEngine*>(engine_.get());

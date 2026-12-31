@@ -176,6 +176,7 @@ GenerationResult interrupted(const TypedTurnOptions &opts, StopReason reason) {
 GenerationResult boundedStage(const std::vector<PairText> &pairs, const std::string &current,
                               const TypedTurnOptions &opts, const Stage &call) {
     require(pairs.size() <= 4 && literal(current));
+    static_assert(maxPrompt + sizeof("Current user: ") - 1 == kMaxStageUserBytes);
     std::string body = "Current user: " + current;
     require(body.size() <= kMaxStageUserBytes);
     std::vector<std::size_t> cuts;

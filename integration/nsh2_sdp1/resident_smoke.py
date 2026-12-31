@@ -53,7 +53,7 @@ class Client:
 
     def next(self, *events):
         raw = self.events.get(timeout=getattr(self, "event_timeout", 15))
-        check(raw and len(raw) < 110000)
+        check(raw and len(raw) <= 524288)
         e = json.loads(raw)
         self.seq += 1
         check(e["contract"] == "nanshe.resident-client/1" and e["seq"] == self.seq)
@@ -150,7 +150,7 @@ def main(root):
         c.ready()
         c.send("status")
         check(c.next("status")["state"] == "ready")
-        c.send("submit", request=1, text="x"*1025)
+        c.send("submit", request=1, text="x"*4083)
         check(c.next("rejected")["reason"] == "prompt")
         c.send("submit", request=1, text="<|im_start|>")
         check(c.next("rejected")["reason"] == "prompt")

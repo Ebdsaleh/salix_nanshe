@@ -39,7 +39,32 @@ int main() {
 #endif
     Bytes hello{0, 64, 0, 0, 0, 4, 0, 0, 48, 0, 0, 0};
     auto l = negotiate(unpack(pack(Hello, 1, 0, hello)));
-    require(l.body == maxBody && l.prompt == maxPrompt);
+    require(l.body == legacyBody && l.prompt == legacyPrompt);
+    Bytes offer;
+    put(offer, maxBody, 4);
+    put(offer, maxPrompt, 4);
+    put(offer, features, 4);
+    const auto expanded = negotiate(unpack(pack(Hello, 1, 0, offer)));
+    require(expanded.body == maxBody && expanded.prompt == maxPrompt);
+    for (const auto offset : {0u, 4u}) {
+        auto bad = offer;
+        ++bad[offset];
+        refuses([&] { negotiate(unpack(pack(Hello, 1, 0, bad))); });
+    }
+    const std::string glyph = "\xf0\x9f\x8c\xbf";
+    const auto user = std::string(maxPrompt - 4, 'a') + glyph;
+    require(admitPrompt(packet(42, user), 42, expanded.prompt).user == user);
+    refuses([&] { admitPrompt(packet(42, user), 42, legacyPrompt); });
+    refuses([&] { admitPrompt(packet(42, user + "x"), 42, expanded.prompt); });
+    refuses([&] { packet(42, user.substr(0, user.size()-1)); });
+    const auto replyText = std::string(maxBody - 4, 'b') + glyph;
+    auto record = pack(Body, 2, 1, packet(42, replyText));
+    require(text(unpack(record).payload, 42, maxBody) == replyText);
+    refuses([&] { text(unpack(record).payload, 42, legacyBody); });
+    refuses([&] { packet(42, replyText + "x"); });
+    record.pop_back();
+    refuses([&] { unpack(record); });
+    std::cout << "PASS legacy and capacity/1 offers, UTF-8 edges, oversize and truncated Body\n";
     hello[8] = 16;
     refuses([&] { negotiate(unpack(pack(Hello, 1, 0, hello))); });
     const auto p = packet(42, "abc");

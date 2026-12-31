@@ -32,8 +32,9 @@ public:
     enum class TakeStatus { Acquired, TimedOut, Stopped, Busy };
     enum class StopMode { Drain, DiscardPending };
 
+    enum class Domain { Legacy, ResidentChat };
     explicit InferenceDispatchQueue(std::size_t max_pending = 8,
-                                    std::size_t max_prompt_bytes = 1024);
+                                    std::size_t max_prompt_bytes = 1024, Domain domain = Domain::Legacy);
 
     Submission submit(std::string_view prompt);
     // Internal BICP stage seam: bounded by kMaxStageSystemBytes / kMaxStageUserBytes, not by

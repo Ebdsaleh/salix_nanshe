@@ -16,7 +16,7 @@ import struct
 import subprocess
 import sys
 import time
-from witness import Client, Tests, Codec, check, STARTUP_CODES
+from witness import Client, Tests, Codec, check, STARTUP_CODES, PROMPT_BYTES, BODY_BYTES
 
 
 INTERACTIVE = sys.stdin.isatty() and sys.stdout.isatty()
@@ -196,7 +196,7 @@ class Session:
         if self.port:
             return self.port.io(b"R", timeout)
         self.control.settimeout(timeout)
-        data, credentials, flags, _ = self.control.recvmsg(16600, socket.CMSG_SPACE(12))
+        data, credentials, flags, _ = self.control.recvmsg(1 + 74 + BODY_BYTES, socket.CMSG_SPACE(12))
         check(data and not (flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)) and credentials == self.credentials)
         return data
 
@@ -228,7 +228,7 @@ class Session:
                     lines.put(console_line())
                     return
                 raw = bytearray()
-                while len(raw) <= 1050:
+                while len(raw) <= (PROMPT_BYTES + 26):
                     part = os.read(0, 1)
                     if not part or part == b"\n":
                         break
@@ -253,7 +253,7 @@ class Session:
                 continue
             if isinstance(raw, (OSError, UnicodeError)):
                 raise raw
-            check(len(raw) <= 1050)
+            check(len(raw) <= (PROMPT_BYTES + 26))
             return raw.decode().rstrip("\r")
 
     display_terminal = INTERACTIVE
@@ -274,7 +274,7 @@ class Session:
         self.book.start(self.client.active if hasattr(self, "client") else len(self.book.turns)+1)
         request = Request(self, channel)
         self.command(b"N")
-        request.start()
+        request.start(BODY_BYTES, PROMPT_BYTES)
         self.book.active["correlation"] = str(request.cid)
         self.negotiated(request)
         request.prompt(prompt)
@@ -327,7 +327,7 @@ class Session:
             self.stop = line.startswith("/cancel ")
             self.stop_on_preview = line.startswith("/preview-stop ")
             prompt = line[8:] if self.stop else line[14:] if self.stop_on_preview else line
-            check(0 < len(prompt.encode()) <= 1024)
+            check(0 < len(prompt.encode()) <= PROMPT_BYTES)
             self.exchange(next(channels), prompt)
         else:
             emit("session_limit", reason="channel_limit", pin=self.peer.pins[self.key])

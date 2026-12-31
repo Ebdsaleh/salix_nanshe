@@ -80,8 +80,8 @@ def console_line():
     k.GetStdHandle.argtypes = [c.c_uint32]
     k.GetStdHandle.restype = c.c_void_p
     k.ReadConsoleW.argtypes = [c.c_void_p, c.c_void_p, c.c_uint32, c.POINTER(c.c_uint32), c.c_void_p]
-    buf = c.create_unicode_buffer(1054)
+    buf = c.create_unicode_buffer(4112)
     count = c.c_uint32()
-    if not k.ReadConsoleW(k.GetStdHandle(-10), buf, 1053, c.byref(count), None):
+    if not k.ReadConsoleW(k.GetStdHandle(-10), buf, 4111, c.byref(count), None):
         raise c.WinError(c.get_last_error())
     return buf[:count.value].rstrip("\r\n").encode("utf-8")

@@ -6,6 +6,7 @@
 // I/O, no transport and no OS dependency, and is not an endpoint.
 #include <core/InferenceWorker.h>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
 namespace nanshe::transport::nsh2p1 {
@@ -32,10 +33,11 @@ struct FinalDecision {
 // ticket 0, a missing recorded flag, origin
 // Unknown / WorkerShutdown / UnsupportedLegacy, an origin/shape mismatch, a typed result
 // outside the R02 B2 tuple table, a stop outside {1,2,4,5,6,7,8,9,10,11,13}, a body that is not
-// canonical UTF-8 or exceeds 16,384 bytes. Pre-admission refusals are not worker results and
+// canonical UTF-8 or exceeds the negotiated ceiling (default 16,384, maximum 65,536). Pre-admission refusals are not worker results and
 // are not produced here.
 FinalDecision encode_final(const nanshe::core::InferenceWorker::Result& result,
-                           const nanshe::core::InferenceWorker::Ticket& expected, bool scripted) noexcept;
+                           const nanshe::core::InferenceWorker::Ticket& expected, bool scripted,
+                           std::size_t negotiated_body = 16384) noexcept;
 
 // CancelAck (status, phase) legality, R02 B3.4: statuses 1 and 2 pair with phase 1 (Queued) or
 // 2 (Running); statuses 3 and 4 pair with phase 3 (Finished); everything else is illegal.

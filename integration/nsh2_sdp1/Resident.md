@@ -14,7 +14,7 @@ The demo generates tiny synthetic Granite and Qwen fixtures, runs real CPU decod
 python3 -B integration/nsh2_sdp1/resident.py build/chat/nanshe-packet "$HOME/.nanshe-chat" 1a2b3c4d5e6f708192a3b4c5d6e7f809 granite "$MODEL"
 ```
 
-Enter a prompt up to 1024 UTF-8 bytes. Ctrl+C requests cancellation during generation. The command `/cancel some prompt` requests Stop immediately after acceptance. A racing completion can still win. `/quit` exits. Keep the latest printed pin separately. To restart, append `--pin` and the last verified 64-character digest to the same command. A missing or stale pin fails closed. The private SDP1 history is plaintext and bounded to four committed pairs. Never trust an unconfirmed file as its own rollback pin.
+Enter a prompt up to 4082 UTF-8 bytes. Ctrl+C requests cancellation during generation. The command `/cancel some prompt` requests Stop immediately after acceptance. A racing completion can still win. `/quit` exits. Keep the latest printed pin separately. To restart, append `--pin` and the last verified 64-character digest to the same command. A missing or stale pin fails closed. The private SDP1 history is plaintext and bounded to four committed pairs. Never trust an unconfirmed file as its own rollback pin.
 
 ## Service boundaries
 

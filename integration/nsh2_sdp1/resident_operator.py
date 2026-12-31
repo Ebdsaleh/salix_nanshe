@@ -39,7 +39,9 @@ def quoted(text, limit=3200):
 
 def result(text):
     body, sep, data = text.partition("\n[online_research/detail untrusted]\n")
-    quoted(body)
+    # Keep evidence displays short. Render the whole admitted chat body.
+    for line in display(body).splitlines():
+        say("  |", "[sensitive line withheld]" if SECRET.search(line) else line)
     if sep:
         try:
             payload = json.loads(data, object_pairs_hook=unique)
@@ -121,15 +123,15 @@ class Console:
 
     def send(self, op, **fields):
         data = json.dumps(dict(op=op,session=self.epoch,**fields),ensure_ascii=False).encode()
-        check(len(data)<=8192)
+        check(len(data)<=32768)
         self.writer.write(data+b"\n")
         self.writer.flush()
 
     def read_events(self):
         try:
             while True:
-                line = self.reader.readline(131073)
-                if not line or len(line)>131072:
+                line = self.reader.readline(524289)
+                if not line or len(line)>524288:
                     break
                 self.inbox.put(("event",json.loads(line,object_pairs_hook=unique)))
         except (ValueError, OSError):
@@ -319,8 +321,8 @@ class Console:
             say("Workspace", "ON" if self.workspace else "OFF" if arg=="off" else "refused")
         elif not line or line.startswith("/"):
             say(HELP)
-        elif len(line.encode())>1024:
-            say("Prompt exceeds 1024 UTF-8 bytes")
+        elif len(line.encode())>4082:
+            say("Prompt exceeds 4082 UTF-8 bytes")
         else:
             selection={} if self.role=="auto" else {"selection":{"role":self.role}}
             if self.workspace and self.workspace_data!=bounded(self.log.store/"extensions"/"workspace.txt",2049):
@@ -477,7 +479,7 @@ class Console:
                     say("Insufficient cited evidence. No answer committed.")
             elif name=="preview":
                 self.preview+=e["text"]
-                check(len(self.preview.encode())<=16384 and e["provisional"])
+                check(len(self.preview.encode())<=65536 and e["provisional"])
                 if not SECRET.search(self.preview):
                     print("Preview |",display(e["text"]).replace("\n"," "),flush=True)
             elif name=="delivery":

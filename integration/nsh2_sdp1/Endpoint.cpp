@@ -214,7 +214,7 @@ void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, 
     if (turn.mode == Mode::OpenPage) {
         const Frame url = link.read(d.prompt);
         require(url.request == 1 && url.type == Page && url.sequence == (supplied ? 2u : 1u));
-        turn.url = text(url.payload, id, maxPrompt);
+        turn.url = text(url.payload, id, legacyPrompt);
     }
     const Frame f = link.read(d.prompt);
     require(f.type == Prompt && f.request == 2 && !f.sequence);
@@ -286,7 +286,7 @@ void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, 
         check(d.settlement);
         d.sealed(now());
         const auto &result = t.result.get();
-        const auto decision = p1::encode_final(result, t, turn.fixture);
+        const auto decision = p1::encode_final(result, t, turn.fixture, limits.body);
         require(decision.disposition == p1::FinalDisposition::Emit);
         const Bytes final(decision.payload.begin(), decision.payload.end());
         const auto &answer = result.typed.body;
@@ -444,7 +444,7 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
             control.notify(data, true);
         };
         turn.preview = [&control, &turn, last = std::size_t{0}](std::string_view prefix) mutable {
-            if (last >= 256 && prefix.size() < last + 32)
+            if (last >= 256 && prefix.size() < last + (last >= legacyBody ? 256 : 32))
                 return;
             last = prefix.size();
             if (!prefix.empty() && prefix.size() <= maxBody && literal(std::string(prefix))) {
@@ -488,6 +488,11 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
 } // namespace
 
 int launch(int argc, char **argv) {
+    if (argc == 2 && std::string(argv[1]) == "--describe-capacity") {
+        std::printf(R"({"contract":"nanshe.capacity/1","prompt_bytes":%u,"body_bytes":%u,"snapshot_bytes":%u,"max_pairs":4,"mask":48})" "\n",
+                    maxPrompt, maxBody, snapshotBytes);
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--describe-longform") {
         std::puts(R"({"contract":"nanshe.longform/1","context_min":256,"context_max":16384,"step":256,"output_max":8192,"automatic":0,"generation_ms_min":1000,"generation_ms_max":3600000,"guard":16,"body_bytes":16384,"turns":16})");
         return 0;
@@ -567,7 +572,7 @@ int launch(int argc, char **argv) {
         // Offline local discovery. The peer must still negotiate the exact Hello.
         std::printf(
             R"({"contract":"nanshe.nsh2-sdp1/1","experimental":true,"mask":%u,"max_prompt":%u,"max_body":%u,"context_bytes":73728,"max_pairs":4,"profiles":["fixture")",
-            features, maxPrompt, maxBody);
+            features, legacyPrompt, legacyBody);
 #ifdef PACKET_LLAMA
         std::fputs(",\"granite\",\"qwen4\"", stdout);
 #endif
@@ -701,7 +706,7 @@ int launch(int argc, char **argv) {
         auto engine = makeEngine(turn, history);
         if (!turn.fixture)
             turn.startup.check();
-        worker = std::make_unique<Worker>(std::move(engine), 1, maxPrompt);
+        worker = std::make_unique<Worker>(std::move(engine), 1, maxPrompt, core::InferenceDispatchQueue::Domain::ResidentChat);
         if (!turn.fixture)
             turn.startup.check();
     });
