@@ -316,7 +316,7 @@ bool Llama_Engine::load_supervised(const std::string& asset_path, LoadObserver* 
         if (observer && !observer->proceed(LoadPoint::Context)) return false;
         llama_context_params context_params = llama_context_default_params();
         context_params.n_ctx = observer ? observer->context_tokens() : ContextTokens;
-        if (context_params.n_ctx < 256 || context_params.n_ctx > ContextTokens) {
+        if (!detail::valid_window(context_params.n_ctx, llama_model_n_ctx_train(pimpl->model))) {
             pimpl->load_status = "context_limit";
             return false;
         }
@@ -501,7 +501,7 @@ Llama_Engine::PreparedTurn Llama_Engine::prepare_formatted(const std::string& in
     int32_t count = tokenize(tokens);
     if (count < 0) {
         const auto required = -static_cast<std::int64_t>(count);
-        if (required <= 0 || required > ContextTokens)
+        if (required <= 0 || required > llama_n_ctx(pimpl->context))
             return record(refused_turn("Error: Prompt token count exceeds model context.", InferenceFailureCode::ContextLimit,
                                        DiagnosticCode::None, request.intent, backend));
         tokens.resize(static_cast<std::size_t>(required));
@@ -592,7 +592,7 @@ EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnReq
     std::uint64_t longest_batch_ms = 0;
     auto phase_description = [&](std::uint64_t decode_deadline) {
         auto text = describe_plan(plan);
-        if (phased) {
+        if (prepared.stage && request.pressure && *request.pressure) {
             text += " threads=" + std::to_string(pimpl->threads) +
                     " prefill_batches=" + std::to_string(completed_batches) +
                     " max_batch_ms=" + std::to_string(longest_batch_ms) +
@@ -654,7 +654,7 @@ EngineTurn Llama_Engine::run_prepared(PreparedTurn& prepared, const TypedTurnReq
             const auto slice_start = (governed_cpu || work.device) ? clock.now_ms() : 0;
             const int32_t decoded = work.execute(pimpl->context, batch.value, true,
                                                  offset + take == tokens.size());
-            if (phased) longest_batch_ms = std::max(longest_batch_ms, clock.now_ms() - slice_start);
+            if (governed_cpu || work.device) longest_batch_ms = std::max(longest_batch_ms, clock.now_ms() - slice_start);
             if (decoded == 0) {
                 evaluated += static_cast<std::uint32_t>(take);
                 ++completed_batches;
