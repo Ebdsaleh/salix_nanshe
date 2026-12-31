@@ -1,5 +1,6 @@
 # NSH2 resident automatic completion B01
 
+See [resident long-form limits](LongForm.md) for the opt-in policy.
 ## Application contract
 
 Use the existing VCCC startup plan with tokens equal to zero for automatic mode. Service-v1 omits the token argument in that case. Do not serialize an explicit --tokens=0 to the endpoint. The Python resident operator accepts --tokens 0 and translates it to omission. No new message, capability, model reload, network request or continuation round trip.

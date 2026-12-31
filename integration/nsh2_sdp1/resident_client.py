@@ -62,7 +62,7 @@ def commands(inbox, signal):
         post(None)
 
 
-def discover(exe, profile, layers=0, pci=None):
+def discover(exe, profile, layers=0, pci=None, policy=None):
     def query(name):
         result = subprocess.run([exe, "--describe-" + name], stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=5, check=True)
@@ -84,7 +84,17 @@ def discover(exe, profile, layers=0, pci=None):
     mode = subprocess.run([exe, "--describe-resident-research"], stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, timeout=5, check=True).stdout.strip()
     check(mode in (b"live", b"scripted", b"unavailable"))
-    return dict(resident_research=mode.decode("ascii"), service=caps["contract"], mask=48, experimental=True, profile=profile,
+    extra = {}
+    if policy and policy.generation_ms:
+        limits = query("longform")
+        check(limits.get("contract") == "nanshe.longform/1"
+              and limits["context_min"] <= policy.context <= limits["context_max"]
+              and policy.context % limits["step"] == 0
+              and 0 <= policy.tokens <= limits["output_max"]
+              and limits["generation_ms_min"] <= policy.generation_ms <= limits["generation_ms_max"])
+        extra["longform"] = dict(contract=limits["contract"], context=policy.context,
+                                 output=policy.tokens, generation_ms=policy.generation_ms)
+    return dict(**extra, resident_research=mode.decode("ascii"), service=caps["contract"], mask=48, experimental=True, profile=profile,
                 backend="cuda" if layers else "cpu", requested_layers=layers, cuda_pci=pci, online=False, evidence_integrity="held", max_prompt=1024, max_body=16384,
                 max_pairs=caps.get("max_pairs"), preview="SDP1", cancel=True, parallel=1)
 
@@ -220,7 +230,7 @@ class Bridge:
         self.args.transition = False
         self.phase = "connecting"
         self.send("connecting")
-        self.capabilities = discover(self.args.endpoint, self.args.profile, self.args.gpu_layers, self.args.cuda_pci)
+        self.capabilities = discover(self.args.endpoint, self.args.profile, self.args.gpu_layers, self.args.cuda_pci, self.args)
         self.book = None
         self.conn = Connection(self)
         self.book = self.conn.book
@@ -312,7 +322,7 @@ class Bridge:
         candidate = None
         code = None
         try:
-            caps = discover(self.args.endpoint, self.args.profile, self.args.gpu_layers, self.args.cuda_pci)
+            caps = discover(self.args.endpoint, self.args.profile, self.args.gpu_layers, self.args.cuda_pci, self.args)
             self.args.transition = True
             candidate = Connection(self)
             if not candidate.port:

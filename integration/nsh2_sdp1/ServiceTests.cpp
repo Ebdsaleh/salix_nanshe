@@ -53,6 +53,39 @@ void serviceTests() {
         in.intent = TaskIntent::Explain;
         require(plan_turn(in, policy).total_tokens == 768);
     }
+    {
+        auto tuned = options("qwen4", {"--context=16384", "--tokens=8192", "--generation-ms=3600000"});
+        auto copy = options("qwen4", tuned.arguments(false));
+        require(copy.context == 16384 && copy.tokens == 8192 && copy.generationMs == 3600000);
+        auto d = p1::TurnDeadlines::at_connect(100);
+        copy.promptComplete(d,100,200);
+        require(d.turn == 3600200 && d.accepted == 5200 && d.delivery == 3610200 &&
+                d.receipt == 3625100 && d.settlement == d.delivery);
+        d.settlement_trigger(300);
+        d.sealed(400);
+        d.final_written(500);
+        require(d.settlement == 10300 && d.delivery == 10400 && d.receipt == 5500);
+        d = p1::TurnDeadlines::at_connect(UINT64_MAX-10);
+        copy.promptComplete(d,UINT64_MAX-10,UINT64_MAX-5);
+        require(d.turn == UINT64_MAX && d.receipt == UINT64_MAX);
+        for (const auto arg : {"--context=16640", "--context=4097", "--tokens=8193",
+                               "--tokens=4294967296","--tokens=-1","--tokens=001"}) {
+            require(attempt([&]{options("qwen4", {"--generation-ms=1000",arg});}) == Start::Internal);
+        }
+        for (const auto arg : {"--generation-ms=0","--generation-ms=999","--generation-ms=3600001",
+                               "--generation-ms=4294967296","--context=4096","--tokens=8192"})
+            require(attempt([&]{options("granite", {arg});}) == Start::Internal);
+        HostUse u;
+        u.host = roomy(100);
+        u.rss = 1 << 20;
+        Ledger ledger;
+        ledger.choose(copy, u, {1 << 20, 1 << 20, 16384, 12}, 100);
+        require(ledger.context == 16384 && ledger.cost.kv == (8u << 20));
+        Ledger bad;
+        require(attempt([&]{bad.choose(copy,u,{1 << 20, UINT64_MAX-2047,16384,12},100);})
+                == Start::Reservation);
+        std::cout << "PASS long-form opt-in, bounds, deadline grace, KV scaling and overflow\n";
+    }
     auto p = options("qwen4", {"--threads=2", "--model-mib=1", "--tokens=2048", "--gpu-layers=0"});
     const auto args = options("qwen4", p.arguments(false));
     require(args.threads == 2 && args.tokens == 2048 && args.qwen && args.modelMiB == 1 && !args.gpuLayers);

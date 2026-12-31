@@ -55,7 +55,7 @@ template<class F> int checked(F f) noexcept {
 static int start(bool defer, Operator **out, const wchar_t *exe, const wchar_t *path, const char *key,
                       const char *pin, const wchar_t *model, unsigned qwen, unsigned threads,
                       unsigned tokens, unsigned pool, DWORD *pid, unsigned layers = 0,
-                      unsigned pci = 0, unsigned vram = 0) noexcept {
+                      unsigned pci = 0, unsigned vram = 0, unsigned context = 2048, unsigned wall = 0) noexcept {
     return checked([&] {
         NSH_LOCAL_CHECK(out && !*out && exe && path && *path && key && pin && model && pid && qwen <= 1);
         Options o;
@@ -68,6 +68,8 @@ static int start(bool defer, Operator **out, const wchar_t *exe, const wchar_t *
         o.policy.qwen = qwen != 0;
         o.policy.threads = threads;
         o.policy.tokens = tokens;
+        o.policy.context = context;
+        o.policy.generationMs = wall;
         o.policy.gpuLayers = layers;
         o.policy.cudaKey = pci;
         o.policy.poolVramMiB = vram;
@@ -97,6 +99,15 @@ API_FN resident_cuda(Operator **out, const wchar_t *exe, const wchar_t *path, co
     if (!layers || layers > 128 || !pci || defer > 1) return -1;
     return start(defer != 0, out, exe, path, key, pin, model, qwen, threads, tokens, pool,
                  pid, layers, pci, vram);
+}
+// Additive opt-in only. Existing CPU/CUDA exports retain startup-v1 defaults.
+API_FN resident_longform_v1(Operator **out, const wchar_t *exe, const wchar_t *path, const char *key,
+                     const char *pin, const wchar_t *model, unsigned qwen, unsigned threads,
+                     unsigned tokens, unsigned pool, unsigned layers, unsigned pci, unsigned vram,
+                     unsigned defer, unsigned context, unsigned generationMs, DWORD *pid) noexcept {
+    if (!generationMs || defer > 1 || layers > 128 || (layers != 0) != (pci != 0)) return -1;
+    return start(defer != 0, out, exe, path, key, pin, model, qwen, threads, tokens, pool,
+                 pid, layers, pci, vram, context, generationMs);
 }
 // Buffer length is either input length or output capacity. Never share
 // ownership of a C++ object or a pending kernel buffer with Python.

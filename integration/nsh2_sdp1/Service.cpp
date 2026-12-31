@@ -1,4 +1,5 @@
 #include "Service.h"
+#include <engine/llama/QuickChatBudget.h>
 #include <charconv>
 #include <core/GenerationTurn.h>
 #include <core/InferencePlanner.h>
@@ -8,6 +9,17 @@
 
 namespace interop {
 using namespace core;
+void ModelPolicy::promptComplete(p1::TurnDeadlines &d, Id connected, Id prompted) const {
+    d.prompt_complete(prompted);
+    if (!generationMs) return;
+    // Opt-in at trusted launch, before any settlement trigger. Keep Profile 1
+    // handshake, early seal, cancellation and Final grace windows unchanged.
+    using nanshe::engine::llama::detail::after_ms;
+    d.turn = after_ms(prompted, generationMs);
+    d.accepted = std::min(d.accepted, d.turn);
+    d.delivery = d.settlement = after_ms(d.turn, 10000);
+    d.receipt = after_ms(connected, generationMs + 25000ULL);
+}
 void ModelPolicy::validateResident(bool supervised, bool report, bool offlineChat) const {
     validate(false);
     require(supervised && !report && offlineChat && ((gpuLayers != 0) == (cudaKey != 0)));
@@ -17,10 +29,12 @@ void ModelPolicy::validate(bool fixture) const {
     require(poolWaitMs <= 5000 && (!fixture || !poolWaitMs));
     require(leaseMs >= 250 && leaseMs <= 30000 && (!poolVramMiB || gpuLayers));
     require(!fixture || (!poolMiB && !poolVramMiB && leaseMs == 30000));
-    require(context >= 256 && context <= 2048 && context % 256 == 0 && (!vramMiB || gpuLayers));
+    namespace budget = nanshe::engine::llama::detail;
+    require(!generationMs || (!fixture && generationMs >= 1000 && generationMs <= budget::MaxTurnMs));
+    require(context >= 256 && context <= (generationMs ? budget::MaxLongContext : 2048u) && context % 256 == 0 && (!vramMiB || gpuLayers));
     require(!fixture || (!rssMiB && !vramMiB && context == 2048));
     require(loadMs >= 1 && loadMs <= 120000 && (!fixture || (!ramMiB && loadMs == 120000)));
-    require(threads && threads <= 4 && gpuLayers <= 128 && tokens <= PlannerPolicy{}.max_total_tokens);
+    require(threads && threads <= 4 && gpuLayers <= 128 && tokens <= (generationMs ? budget::MaxLongOutput : PlannerPolicy{}.max_total_tokens));
     require(!fixture || (!qwen && !gpuLayers && !modelMiB && threads == 4));
 }
 std::vector<std::string> ModelPolicy::arguments(bool fixture) const {
@@ -34,6 +48,8 @@ std::vector<std::string> ModelPolicy::arguments(bool fixture) const {
         result.push_back("--pool-vram-mib=" + std::to_string(poolVramMiB));
     if (leaseMs != 30000)
         result.push_back("--lease-ms=" + std::to_string(leaseMs));
+    if (generationMs)
+        result.push_back("--generation-ms=" + std::to_string(generationMs));
     if (context != 2048)
         result.push_back("--context=" + std::to_string(context));
     if (rssMiB)
@@ -81,6 +97,8 @@ ModelPolicy options(const std::string &backend, const std::vector<std::string> &
             p.poolWaitMs = n;
         else if (!fixture && name == "--lease-ms")
             p.leaseMs = n;
+        else if (!fixture && name == "--generation-ms" && n)
+            p.generationMs = n;
         else if (!fixture && name == "--context")
             p.context = n;
         else if (!fixture && name == "--rss-mib" && n)

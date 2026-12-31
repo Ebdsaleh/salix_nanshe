@@ -156,7 +156,14 @@ nanshe::core::GenerationResult GraniteConversationEngine::generate_stage(
     request.pressure = typed.pressure;
     request.preview = typed.preview;
     const SteadyMonoClock clock;
-    const PlannerPolicy policy{};
+    PlannerPolicy policy{};
+    auto *budget = typed.resident_budget;
+    if (budget) {
+        policy.context_ceiling = budget->context;
+        policy.max_total_tokens = detail::MaxLongOutput;
+        policy.max_continuations = 15;
+        policy.hard_deadline_ms = budget->wall_ms;
+    }
     request.planner = [&](std::uint32_t prompt, std::uint32_t runtime, std::uint32_t train) {
         PlanInput in;
         in.intent = typed.intent;
@@ -168,8 +175,17 @@ nanshe::core::GenerationResult GraniteConversationEngine::generate_stage(
         in.client_deadline_ms = typed.client_deadline_ms;
         in.resource_token_ceiling = typed.max_total_tokens;
         in.resident_automatic = typed.resident_automatic;
-        const TurnPlan p = detail::stage_plan(in, policy, model_.backend_kind(),
-                                              typed.pressure && *typed.pressure);
+        const bool governed = typed.pressure && *typed.pressure;
+        const TurnPlan p = budget && governed
+            ? detail::long_form_plan(in, policy, model_.backend_kind(), budget->output)
+            : detail::stage_plan(in, policy, model_.backend_kind(), governed);
+        if (budget) {
+            budget->effective = p.total_tokens;
+            budget->available = p.available_tokens;
+            budget->slice = p.step_tokens;
+            budget->deadline_ms = p.deadline_ms;
+            budget->planned_ms = p.deadline_ms > in.now_ms ? p.deadline_ms - in.now_ms : 0;
+        }
         if (p.admitted) plan_text = describe_plan(p);
         return p;
     };

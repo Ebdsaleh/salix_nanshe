@@ -11,6 +11,12 @@
 #include <string_view>
 
 namespace nanshe::core {
+// Synchronous stage observation. Numbers describe the plan, not usage.
+struct ResidentBudget {
+    std::uint32_t context = 0, output = 0, wall_ms = 0;
+    std::uint32_t effective = 0, available = 0, slice = 0;
+    std::uint64_t deadline_ms = 0, planned_ms = 0;
+};
 struct TypedTurnOptions {
     bool adaptive = false;                       // false: exact legacy 128-token budget
     TaskIntent intent = TaskIntent::QuickChat;   // TRUSTED: from the operator's own text or tool
@@ -20,6 +26,7 @@ struct TypedTurnOptions {
     const std::function<bool()>* pressure = nullptr;
     std::uint32_t max_total_tokens = 0;          // stage/parent ceiling on generated tokens, 0 = none
     const std::function<void(std::string_view)>* preview = nullptr;
+    ResidentBudget* resident_budget = nullptr;
     bool resident_automatic = false; // trusted launch policy, independent of pressure reductions
 };
 // Identity of the loaded model (NANSHE-INTERRUPTIBLE-INFERENCE-M01). `load_serial` increases

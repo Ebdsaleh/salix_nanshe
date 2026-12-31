@@ -1,5 +1,6 @@
 # Nanshe local service v1
 
+See [resident long-form limits](LongForm.md) for the opt-in policy.
 Nanshe owns this optional single-turn endpoint. The identifier `nanshe.nsh2-sdp1/1` versions the controller interface. The existing experimental wire mask remains **0x30**. Production activation remains held. See [wire details](README.md#experimental-compatibility-decision), [binary layouts](service-v1.json), [Windows launch](Windows.md) and [success and cancellation vectors](golden.json).
 
 ## Discover and launch

@@ -569,7 +569,7 @@ class Client:
         sent = time.monotonic()
         self.deadline = sent + 5
         k, r, n, accepted = self.required_frame()
-        self.deadline = sent + 250
+        self.deadline = sent + (getattr(self, "generation_ms", None) or 240000) / 1000 + 10
         if (k, r, n) == (5, 2, 0):
             check(
                 len(accepted) == 80

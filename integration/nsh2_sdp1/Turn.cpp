@@ -275,13 +275,20 @@ class Engine final : public IEngine, public ITypedEngine {
         for (std::size_t i = 0; i < snapshot.size(); i += 2)
             pairs.emplace_back(snapshot[i].text, snapshot[i + 1].text);
         auto limits = opts;
+        ResidentBudget budget{};
         if (route == Route::Inspect) limits.preview = nullptr;
 #ifdef PACKET_LLAMA
         if (model) {
             poll(true);
             limits.pressure = &probe;
             limits.resident_automatic = turn.resident && !opts.max_total_tokens;
-            limits.max_total_tokens = turn.ledger.tokenLimit(opts.max_total_tokens);
+            if (turn.resident && turn.policy.generationMs) {
+                budget.context = turn.ledger.context;
+                budget.output = turn.policy.tokens;
+                budget.wall_ms = turn.policy.generationMs;
+                limits.resident_budget = &budget;
+            }
+            limits.max_total_tokens = turn.ledger.tokenLimit(limits.resident_budget ? 0u : opts.max_total_tokens);
             turn.ledger.tokens = limits.max_total_tokens;
         }
 #endif
@@ -290,7 +297,15 @@ class Engine final : public IEngine, public ITypedEngine {
             auto result = boundedStage(pairs, input, limits, [&](const auto &composed, const auto &settings) {
                 turn.report("begin");
                 const auto started = SteadyMonoClock{}.now_ms();
+                budget.effective = 0;
                 auto r = infer(composed, settings, prompt, input);
+                if (settings.resident_budget && budget.effective) {
+                    turn.report("budget " + std::to_string(turn.policy.context) + " " +
+                        std::to_string(budget.context) + " " + std::to_string(budget.output) + " " +
+                        std::to_string(budget.available) + " " + std::to_string(settings.max_total_tokens) +
+                        " " + std::to_string(budget.effective) + " " + std::to_string(budget.slice) +
+                        " " + std::to_string(budget.wall_ms) + " " + std::to_string(budget.planned_ms));
+                }
                 const auto &c = r.counters;
                 turn.report("call " + std::to_string(c.prompt_tokens ? c.prompt_tokens : c.refused_input) +
                             " " + std::to_string(c.evaluated_input) + " " + std::to_string(c.sampled) +
@@ -311,7 +326,9 @@ class Engine final : public IEngine, public ITypedEngine {
                 evidence = extension(Route::Research);
                 if (evidence.empty()) return refuse();
                 const auto spent = answer.counters.accepted;
-                const auto ceiling = limits.max_total_tokens;
+                const auto ceiling = limits.resident_budget ? budget.effective : limits.max_total_tokens;
+                if (limits.resident_budget)
+                    limits.client_deadline_ms = std::min(limits.client_deadline_ms, budget.deadline_ms);
                 if (input.size() + 32 + evidence.size() > maxPrompt || !ceiling || spent >= ceiling)
                     return refuse();
                 limits.max_total_tokens = turn.ledger.tokenLimit(ceiling - spent);

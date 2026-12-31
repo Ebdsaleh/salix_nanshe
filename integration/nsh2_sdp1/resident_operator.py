@@ -347,6 +347,8 @@ class Console:
         book=e.get("accounting") or {}
         say("Resident",e["pid"],self.catalog.get("resident",caps.get("profile")),
             "remaining",e["remaining"],"research",self.mode,"RSS",book.get("resources",{}).get("rss_bytes"))
+        if "longform" in caps:
+            say("Generation policy",caps["longform"])
         if "idle" in e:
             say("Idle preference",e["idle"])
         if not self.verbose:
@@ -438,6 +440,8 @@ class Console:
                 say("Step",step["id"],step["operation"],step["result"],"calls",t["calls"],
                     "input",t["input"],"output",t["output"],t["provenance"],step.get("reason",""))
                 for call in step["calls"]:
+                    if "budget" in call:
+                        say("Effective budget",call["budget"],"stop",call.get("stop"))
                     if "cuda" in call:
                         say("Verified CUDA",call["cuda"])
         elif name=="rejected":
@@ -606,6 +610,9 @@ def main():
     action.add_argument("--attach",nargs=2,type=int,metavar=("READ_FD","WRITE_FD"))
     p.add_argument("--model",type=Path)
     p.add_argument("--profile",choices=["granite","qwen4"])
+    p.add_argument("--generation-ms")
+    p.add_argument("--context")
+    p.add_argument("--tokens")
     from resident import device_options
     device_options(p)
     p.add_argument("--catalog",type=Path)
@@ -613,6 +620,12 @@ def main():
     p.add_argument("--enable",help="Create new extension state only, comma-separated IDs")
     p.add_argument("--pin")
     args=p.parse_args()
+    if any(v is not None for v in (args.generation_ms,args.context,args.tokens)):
+        check(args.start and args.generation_ms is not None)
+        for v in (args.generation_ms,args.context,args.tokens):
+            check(v is None or re.fullmatch("0|[1-9][0-9]{0,6}",v))
+        check(1000<=int(args.generation_ms)<=3600000 and int(args.tokens or 0)<=8192)
+        check(args.context is None or (256<=int(args.context)<=16384 and int(args.context)%256==0))
     check(re.fullmatch("[0-9a-f]{32}",args.key) and int(args.key,16))
     if args.start:
         check(args.model and args.profile and not any(str(p).startswith(("\\\\","//"))
@@ -638,6 +651,9 @@ def main():
             cmd=[sys.executable,"-B",Path(__file__).with_name("resident_client.py"),
                  args.start.resolve(),store,args.key,args.profile,args.model.resolve(),"--pin",journal.pin]
             cmd.extend(["--gpu-layers",str(args.gpu_layers)])
+            if args.generation_ms is not None:
+                cmd.extend(["--generation-ms",args.generation_ms,"--context",args.context or "2048",
+                            "--tokens",args.tokens or "0"])
             if args.cuda_pci is not None:
                 cmd.extend(["--cuda-pci",args.cuda_pci])
             if args.pool_vram_mib is not None:

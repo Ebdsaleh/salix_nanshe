@@ -17,14 +17,19 @@ class WindowsPort:
         gpu = getattr(args, "gpu_layers", 0)
         if gpu:
             launch = self.dll.resident_cuda
+        wall = getattr(args, "generation_ms", None)
+        if wall:
+            launch = self.dll.resident_longform_v1
         launch.argtypes = [
             c.POINTER(c.c_void_p), c.c_wchar_p, c.c_wchar_p, c.c_char_p, c.c_char_p,
-            c.c_wchar_p, u, u, u, u] + [u] * (4 if gpu else 0) + [c.POINTER(u)]
+            c.c_wchar_p, u, u, u, u] + [u] * (6 if wall else 4 if gpu else 0) + [c.POINTER(u)]
         self.dll.resident_io.argtypes = [c.c_void_p, c.c_char, c.c_void_p, u, u]
         self.dll.resident_close.argtypes = [c.c_void_p]
         values = (args.threads, args.tokens, args.pool_mib or 0)
-        if gpu:
+        if gpu or wall:
             values += (gpu, args.cuda_key, args.pool_vram_mib or 0, int(getattr(args, "transition", False)))
+        if wall:
+            values += (args.context, wall)
         check(all(0 <= v < 2**32 for v in values))
         if launch(c.byref(self.handle), str(exe), str(args.store.absolute()),
                                    args.key.encode(), args.pin.encode(), str(args.model.absolute()),

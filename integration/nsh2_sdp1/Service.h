@@ -14,7 +14,10 @@ struct ModelPolicy {
     unsigned poolMiB = 0, poolVramMiB = 0, leaseMs = 30000, poolWaitMs = 0;
     // Nonzero physical PCI bucket required for supervised resident CUDA.
     unsigned cudaKey = 0;
+    // Nonzero only for trusted, supervised resident long-form launches.
+    unsigned generationMs = 0;
     void validate(bool fixture) const;
+    void promptComplete(p1::TurnDeadlines &, Id connected, Id prompted) const;
     void validateResident(bool supervised, bool report, bool offlineChat) const;
     std::vector<std::string> arguments(bool fixture) const;
 };

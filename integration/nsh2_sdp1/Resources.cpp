@@ -208,6 +208,7 @@ void Ledger::choose(const ModelPolicy &p, const HostUse &u, const Footprint &f, 
     // 256-position blocks only, including cache padding for short contexts.
     demand(f.kv && !(f.kv % 2048) && f.training >= 64, Start::Metadata);
     context = std::min(p.context, std::max(256u, f.training / 256 * 256));
+    demand(f.kv / 2048 <= UINT64_MAX / context, Start::Reservation);
     const auto fits = [&] {
         cost.kv = (f.kv / 2048) * context;
         return cost.reservation() <= allowed;

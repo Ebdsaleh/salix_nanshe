@@ -55,6 +55,7 @@ def pair():
 class Request(Client):
     def __init__(self, session, channel):
         self.owner = session
+        self.generation_ms = session.generation_ms
         self.preview = b""
         super().__init__(session.peer, key=session.key, model=session.model,
                          connection=(session.proc, channel))
@@ -148,6 +149,10 @@ class Session:
         self.key, self.model = args.key, args.model
         self.book = Accounting(self.key, self.client.epoch if hasattr(self, "client") else secrets.token_hex(16),
                                args.profile)
+        self.generation_ms = getattr(args, "generation_ms", None)
+        if self.generation_ms:
+            self.book.meta["longform"] = dict(contract="nanshe.longform/1", context=args.context,
+                                               output=args.tokens, generation_ms=self.generation_ms)
         self.layers = getattr(args, "gpu_layers", 0)
         if self.layers:
             self.book.meta.update(backend="cuda", requested_layers=self.layers, pci_key=args.cuda_key)
@@ -169,6 +174,8 @@ class Session:
                 "--threads=" + str(args.threads), "--tokens=" + str(args.tokens)]
         if not args.tokens:
             argv.pop()  # use the engine's adaptive generation policy
+        if self.generation_ms:
+            argv.extend(["--context=" + str(args.context), "--generation-ms=" + str(self.generation_ms)])
         if self.layers:
             argv.extend(["--gpu-layers=" + str(self.layers), "--cuda-key=" + str(args.cuda_key)])
             if args.pool_vram_mib:
@@ -323,6 +330,7 @@ class Session:
             check(0 < len(prompt.encode()) <= 1024)
             self.exchange(next(channels), prompt)
         else:
+            emit("session_limit", reason="channel_limit", pin=self.peer.pins[self.key])
             return
         self.command(b"Q")
 
@@ -363,7 +371,13 @@ def arguments(*, catalog=False):
     p.add_argument("model", type=Path)
     p.add_argument("--pin", default="new")
     p.add_argument("--threads", type=int, default=2)
-    p.add_argument("--tokens", type=int, default=128)
+    def decimal(value):
+        if not re.fullmatch("0|[1-9][0-9]{0,6}", value):
+            raise argparse.ArgumentTypeError("expected canonical unsigned decimal")
+        return int(value)
+    p.add_argument("--tokens", type=decimal)
+    p.add_argument("--context", type=decimal, default=2048)
+    p.add_argument("--generation-ms", type=decimal, help="opt into resident long-form limits (1000..3600000)")
     p.add_argument("--pool-mib", type=int)
     device_options(p)
     if catalog:
@@ -372,7 +386,14 @@ def arguments(*, catalog=False):
     check(re.fullmatch("[a-f0-9]{32}", args.key) and int(args.key, 16))
     check(args.pin == "new" or re.fullmatch("[a-f0-9]{64}", args.pin))
     check(args.pool_mib is None or 0 < args.pool_mib < 2**32)
-    check(1 <= args.threads <= 4 and 0 <= args.tokens < 2**32)
+    if args.tokens is None:
+        args.tokens = 0 if args.generation_ms is not None else 128
+    check(1 <= args.threads <= 4)
+    if args.generation_ms is not None:
+        check(1000 <= args.generation_ms <= 3600000 and 0 <= args.tokens <= 8192)
+        check(256 <= args.context <= 16384 and args.context % 256 == 0)
+    else:
+        check(args.context == 2048 and 0 <= args.tokens <= 2048)
     check(0 <= args.gpu_layers <= 128 and bool(args.gpu_layers) == (args.cuda_pci is not None))
     check(args.pool_vram_mib is None or (args.gpu_layers and 0 < args.pool_vram_mib < 2**32))
     check(not args.gpu_layers or not getattr(args, "catalog", None))

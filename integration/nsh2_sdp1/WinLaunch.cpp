@@ -103,6 +103,7 @@ Child::Child(const Options &o) : path(o.residentPath.empty() ? fresh() : o.resid
     NSH_LOCAL_CHECK(!o.supervised || !o.model.empty());
     NSH_LOCAL_CHECK(!o.report || o.supervised);
     persistent = !o.residentPath.empty();
+    NSH_LOCAL_CHECK(persistent || !o.policy.generationMs);
     if (persistent)
         o.policy.validateResident(o.supervised, o.report, !research && o.network == "offline");
     measure = o.report;

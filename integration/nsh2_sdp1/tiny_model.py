@@ -98,9 +98,9 @@ def write(path, arch, context=2048, *, repeat=False, invalid_output=False, chain
     if chain:
         # Test-only finite sequence. Greedy sampling selects the one matching
         # signed bit vector. The final embedding predicts the real EOG token.
-        assert len(chain) < 2048 and not repeat and not invalid_output
+        assert len(chain) < 16384 and not repeat and not invalid_output
         def code(offset, token, state):
-            for bit in range(11):
+            for bit in range(14):
                 value = 1.0 if state & (1 << bit) else -1.0
                 struct.pack_into("<f", weights, offset + 4 * (token*d + bit), value)
         for i in range(start):

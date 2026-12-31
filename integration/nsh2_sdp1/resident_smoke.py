@@ -26,7 +26,7 @@ class Client:
         self.session = None
         self.proc = subprocess.Popen([
             sys.executable, "-B", Path(__file__).with_name("resident_client.py"), EXE,
-            root, key, profile, model, "--threads", "1", "--tokens", "512", "--pin", pin, *extra
+            root, key, profile, model, "--threads", "1", *([] if "--tokens" in extra else ["--tokens", "512"]), "--pin", pin, *extra
         ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
         def read():
@@ -81,7 +81,7 @@ class Client:
         check(e["request"] == n and e["correlation"] == info["correlation"] and int(e["ticket"]) > 0)
         return e["ticket"], e["correlation"]
 
-    def finish(self, n, ids, expected, cancel=False):
+    def finish(self, n, ids, expected, cancel=False, last_channel=False):
         self.research = []
         previews = []
         rejected = []
@@ -122,8 +122,13 @@ class Client:
             check(e["text"].startswith("".join(previews)))
         if cancel:
             check(requested and e["cancel_acks"] and previews)
-        status = self.next("status")
-        check(status["pid"] == self.pid and status["state"] == "ready" and status["pin"] == e["pin"])
+        if last_channel:
+            status = self.next("disconnected")
+            check(status["reason"] == "session_limit" and status["exit"] == 0 and
+                  status["recoverable"] and not status["uncertain"] and status["pin"] == e["pin"])
+        else:
+            status = self.next("status")
+            check(status["pid"] == self.pid and status["state"] == "ready" and status["pin"] == e["pin"])
         print("request", n, expected, "ticket", ids[0], "previews", len(previews),
               "prefix", repr("".join(previews)[:8]),
               "bytes", len(e["text"].encode()), "CancelAck", e["cancel_acks"],

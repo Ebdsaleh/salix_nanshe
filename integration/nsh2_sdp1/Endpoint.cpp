@@ -186,7 +186,8 @@ class Monitor {
 };
 void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, Turn &turn,
            const std::string &conversation, bool warm = false) {
-    auto d = p1::TurnDeadlines::at_connect(now());
+    const auto connected = now();
+    auto d = p1::TurnDeadlines::at_connect(connected);
     auto hello = link.read(d.hello);
     const auto limits = negotiate(hello);
     require(!link.ready(0));
@@ -220,8 +221,9 @@ void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, 
     const auto admission = admitPrompt(f.payload, id, limits.prompt);
     const auto &user = admission.user;
     check(d.prompt);
-    d.prompt_complete(now());
+    turn.policy.promptComplete(d, connected, now());
     require(!link.ready(0));
+
     if (admission.diagnostic) {
         // No ticket was submitted. A refused peer cannot retain the pool
         // slot by delaying its terminal acknowledgement.
@@ -486,6 +488,10 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
 } // namespace
 
 int launch(int argc, char **argv) {
+    if (argc == 2 && std::string(argv[1]) == "--describe-longform") {
+        std::puts(R"({"contract":"nanshe.longform/1","context_min":256,"context_max":16384,"step":256,"output_max":8192,"automatic":0,"generation_ms_min":1000,"generation_ms_max":3600000,"guard":16,"body_bytes":16384,"turns":16})");
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--describe-idle") {
         const auto idle = ResidentIdle::read();
         std::printf(R"({"contract":"nanshe.idle/2","enabled":%s,"seconds":%u,"source":"%s"})",
@@ -638,6 +644,7 @@ int launch(int argc, char **argv) {
         ++first;
     }
     turn.policy = options(backend, std::vector<std::string>(argv + first, argv + argc));
+    require(!turn.policy.generationMs || resident);
     if (resident)
         turn.policy.validateResident(supervised, turn.ledger.report, !turn.fixture && route == "chat" && network == "offline");
     turn.online = network == "online";

@@ -94,6 +94,19 @@ class Accounting:
                               provisional=ops[-1]["operation"] == "draft", superseded=False,
                               retried=False, input=None, output=None, complete=False, provenance="unknown"))
             ops[-1]["result"] = "active"
+        elif name == "budget":
+            requested, context, output, room, resource, effective, step, wall, planned = map(int, values)
+            call = ops[-1]["calls"][-1]
+            if ("budget" in call or call["result"] != "active" or
+                    not 256 <= context <= requested <= 16384 or context % 256 or requested % 256 or
+                    not 0 <= output <= 8192 or not 0 <= resource <= 8192 or
+                    not 0 < step <= effective <= min(room, output or 8192, resource or 8192) or
+                    not room < context or not 1000 <= wall <= 3600000 or not 0 <= planned <= wall):
+                raise ValueError()
+            call["budget"] = dict(contract="nanshe.longform/1", requested_context=requested,
+                context=context, requested_output=output, automatic=output == 0, available=room,
+                resource_cap=resource or None, effective=effective, slice_tokens=step,
+                generation_ms=wall, planned_ms=planned)
         elif name == "cuda":
             layers, key, weights, buffers, prefill, first, total = map(int, values)
             call = ops[-1]["calls"][-1]
