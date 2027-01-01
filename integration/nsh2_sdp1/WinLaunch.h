@@ -18,6 +18,7 @@ struct Options {
     bool report = false;
     std::string residentPath; // Local operator only. Never delete persistent history.
     bool attachments = false;
+    bool requiredScan = false;
 };
 struct ModelSlot;
 class Child {

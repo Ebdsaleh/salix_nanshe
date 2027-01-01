@@ -156,6 +156,103 @@ void corrupted() {
     }
 }
 
+void scanEvidence() {
+    Store store;
+    const auto dir=store.name();
+    const auto b=binding();
+    const Bytes proof(2048,42);
+    const auto target=hash("temporary");
+    {
+        Journal j(dir,b,manifest,1);
+        j.add("Freeze");
+        refuse([&]{ j.recordScan(U{},proof); });
+        refuse([&]{ j.recordScan(U{3},{}); });
+        refuse([&]{ j.recordScan(U{3},Bytes(2049)); });
+        refuse([&]{ j.add("Scan","OK",U{3},9,target,hash(proof)); });
+        auto r=cancelled(D{});
+        for (std::uint8_t id=3;id<11;++id) {
+            const U item{id};
+            if (id>3) {
+                auto row=r.rows.front();
+                row.id=item;
+                r.rows.push_back(row);
+            }
+            auto metadata=proof;
+            metadata.back()=id;
+            const auto detail=j.recordScan(item,metadata);
+            require(detail==hash(metadata));
+            Journal::maintain(dir); // another actor may start during this window
+            require(!Journal::scanRecord(dir,b,manifest,1,item));
+            refuse([&]{ j.add("Scan","OK",U{99},9,target,detail); });
+            refuse([&]{ j.add("Scan","OK",item,9,target,hash("wrong")); });
+            refuse([&]{ j.add("Terminal"); });
+            j.add("Scan","OK",item,9,target,detail);
+            refuse([&]{ j.recordScan(item,metadata); },"REPLAY");
+        }
+        refuse([&]{ j.recordScan(U{11},proof); });
+        r.eventHead=j.add("Terminal","CANCEL");
+        j.seal(encode(r));
+    }
+    Journal::maintain(dir);
+    require(Journal::recover(dir,b,manifest,1).has_value());
+    for (std::uint8_t id=3;id<11;++id) {
+        auto metadata=proof;
+        metadata.back()=id;
+        require(Journal::scanRecord(dir,b,manifest,1,U{id})==metadata);
+    }
+    require(!Journal::scanRecord(dir,b,manifest,0,U{3}));
+    require(!Journal::scanRecord(dir,b,manifest,1,U{2}));
+    require(!Journal::scanRecord(dir,b,hash("stale"),1,U{3}));
+    auto stale=b;
+    ++stale.epoch[0];
+    require(!Journal::scanRecord(dir,stale,manifest,1,U{3}));
+    fs::last_write_time(store.file(".jev"),fs::file_time_type::clock::now()-std::chrono::hours(24*8));
+    require(!Journal::scanRecord(dir,b,manifest,1,U{3}));
+    Journal::maintain(dir);
+    require(!fs::exists(store.file(".scn")));
+}
+
+void damagedEvidence() {
+    for (int fault=0;fault<6;++fault) {
+        Store store;
+        const auto dir=store.name();
+        const auto b=binding();
+        const auto side=store.file(".scn");
+        {
+            Journal j(dir,b,manifest,1);
+            j.add("Freeze");
+            const auto detail=j.recordScan(U{3},Bytes(64,42));
+            if (fault==5) {
+                // Crash between evidence flush and event publication.
+                require(!Journal::recover(dir,b,manifest,1));
+            } else {
+                j.add("Scan","OK",U{3},9,hash("temporary"),detail);
+                j.seal(encode(cancelled(j.add("Terminal","CANCEL"))));
+                require(Journal::scanRecord(dir,b,manifest,1,U{3}).has_value());
+            }
+        }
+        switch (fault) {
+        case 0: fs::remove(side); break;
+        case 1: fs::resize_file(side,fs::file_size(side)-1); break;
+        case 2: std::fstream(side,std::ios::binary|std::ios::in|std::ios::out).seekp(0).put('X'); break;
+        case 3: std::fstream(side,std::ios::binary|std::ios::in|std::ios::out).seekp(20).put('X'); break;
+        case 4: {
+            std::ofstream out(side,std::ios::binary|std::ios::app);
+            out.write("\x04",1);
+            out.write(std::string(15,'\0').data(),15);
+            out.write("\x01\0\0\0X",5); // extra well-formed but unlinked frame
+            break;
+        }
+        }
+        require(!Journal::scanRecord(dir,b,manifest,1,U{3}));
+        require(!Journal::recover(dir,b,manifest,1));
+        if (fault==5) {
+            Journal::maintain(dir);
+            refuse([&]{ Journal dupe(dir,b,manifest,1); },"REPLAY");
+        } else refuse([&]{ Journal::maintain(dir); });
+    }
+}
+
 void reservations() {
     Store store;
     const auto dir=store.name();
@@ -281,6 +378,8 @@ int main() {
     try {
         custody();
         corrupted();
+        scanEvidence();
+        damagedEvidence();
         expiration();
         reservations();
 #ifndef _WIN32
@@ -288,7 +387,7 @@ int main() {
         interruptions();
         diskFull();
 #endif
-        std::cout << "T09 verified journal chain, replay refusal, terminal readback, expiry and damage isolation\n";
+        std::cout << "T09 verified journal chain, bounded scan evidence, replay refusal, terminal readback, expiry and damage isolation\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "T09 " << e.what() << '\n';

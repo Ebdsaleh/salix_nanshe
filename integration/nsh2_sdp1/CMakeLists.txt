@@ -318,7 +318,25 @@ if(NANSHE_DEV_LOCAL_TEXT)
     set(procurement "${root}/src/datapacket/procurement")
     add_library(procurement_ap1 STATIC AttachmentSession.cpp
         "${procurement}/Records.cpp" "${procurement}/Gate.cpp" "${procurement}/Transfer.cpp"
-        "${procurement}/Stage.cpp" "${procurement}/Ledger.cpp")
+        "${procurement}/Stage.cpp" "${procurement}/Ledger.cpp"
+        "${procurement}/ScanAdmission.cpp" "${procurement}/ScanSignature.cpp"
+        "${procurement}/ScanTrust.cpp")
+    # Trusted host provisioning only. No plugin discovery, user key or
+    # packet-directed provider selection. Empty installation refuses mode 2.
+    if(DEFINED NANSHE_AP1_SCANNER_TARGET OR DEFINED NANSHE_AP1_PROVIDER_KEY OR
+       DEFINED NANSHE_AP1_PROVIDER_ID)
+        string(LENGTH "${NANSHE_AP1_PROVIDER_KEY}" key_length)
+        string(LENGTH "${NANSHE_AP1_PROVIDER_ID}" id_length)
+        if(NOT TARGET "${NANSHE_AP1_SCANNER_TARGET}" OR NOT key_length EQUAL 128 OR
+           NOT NANSHE_AP1_PROVIDER_KEY MATCHES "^[0-9a-f]+$" OR NANSHE_AP1_PROVIDER_KEY MATCHES "^0+$" OR
+           NOT NANSHE_AP1_PROVIDER_ID MATCHES "^[A-Za-z0-9_.-]+$" OR id_length GREATER 64)
+            message(FATAL_ERROR "AP1 requires a trusted scanner target, provider ID and pinned P-256 public key")
+        endif()
+        target_compile_definitions(procurement_ap1 PRIVATE
+            NANSHE_AP1_PROVIDER_KEY="${NANSHE_AP1_PROVIDER_KEY}"
+            NANSHE_AP1_PROVIDER_ID="${NANSHE_AP1_PROVIDER_ID}")
+        target_link_libraries(procurement_ap1 PRIVATE "${NANSHE_AP1_SCANNER_TARGET}")
+    endif()
     add_library(Nanshe::ProcurementAP1 ALIAS procurement_ap1)
     if(MSVC)
         target_compile_options(procurement_ap1 PRIVATE /W4 /WX /utf-8)
@@ -335,7 +353,8 @@ if(NANSHE_DEV_LOCAL_TEXT)
         target_link_libraries(procurement_ap1 PUBLIC packet_windows advapi32 bcrypt)
         target_compile_definitions(packet_launcher PUBLIC NANSHE_DEV_LOCAL_TEXT=1)
     else()
-        find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+        find_package(OpenSSL 3 REQUIRED COMPONENTS Crypto)
+        target_link_libraries(procurement_ap1 PUBLIC OpenSSL::Crypto)
         target_link_libraries(nanshe-packet PRIVATE OpenSSL::Crypto)
     endif()
     function(ap1_executable name source)
@@ -345,6 +364,11 @@ if(NANSHE_DEV_LOCAL_TEXT)
     ap1_executable(ap1_identity AttachmentIdentityTests.cpp)
     add_test(NAME sdp1.ap1.T05 COMMAND ap1_identity)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        ap1_executable(ap1_scan_admission "${procurement}/ScanAdmissionTests.cpp")
+        ap1_executable(ap1_scan_exchange ScanExchangeTests.cpp)
+        add_test(NAME sdp1.ap1.scan.admission COMMAND ap1_scan_admission)
+        add_test(NAME sdp1.ap1.scan.exchange COMMAND ap1_scan_exchange)
+        set_tests_properties(sdp1.ap1.scan.admission sdp1.ap1.scan.exchange PROPERTIES TIMEOUT 30)
         ap1_executable(ap1_sender_fixture AttachmentSenderFixture.cpp)
         foreach(case T07 T08)
             add_test(NAME sdp1.ap1.${case} COMMAND "${Python3_EXECUTABLE}" -B

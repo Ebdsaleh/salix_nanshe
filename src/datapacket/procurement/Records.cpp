@@ -180,7 +180,7 @@ template<class IO, class T> void caps(IO& io, T& c) {
     io.value(c.clientNonce); io.value(c.count); io.value(c.file); io.value(c.total);
     io.value(c.chunk); io.value(c.mode); io.value(c.ttlMs);
     need(nonzero(c.clientNonce), "BINDING");
-    need(c.mode == 1, "POLICY");
+    need(c.mode == 1 || c.mode == 2, "POLICY");
     need(c.count && c.count <= 8 && c.file && c.file <= 262144 && c.total && c.total <= 1048576 &&
          c.chunk >= 4096 && c.chunk <= 16384 && c.ttlMs && c.ttlMs <= 30000, "SIZE");
 }
@@ -201,7 +201,8 @@ template<class IO, class T> void order(IO& io, T& o) {
     io.str(o.destination,64); io.str(o.policy,64); io.value(o.policyVersion);
     io.value(o.grant); io.value(o.permission); io.value(o.ttlMs);
     absent(io); // legacyDpm
-    need(o.destination == "resident-context" && o.policy == "local-dev-text-v1" &&
+    need(o.destination == "resident-context" &&
+         (o.policy == "local-dev-text-v1" || o.policy == scanPolicy) &&
          o.policyVersion == 1 && !o.permission && nonzero(o.grant), "POLICY");
     need(o.ttlMs && o.ttlMs <= 30000, "SIZE");
     io.count(o.items);
@@ -240,7 +241,7 @@ template<class IO, class T> void event(IO& io, T& r) {
     io.str(r.event,32); io.str(r.reason,48);
     io.option(r.observedBytes); io.option(r.digest); io.option(r.detail);
     static constexpr std::string_view names[] = {
-        "Freeze","Consent","Attempt","Obtained","Verified","Quarantined","Scan","Decision",
+        "Freeze","Consent","Attempt","Obtained","Verified","Quarantined","ScanStart","Scan","Decision",
         "Resolve","Connect","Redirect","Response","Retry","Offer","Segment","EndSet",
         "Received","Admitted","Transported","Plan","Evaluate","Included","Output","Ack",
         "Commit","NoCommit","Terminal","Purge","Error","Refused","Cancelled","Timeout",
@@ -249,7 +250,73 @@ template<class IO, class T> void event(IO& io, T& r) {
     need(among(r.event,names) && r.actor <= 1,"UNSUPPORTED");
     reason(r.reason);
     need(r.seq && r.seq <= 2048 && (r.seq == 1) == !nonzero(r.prev),"SEQUENCE");
+    if (r.event == "ScanStart")
+        need(r.item && r.attempt == 1 && r.observedBytes && *r.observedBytes &&
+             *r.observedBytes <= 262144 && r.digest && r.detail && r.reason == "OK", "BINDING");
 }
+
+bool scannerLabel(const std::string& s) {
+    return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '.' || c == '_' || c == '-' || c == '+';
+    });
+}
+
+// ACR1 records observations only. A valid encoding cannot substitute for
+// verifying the provider, current challenge and exact local snapshot.
+void scannedRow(const Row& row, std::uint8_t phase) {
+    const bool clean = row.verdict == 1;
+    const bool included = row.outcome == 1;
+    if (row.verdict == 1 || row.verdict == 2 || row.verdict == 5) {
+        // Clean, detected and suspicious are observations from a running engine.
+        const auto split = row.scannerVersion.find('+');
+        need(scannerLabel(row.scanner) && scannerLabel(row.scannerVersion) &&
+             split != std::string::npos && split && split + 1 < row.scannerVersion.size() &&
+             row.scanner_executed == 1 && row.malware_clearance == static_cast<std::uint8_t>(clean) &&
+             row.acquired == 1 && row.quarantine == 1, "POLICY");
+    } else {
+        need(!row.scanner_executed && !row.malware_clearance &&
+             row.scanner.empty() && row.scannerVersion.empty(), "POLICY");
+    }
+    if (phase < 4) {
+        need(!row.outcome && row.reason == "OK" && row.acquired == 1 &&
+             row.transport == (phase == 3 ? 2 : 0), "POLICY");
+        if (phase == 1)
+            need(!row.verdict && !row.decision && row.quarantine <= 1, "POLICY");
+        else
+            need(clean, "POLICY"); // Offer, Decision and Transport require admission.
+    } else {
+        need(row.outcome && (included == (row.reason == "OK")), "SET_INCOMPLETE");
+    }
+    need(!row.representation || included, "EVALUATION");
+    if (clean) {
+        need(row.decision == 2, "POLICY");
+        return; // Later failure does not erase a genuinely clean scan.
+    }
+    need(!row.transport && !included, "POLICY");
+    switch (row.verdict) {
+    case 0: // No attempt or a failure before the scanner.
+        need(row.decision == 0 || row.decision == 3 || row.decision == 4, "POLICY");
+        break;
+    case 2:
+        need(row.decision == 3 && row.outcome == 3 && row.reason == "MALWARE", "POLICY");
+        break;
+    case 3:
+        need(row.decision == 4 && row.outcome == 4 && row.reason == "SCAN_UNAVAILABLE", "POLICY");
+        break;
+    case 4:
+        need(row.decision == 4 &&
+             ((row.outcome == 4 && (row.reason == "SCAN_ERROR" || row.reason == "TIMEOUT")) ||
+              ((row.outcome == 4 || row.outcome == 6) && row.reason == "CANCEL")), "POLICY");
+        break;
+    case 5:
+        need(row.decision == 4 && row.outcome == 4 && row.reason == "SCAN_ERROR", "POLICY");
+        break;
+    default:
+        throw Error("UNSUPPORTED");
+    }
+}
+
 template<class IO, class T> void report(IO& io, T& r) {
     start(io,r,"ACR1",true);
     io.value(r.revision); io.option(r.prior); io.value(r.issuer); io.value(r.phase);
@@ -272,20 +339,27 @@ template<class IO, class T> void report(IO& io, T& r) {
         reason(row.reason);
         need(row.acquired <= 3 && row.quarantine <= 2 && row.decision <= 4 &&
              row.transport <= 2 && row.outcome <= 8,"UNSUPPORTED");
-        need(!row.verdict && !row.scanner_executed && !row.malware_clearance &&
-             row.scanner.empty() && row.scannerVersion.empty() && row.decision != 2 &&
-             row.policy == "local-dev-text-v1" && row.attempts <= 1,"POLICY");
+        need(row.policy == r.rows.front().policy && row.attempts <= 1, "POLICY");
+        const bool scanned = row.policy == scanPolicy;
+        if (scanned) {
+            scannedRow(row, r.phase);
+            need((row.outcome == 1) == (r.rows.front().outcome == 1), "SET_INCOMPLETE");
+        } else {
+            need(!row.verdict && !row.scanner_executed && !row.malware_clearance &&
+                 row.scanner.empty() && row.scannerVersion.empty() && row.decision != 2 &&
+                 row.policy == "local-dev-text-v1", "POLICY");
+        }
         need(row.observedMime.empty() || row.observedMime == "text/plain","MIME");
         need(!row.bytes || *row.bytes <= 262144, "SIZE");
         if (row.acquired == 1)
             need(row.attempts == 1 && row.bytes && *row.bytes && row.hash &&
                  row.observedMime == "text/plain", "SET_INCOMPLETE");
         if (!r.phase)
-            need(row.acquired == 1 && row.quarantine == 1 && row.decision == 1 &&
+            need(row.acquired == 1 && row.quarantine == 1 && row.decision == (scanned ? 2 : 1) &&
                  !row.transport && !row.outcome && row.reason == "OK" && !row.representation,"POLICY");
         if (r.phase == 5) need(row.outcome != 0, "SET_INCOMPLETE");
         if (row.outcome == 1)
-            need(r.phase >= 4 && row.acquired == 1 && row.decision == 1 && row.transport == 2 &&
+            need(r.phase >= 4 && row.acquired == 1 && row.decision == (scanned ? 2 : 1) && row.transport == 2 &&
                  row.reason == "OK" && row.representation == row.hash && row.bytes == row.includedBytes,
                  "EVALUATION");
         else need(!row.includedBytes,"EVALUATION");

@@ -1,13 +1,13 @@
 #pragma once
-#include "Gate.h"
+#include "ScanAdmission.h"
 
 namespace ap1 {
 // Validate the entire frozen set before transmitting any cargo. The caller
 // owns the authenticated transport, grant lifecycle and journal callbacks.
-void transmit(const Order&, const D& offer, const Snapshots&, const std::vector<Origin>&,
+void transmit(Order, const D& offer, Snapshots, const std::vector<Origin>&,
               std::uint32_t chunk, const Policy&,
               const std::function<void(const Segment&)>& send,
-              const std::function<void(const EndSet&)>& end);
+              const std::function<void(const EndSet&)>& end, ScanBatch* scans = nullptr);
 
 class AdmittedSet {
     friend class Receiver;
@@ -38,7 +38,8 @@ public:
     ~Receiver();
     void accept(const Segment&);
     std::size_t current() const noexcept { return current_; }
-    AdmittedSet finish(const EndSet&, const std::function<void()>& sealed = {});
+    AdmittedSet finish(const EndSet&, const std::function<void()>& sealed = {},
+                       ScanBatch* scans = nullptr);
     void abort() noexcept;
 };
 } // namespace ap1

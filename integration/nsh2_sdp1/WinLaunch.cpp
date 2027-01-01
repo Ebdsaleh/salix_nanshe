@@ -113,12 +113,13 @@ Child::Child(const Options &o) : path(o.residentPath.empty() ? fresh() : o.resid
     HANDLE inherited = parent.get();
     const wchar_t *mode = persistent ? L" --windows-resident " : L" --windows ";
 #ifdef NANSHE_DEV_LOCAL_TEXT
+    NSH_LOCAL_CHECK(!o.requiredScan || o.attachments);
     if (o.attachments) {
         NSH_LOCAL_CHECK(persistent && !research && o.supervised && o.policy.qwen && o.policy.generationMs);
-        mode = L" --windows-resident-ap1 ";
+        mode = o.requiredScan ? L" --windows-resident-ap1-scan " : L" --windows-resident-ap1 ";
     }
 #else
-    NSH_LOCAL_CHECK(!o.attachments);
+    NSH_LOCAL_CHECK(!o.attachments && !o.requiredScan);
 #endif
     auto cmd = argument(o.executable) + mode + argument(wide(path)) + L" " + wide(key) + L" " +
                wide(persistent || o.pin == "new" ? o.pin : "supply:" + o.pin) + L" " + argument(wide(o.route)) + L" " +

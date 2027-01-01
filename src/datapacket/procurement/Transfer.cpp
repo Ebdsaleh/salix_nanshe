@@ -12,22 +12,25 @@ void discard(Snapshots& files) noexcept {
 }
 D validate(const Order& order, const D& offer, std::uint32_t chunk, const Policy& policy) {
     policy.poll();
+    if ((order.policy == scanPolicy) != policy.requiredScan) throw Error("POLICY");
     if (offer == D{}) throw Error("BINDING");
     if (chunk < 4096 || chunk > 16384) throw Error("SIZE");
     return hash(encode(order)); // checks aggregate/per-item sizes and order invariants
 }
 } // namespace
 
-void transmit(const Order& order, const D& offer, const Snapshots& files,
+void transmit(Order order, const D& offer, Snapshots files,
               const std::vector<Origin>& origins, std::uint32_t chunk,
               const Policy& policy, const std::function<void(const Segment&)>& send,
-              const std::function<void(const EndSet&)>& end) {
+              const std::function<void(const EndSet&)>& end, ScanBatch* scans) {
     const auto manifest = validate(order, offer, chunk, policy);
     if (files.size() != order.items.size() || origins.size() != files.size())
         throw Error("SET_INCOMPLETE");
     if (!send || !end) throw Error("IO");
     for (std::size_t i = 0; i < files.size(); ++i)
         senderGate(order.items[i], files[i], origins[i], policy);
+    if (policy.requiredScan != (scans != nullptr)) throw Error("POLICY");
+    if (scans) scans->consume(order, files, 0);
     EndSet final{order.binding, manifest, offer};
     for (std::size_t i = 0; i < files.size(); ++i) {
         const auto& file = files[i];
@@ -109,7 +112,7 @@ void Receiver::accept(const Segment& s) {
     }
 }
 
-AdmittedSet Receiver::finish(const EndSet& end, const std::function<void()>& sealed) {
+AdmittedSet Receiver::finish(const EndSet& end, const std::function<void()>& sealed, ScanBatch* scans) {
     if (closed_) throw Error("REPLAY");
     closed_ = true;
     try {
@@ -125,8 +128,12 @@ AdmittedSet Receiver::finish(const EndSet& end, const std::function<void()>& sea
         policy_.poll();
         if (sealed) sealed();
         if (data_.empty()) throw Error("CANCEL");
-        for (current_ = 0; current_ < data_.size(); ++current_)
+        if (policy_.requiredScan != (scans != nullptr)) throw Error("POLICY");
+        for (current_ = 0; current_ < data_.size(); ++current_) {
             gate(order_.items[current_], data_[current_], policy_);
+            if (scans) scans->inspect(order_, current_, data_[current_], policy_);
+        }
+        if (scans) scans->consume(order_, data_, 1);
         policy_.poll();
         return AdmittedSet(order_.binding, std::move(data_));
     } catch (...) {

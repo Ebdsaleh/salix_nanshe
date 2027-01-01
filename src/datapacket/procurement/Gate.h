@@ -8,6 +8,7 @@ namespace ap1 {
 struct Policy {
     bool enabled = false, confirmed = false;
     std::function<void()> check{};
+    bool requiredScan = false; // local trusted selection, never inferred from input
     void poll() const;
 };
 
@@ -24,8 +25,8 @@ struct Origin {
 
 using Snapshots = std::vector<Bytes>;
 void requireText(const Bytes&);
-// Passing either gate means DevelopmentApproved, NotRun and false/false only.
-// Production scanning is unavailable. There is no fallback from a failed scan.
+// Passive validation is necessary for both policies. It grants no scan authority.
+// Required-scan delivery also needs a consumed ScanBatch.
 void gate(const Item&, const Bytes&, const Policy&);
 void senderGate(const Item&, const Bytes&, const Origin&, const Policy&);
 } // namespace ap1

@@ -56,12 +56,13 @@ template<class F> int checked(F f) noexcept {
 static int start(bool defer, Operator **out, const wchar_t *exe, const wchar_t *path, const char *key,
                       const char *pin, const wchar_t *model, unsigned qwen, unsigned threads,
                       unsigned tokens, unsigned pool, DWORD *pid, unsigned layers = 0,
-                      unsigned pci = 0, unsigned vram = 0, unsigned context = 2048, unsigned wall = 0, bool attachments = false) noexcept {
+                      unsigned pci = 0, unsigned vram = 0, unsigned context = 2048, unsigned wall = 0, bool attachments = false, bool requiredScan = false) noexcept {
     return checked([&] {
         NSH_LOCAL_CHECK(out && !*out && exe && path && *path && key && pin && model && pid && qwen <= 1);
         Options o;
         o.executable = exe;
         o.attachments = attachments;
+        o.requiredScan = requiredScan;
         o.residentPath = utf8(path);
         o.key = key;
         o.pin = pin;
@@ -119,6 +120,14 @@ API_FN resident_ap1_v1(Operator **out, const wchar_t *exe, const wchar_t *path, 
     if (qwen != 1 || !generationMs || defer > 1 || layers > 128 || (layers != 0) != (pci != 0)) return -1;
     return start(defer != 0, out, exe, path, key, pin, model, qwen, threads, tokens, pool,
                  pid, layers, pci, vram, context, generationMs, true);
+}
+API_FN resident_ap1_scan_v1(Operator **out, const wchar_t *exe, const wchar_t *path, const char *key,
+                     const char *pin, const wchar_t *model, unsigned qwen, unsigned threads,
+                     unsigned tokens, unsigned pool, unsigned layers, unsigned pci, unsigned vram,
+                     unsigned defer, unsigned context, unsigned generationMs, DWORD *pid) noexcept {
+    if (qwen != 1 || !generationMs || defer > 1 || layers > 128 || (layers != 0) != (pci != 0)) return -1;
+    return start(defer != 0, out, exe, path, key, pin, model, qwen, threads, tokens, pool,
+                 pid, layers, pci, vram, context, generationMs, true, true);
 }
 #endif
 // Buffer length is either input length or output capacity. Never share

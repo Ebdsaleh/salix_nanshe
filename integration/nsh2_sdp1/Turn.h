@@ -9,6 +9,7 @@ enum class Mode : unsigned { Chat, SearchAndOpenFirst, OpenPage };
 struct Turn {
 #ifdef NANSHE_DEV_LOCAL_TEXT
     std::string apRoot, apPin, apTemplate;
+    bool requiredScan = false;
     ap1::D apModel{};
     std::shared_ptr<ap1::Exchange> attachments;
 #endif

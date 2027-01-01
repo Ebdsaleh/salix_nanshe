@@ -223,7 +223,11 @@ void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, 
             std::copy(bytes.begin(), bytes.end(), u.begin());
             return u;
         };
-        io.policy = {true, true, [&] { check(d.prompt); }};
+        io.policy = {true, true, [&] {
+            if (now() >= d.prompt) throw ap1::Error("TIMEOUT");
+            check(d.prompt);
+        }, turn.requiredScan};
+        io.controlPending = [&] { return link.ready(0); };
         io.receive = [&] {
             const Id limit = std::min<Id>(now() + 5000, d.prompt);
 #ifdef _WIN32
@@ -676,7 +680,8 @@ int launch(int argc, char **argv) {
     // gesture.
 #ifdef _WIN32
 #ifdef NANSHE_DEV_LOCAL_TEXT
-    const bool attachments = argc >= 11 && std::string(argv[1]) == "--windows-resident-ap1";
+    const bool requiredScan = argc >= 11 && std::string(argv[1]) == "--windows-resident-ap1-scan";
+    const bool attachments = requiredScan || (argc >= 11 && std::string(argv[1]) == "--windows-resident-ap1");
 #else
     const bool attachments = false;
 #endif
@@ -690,7 +695,8 @@ int launch(int argc, char **argv) {
 #else
     const bool switching = argc >= 10 && std::string(argv[1]) == "--resident-switch";
 #ifdef NANSHE_DEV_LOCAL_TEXT
-    const bool attachments = argc >= 10 && std::string(argv[1]) == "--resident-ap1";
+    const bool requiredScan = argc >= 10 && std::string(argv[1]) == "--resident-ap1-scan";
+    const bool attachments = requiredScan || (argc >= 10 && std::string(argv[1]) == "--resident-ap1");
 #else
     const bool attachments = false;
 #endif
@@ -749,6 +755,7 @@ int launch(int argc, char **argv) {
     if (attachments) {
         require(channels.size() == 1 && supervised && turn.policy.qwen && turn.policy.generationMs &&
                 route == "chat" && network == "offline");
+        turn.requiredScan = requiredScan;
         turn.apRoot = argv[2];
         turn.apPin = argv[4];
         require(!turn.apRoot.empty());

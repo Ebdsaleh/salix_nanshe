@@ -20,6 +20,8 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr std::size_t maxEvents = 2048, maxOrder = 2 * 1024 * 1024, maxProfile = 16 * maxOrder;
 constexpr std::size_t maxEvent = 1024, maxPin = 16384, terminalRoom = 8 * maxEvent;
+constexpr std::size_t maxScans = 8, maxEvidence = 2048;
+constexpr std::size_t maxSide = maxScans * (16 + 4 + maxEvidence);
 constexpr std::size_t overhead = 2 * maxPin + maxEvent + terminalRoom; // pin, replacement and torn suffix
 constexpr auto retention = std::chrono::hours(24 * 7);
 
@@ -44,7 +46,7 @@ bool owned(const std::string& name) {
         name.find_first_not_of("0123456789abcdef",7) != 39)
         return false;
     const auto ext = name.substr(39);
-    return ext == ".jev" || ext == ".pin" || ext == ".tmp" || ext == ".end";
+    return ext == ".jev" || ext == ".pin" || ext == ".tmp" || ext == ".end" || ext == ".scn";
 }
 
 struct Info {
@@ -186,10 +188,13 @@ public:
                 std::chrono::system_clock::now()-std::chrono::system_clock::from_time_t(st.st_mtime)>=retention};
 #endif
     }
-    Bytes read(const std::string& name) const {
+    Bytes read(const std::string& name, bool optionalSide=false) const {
         File f = openFile(name,Open::Read);
+        if (optionalSide && !f) return {};
         check(bool(f));
-        Bytes out(info(f).size);
+        const auto size=info(f).size;
+        if (optionalSide) check(size && size<=maxSide);
+        Bytes out(size);
         if (!out.empty()) {
 #ifdef _WIN32
             DWORD n=0;
@@ -301,6 +306,20 @@ D digestAt(const Bytes& b, std::size_t& offset) {
     return d;
 }
 
+// Local .scn sidecar in Scan event order. Each opaque metadata frame is
+// bound to an actor/order by the journal's item and SHA-256 detail fields.
+using Scans = std::map<U,Bytes>;
+void readScan(const Bytes& side, std::size_t& pos, Scans& result, const Event* event) {
+    U item{};
+    const auto raw=take(side,pos,item.size());
+    std::copy(raw.begin(),raw.end(),item.begin());
+    const auto size=get(side,pos);
+    check(item!=U{} && size && size<=maxEvidence && result.size()<maxScans);
+    auto bytes=take(side,pos,size);
+    if (event) check(event->item==item && event->detail==hash(bytes));
+    check(result.emplace(item,std::move(bytes)).second);
+}
+
 // Local-only, atomically replaced high-water mark. Never a peer receipt.
 // JPN1 | len(B) | B | manifest | actor | count | log bytes | head | [ACR1] | SHA256.
 struct Pin {
@@ -311,6 +330,7 @@ struct Pin {
     D head{};
     Bytes report{};
     std::optional<D> consent{}; // derived only from the authenticated event sequence
+    Scans scans{}; // derived only from linked Scan events, never in JPN1
     Bytes pack() const {
         Bytes bytes{'J','P','N','1'};
         const auto b=encode(binding);
@@ -348,7 +368,12 @@ struct Pin {
         auto r=decodeReport(report);
         check(r.phase==5 && r.issuer==actor && r.binding==binding && r.manifest==manifest &&
               r.eventHead==head && !r.rows.empty());
-        for (const auto& row:r.rows) check(row.outcome!=0);
+        std::size_t matched=0;
+        for (const auto& row:r.rows) {
+            check(row.outcome!=0);
+            matched+=scans.count(row.id);
+        }
+        check(matched==scans.size());
         return r;
     }
 };
@@ -359,6 +384,9 @@ Pin verify(const Root& root, const std::string& key) try {
     auto pin=Pin::unpack(root.read(key+".pin"));
     check(stem(pin.binding.order,pin.actor)==key);
     const auto log=root.read(key+".jev");
+    const auto side=root.read(key+".scn",true);
+    check(log.size()<=maxOrder-overhead-side.size());
+    std::size_t consumed=0;
     D prior{};
     std::uint64_t elapsed=0;
     std::size_t i=0;
@@ -377,7 +405,15 @@ Pin verify(const Root& root, const std::string& key) try {
             check(!pin.consent);
             pin.consent=e.digest;
         }
+        if (e.event=="Scan" && e.detail) readScan(side,consumed,pin.scans,&e);
         last=e.event;
+    }
+    if (consumed!=side.size()) {
+        // A different writer may be between the evidence flush and the
+        // linking event. This actor remains unresolved and unrecoverable.
+        check(pin.report.empty() && last!="Terminal" && last!="Purge");
+        readScan(side,consumed,pin.scans,nullptr);
+        check(consumed==side.size());
     }
     check(i==pin.length && prior==pin.head);
     if (log.size()>i && log.size()-i<=maxEvent && !root.openFile(key+".end",Open::Read)) {
@@ -413,11 +449,14 @@ void inventory(const Root& root, bool sweep, const Pin* incoming, std::size_t ex
     for (const auto& [name,info]:files) {
         const auto key=name.substr(0,39);
         if (name.substr(39)!=".jev") {
-            check(files.count(key+".jev")!=0 && info.size<=(name.substr(39)==".end" ? maxEvent : maxPin));
+            const auto limit=name.substr(39)==".scn" ? maxSide : name.substr(39)==".end" ? maxEvent : maxPin;
+            check(files.count(key+".jev")!=0 && info.size<=limit);
             continue;
         }
-        check(info.size<=maxOrder-overhead && info.size+overhead<=maxProfile-used);
-        std::size_t charge=info.size+overhead;
+        const auto side=files.find(key+".scn");
+        const auto sideBytes=side==files.end() ? 0 : side->second.size;
+        check(sideBytes<=maxSide && info.size<=maxOrder-overhead-sideBytes);
+        std::size_t charge=info.size+overhead+sideBytes;
         if (sweep) {
             if (incoming && key==stem(incoming->binding.order,incoming->actor)) throw Error("REPLAY");
             const auto prior=verify(root,key);
@@ -438,12 +477,14 @@ struct Journal::State {
     std::string directory, key;
     Pin pin;
     Clock::time_point start=Clock::now();
-    Bytes log;
+    Bytes log, side;
+    std::optional<U> pending;
     std::string last;
     bool failed=false;
     void current(const Root& root) const {
         check(!failed && pin.report.empty() && root.read(key+".pin")==pin.pack() &&
-              root.read(key+".jev")==log && !root.openFile(key+".tmp",Open::Read) &&
+              root.read(key+".jev")==log && root.read(key+".scn",true)==side &&
+              !root.openFile(key+".tmp",Open::Read) &&
               !root.openFile(key+".end",Open::Read));
     }
 };
@@ -474,11 +515,38 @@ D Journal::head() const {
     return state_->pin.head;
 }
 
+D Journal::recordScan(const U& item, const Bytes& evidence) {
+    auto& s=*state_;
+    check(!s.pending && s.last!="Terminal" && s.last!="Purge" && s.pin.count<maxEvents-8);
+    check(item!=U{} && !evidence.empty() && evidence.size()<=maxEvidence);
+    if (s.pin.scans.count(item)) throw Error("REPLAY");
+    check(s.pin.scans.size()<maxScans);
+    Bytes frame;
+    append(frame,item);
+    put(frame,evidence.size());
+    append(frame,evidence);
+    const auto digest=hash(evidence);
+    check(frame.size()+maxEvent+terminalRoom<=maxOrder-overhead-s.side.size()-s.log.size());
+    Root root(s.directory);
+    s.current(root);
+    inventory(root,false,nullptr,frame.size()+maxEvent);
+    s.failed=true;
+    root.write(s.key+".scn",frame,!s.side.empty());
+    append(s.side,frame);
+    check(root.read(s.key+".scn",true)==s.side);
+    s.pin.scans.emplace(item,evidence);
+    s.pending=item;
+    s.failed=false;
+    return digest;
+}
+
 D Journal::add(const std::string& event,const std::string& reason,std::optional<U> item,
                std::optional<std::uint64_t> bytes,std::optional<D> digest,std::optional<D> detail) {
     auto& s=*state_;
     auto& p=s.pin;
     check(s.last!="Purge" && (s.last!="Terminal" || event=="Purge"));
+    if (s.pending || (event=="Scan" && detail))
+        check(s.pending && event=="Scan" && s.pending==item && detail==hash(p.scans.at(*s.pending)));
     const bool closing=event=="Terminal" || event=="Purge" || event=="Unknown" || event=="Refused" ||
         event=="Cancelled" || event=="Error" || event=="Timeout" || event=="Disconnect" || event=="NoCommit";
     check(p.count<(closing ? maxEvents : maxEvents-8));
@@ -503,8 +571,9 @@ D Journal::add(const std::string& event,const std::string& reason,std::optional<
     put(frame,body.size());
     append(frame,body);
     append(frame,next);
-    check(frame.size()<=maxEvent && frame.size()<=maxOrder-overhead-s.log.size());
-    if (!closing) check(frame.size()+terminalRoom<=maxOrder-overhead-s.log.size());
+    const auto room=maxOrder-overhead-s.log.size()-s.side.size();
+    check(frame.size()<=maxEvent && frame.size()<=room);
+    if (!closing) check(frame.size()+terminalRoom<=room);
     Root root(s.directory);
     s.current(root);
     inventory(root,false,nullptr,frame.size());
@@ -528,6 +597,7 @@ D Journal::add(const std::string& event,const std::string& reason,std::optional<
     p.head=next;
     s.last=event;
     root.publish(s.key,p.pack());
+    s.pending.reset();
     s.failed=false;
     return next;
 }
@@ -547,8 +617,8 @@ void Journal::seal(const Bytes& report) {
     s.failed=false;
 }
 
-std::optional<Report> Journal::recover(const std::string& directory,const Binding& binding,
-                                       const D& manifest,std::uint8_t actor) {
+static std::optional<Pin> terminalPin(const std::string& directory,const Binding& binding,
+                                     const D& manifest,std::uint8_t actor) {
     try {
         Root root(directory);
         const auto key=stem(binding.order,actor);
@@ -557,9 +627,25 @@ std::optional<Report> Journal::recover(const std::string& directory,const Bindin
         f=File();
         const auto p=verify(root,key);
         if (p.binding!=binding || p.manifest!=manifest || p.actor!=actor || p.report.empty()) return {};
-        return decodeReport(p.report);
+        return p;
     } catch (const std::exception&) {
         return {}; // Unknown. Never recover a terminal outcome from a partial prefix.
     }
+}
+
+std::optional<Report> Journal::recover(const std::string& directory,const Binding& binding,
+                                       const D& manifest,std::uint8_t actor) {
+    auto pin=terminalPin(directory,binding,manifest,actor);
+    if (!pin) return {};
+    return decodeReport(pin->report);
+}
+
+std::optional<Bytes> Journal::scanRecord(const std::string& directory,const Binding& binding,
+                                         const D& manifest,std::uint8_t actor,const U& item) {
+    auto pin=terminalPin(directory,binding,manifest,actor);
+    if (!pin) return {};
+    auto it=pin->scans.find(item);
+    if (it==pin->scans.end()) return {};
+    return std::move(it->second);
 }
 } // namespace ap1

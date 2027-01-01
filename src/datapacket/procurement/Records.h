@@ -8,6 +8,8 @@
 
 // AP1 v1 local profile. Legacy DPM1 / DPR1 are separate contracts.
 namespace ap1 {
+// The wire profile is descriptive. Only the local scanner boundary can admit.
+inline constexpr char scanPolicy[] = "local-scan-text-v1";
 using Bytes = std::vector<std::uint8_t>;
 using U = std::array<std::uint8_t, 16>;
 using D = std::array<std::uint8_t, 32>;

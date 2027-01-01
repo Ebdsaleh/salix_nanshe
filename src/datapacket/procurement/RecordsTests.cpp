@@ -147,6 +147,119 @@ void faults(const Bytes& one, const Bytes& offer, const Bytes& segment, const By
     witness.proof.reset();
     refuse([&]{encode(witness);},"EVALUATION");
 }
+// Record semantics only. No serialized report is local scan authority.
+void scanRecords(Selection selected, Order order, Event event, Report offer) {
+    selected.caps.mode = 2;
+    auto caps = encode(selected.caps);
+    selected.offerHash = hash(caps);
+    selected.policyDigest = hash(scanPolicy);
+    auto reply = encode(selected);
+    check(decodeSelection(reply).caps.mode == 2);
+    selected.caps.mode = 3;
+    refuse([&] { encode(selected); }, "POLICY");
+    caps.insert(caps.end(), reply.begin(), reply.end());
+    order.binding.profileHash = hash(caps);
+    order.policy = scanPolicy;
+    check(decodeOrder(encode(order)).policy == scanPolicy);
+    auto invalid = order;
+    ++invalid.policyVersion;
+    refuse([&] { encode(invalid); }, "POLICY");
+
+    event.binding = offer.binding = order.binding;
+    event.manifest = offer.manifest = hash(encode(order));
+    event.event = "ScanStart";
+    event.item = order.items.front().id;
+    event.attempt = 1;
+    event.observedBytes = order.items.front().declaredSize;
+    event.digest = order.items.front().expectedHash;
+    event.detail = hash("fixture-challenge");
+    check(decodeEvent(encode(event)).detail == event.detail);
+    offer.eventHead = hash(encode(event));
+    event.detail.reset();
+    refuse([&] { encode(event); }, "BINDING");
+
+    auto& row = offer.rows.front();
+    row.policy = scanPolicy;
+    refuse([&] { encode(offer); }, "POLICY"); // relabelled development offer
+    row.scanner = "test.provider";
+    row.scannerVersion = "v1.2+def.34";
+    row.verdict = row.scanner_executed = row.malware_clearance = 1;
+    row.decision = 2;
+    const auto valid = encode(offer);
+    check(decodeReport(valid).rows.front().decision == 2);
+    auto position = std::search(valid.begin(), valid.end(), row.scannerVersion.begin(), row.scannerVersion.end());
+    check(position != valid.end());
+    const auto flags = static_cast<std::size_t>(position - valid.begin()) + row.scannerVersion.size();
+    for (std::size_t i = 0; i < 3; ++i) {
+        auto forged = valid;
+        forged.at(flags + i) = 0;
+        refuse([&] { decodeReport(forged); }, "POLICY");
+        forged.at(flags + i) = 2;
+        refuse([&] { decodeReport(forged); }, "POLICY");
+    }
+    auto bad = offer;
+    bad.rows.front().scanner = "not/a/provider";
+    refuse([&] { encode(bad); }, "POLICY");
+    bad = offer;
+    bad.rows.front().scannerVersion = "engineOnly";
+    refuse([&] { encode(bad); }, "POLICY");
+    bad = offer;
+    bad.rows.front().policy = "local-dev-text-v1";
+    refuse([&] { encode(bad); }, "POLICY");
+
+    auto report = offer;
+    report.prior = hash(valid);
+    report.revision = 2;
+    report.issuer = report.phase = 1;
+    refuse([&] { encode(report); }, "POLICY"); // custody cannot imply admission
+    report.phase = 2;
+    check(decodeReport(encode(report)).phase == 2);
+    report.phase = 3;
+    refuse([&] { encode(report); }, "POLICY"); // admission cannot imply transport
+    report.phase = 5;
+    auto& failed = report.rows.front();
+    failed.verdict = 2;
+    failed.malware_clearance = 0;
+    failed.outcome = failed.decision = 3;
+    failed.reason = "MALWARE";
+    check(decodeReport(encode(report)).rows.front().outcome == 3);
+    failed.verdict = 5;
+    refuse([&] { encode(report); }, "POLICY");
+    failed.reason = "SCAN_ERROR";
+    failed.outcome = failed.decision = 4;
+    check(decodeReport(encode(report)).rows.front().verdict == 5);
+    failed.verdict = 4;
+    refuse([&] { encode(report); }, "POLICY");
+    failed.scanner.clear();
+    failed.scannerVersion.clear();
+    failed.scanner_executed = 0;
+    failed.reason = "TIMEOUT";
+    check(decodeReport(encode(report)).rows.front().outcome == 4);
+    failed.reason = "CANCEL";
+    failed.outcome = 6;
+    check(decodeReport(encode(report)).rows.front().outcome == 6);
+    failed.verdict = 3;
+    failed.reason = "SCAN_UNAVAILABLE";
+    failed.outcome = 4;
+    Row peer = row;
+    ++peer.id[0];
+    peer.outcome = 7;
+    peer.reason = "SET_INCOMPLETE";
+    report.rows.push_back(peer);
+    check(decodeReport(encode(report)).rows.size() == 2);
+    report.rows.back().policy = "local-dev-text-v1";
+    refuse([&] { encode(report); }, "POLICY");
+    peer.outcome = 1;
+    peer.reason = "OK";
+    peer.transport = 2;
+    peer.includedBytes = static_cast<std::uint32_t>(*peer.bytes);
+    peer.representation = peer.hash;
+    report.rows.back() = peer;
+    refuse([&] { encode(report); }, "SET_INCOMPLETE"); // no partial inclusion
+    report.rows.erase(report.rows.begin());
+    check(decodeReport(encode(report)).rows.front().outcome == 1);
+}
+
 void run(const char* path) {
     Vectors v{std::ifstream(path)};
     Bytes entropy;
@@ -202,13 +315,14 @@ void run(const char* path) {
     check(!(v.in>>trailing) && v.in.eof());
     faults(manifest,offer,seg,ack);
     legacy(manifest,offer);
+    scanRecords(selected,order,event,sender);
 }
 } // namespace
 
 int main(int argc,char** argv) try {
     check(argc==2);
     run(argv[1]);
-    std::cout << "T02 PASS 17 NSH2/SDP1 frames, JEV1, canonical records, mutations, legacy gates\n";
+    std::cout << "T02 PASS 17 NSH2/SDP1 frames, JEV1, canonical records, mutations, legacy gates, scan profile\n";
     return 0;
 } catch (const std::exception& e) {
     std::cerr << "T02 failure " << e.what() << '\n';

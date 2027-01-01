@@ -15,6 +15,7 @@ struct Channel {
     std::function<void(const interop::Frame &)> send;
     std::function<U()> fresh;
     Policy policy;
+    std::function<bool()> controlPending{}; // receiver, after EndSet only
 };
 struct Peer {
     Bytes session;
@@ -39,6 +40,7 @@ class Exchange {
     std::chrono::steady_clock::time_point expiry;
     bool intake = true, settled = false, spent = false;
     std::unique_ptr<Journal> journal;
+    std::unique_ptr<ScanBatch> scans;
     Order order_;
     D manifest{}, offer{}, previous{};
     Report latest;

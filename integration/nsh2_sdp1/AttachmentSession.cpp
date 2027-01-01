@@ -145,6 +145,8 @@ Bytes Exchange::read(unsigned type) {
 void Exchange::start() {
     manifest = hash(encode(order_));
     journal = std::make_unique<Journal>(peer.directory, order_.binding, manifest, static_cast<std::uint8_t>(server));
+    if (io.policy.requiredScan)
+        scans = std::make_unique<ScanBatch>(order_, static_cast<std::uint8_t>(server), *journal);
     journal->add("Freeze", "OK", {}, {}, manifest, hash(peer.session));
     journal->add("Consent", "OK", {}, {}, hash(Bytes(order_.grant.begin(), order_.grant.end())));
 }
@@ -155,7 +157,8 @@ void Exchange::beginSend(Order o, Snapshots files, std::vector<Origin> origins, 
     spent = true;
     Caps c;
     c.clientNonce = io.fresh();
-    c.mode = 1;
+    insist((o.policy == scanPolicy) == io.policy.requiredScan, "POLICY");
+    c.mode = static_cast<std::uint8_t>(io.policy.requiredScan ? 2 : 1);
     auto admitted = interop::admitPrompt(interop::packet(cid, q), cid, interop::maxPrompt);
     insist(admitted.user == q && !admitted.diagnostic, "CONTROL");
     auto raw = encode(c);
@@ -185,11 +188,19 @@ void Exchange::beginSend(Order o, Snapshots files, std::vector<Origin> origins, 
             poll();
             journal->add("Obtained", "OK", i.id, files[k].size(), hash(files[k]));
             senderGate(i, files[k], origins[k], io.policy);
-            for (auto event : {"Verified", "Quarantined", "Scan", "Decision"})
+            for (auto event : {"Verified", "Quarantined"})
                 journal->add(event, "OK", i.id, files[k].size(), i.expectedHash);
             auto r = observed(i);
-            advance(r, 2);
+            r.policy = o.policy;
+            advance(r, scans ? 1u : 2u);
             latest.rows.push_back(r);
+            if (scans) {
+                scans->inspect(o, k, files[k], {true, true, [this] { poll(); }, true});
+                scans->project(latest.rows);
+            } else {
+                for (auto event : {"Scan", "Decision"})
+                    journal->add(event, "OK", i.id, files[k].size(), i.expectedHash);
+            }
         }
         failed = SIZE_MAX;
         plan = compose(o, files, q);
@@ -200,7 +211,7 @@ void Exchange::beginSend(Order o, Snapshots files, std::vector<Origin> origins, 
         poll();
         send(35, reportBytes);
         transmit(
-            o, offer, files, origins, c.chunk, io.policy,
+            o, offer, std::move(files), origins, c.chunk, io.policy,
             [&](const Segment &segment) {
                 auto x = encode(segment);
                 journal->add("Segment", "OK", segment.id, segment.chunk.size(), hash(segment.chunk), hash(x));
@@ -210,7 +221,7 @@ void Exchange::beginSend(Order o, Snapshots files, std::vector<Origin> origins, 
                 auto x = encode(end);
                 journal->add("EndSet", "OK", {}, end.totalBytes, hash(x));
                 send(38, x);
-            });
+            }, scans.get());
         for (unsigned p = 0; p < 4; ++p)
             accept(p);
         poll();
@@ -235,6 +246,16 @@ void Exchange::abort() {
     close("CANCEL");
 }
 namespace {
+// Peer observations may describe a scan, but only local ScanBatch::consume
+// can admit bytes. Carry the same provider through transport and inclusion.
+void copyObservation(Row &row, const Row &source) {
+    row.scanner = source.scanner;
+    row.scannerVersion = source.scannerVersion;
+    row.verdict = source.verdict;
+    row.scanner_executed = source.scanner_executed;
+    row.malware_clearance = source.malware_clearance;
+    row.decision = source.decision;
+}
 Report projection(const Order &o, const Report &before, unsigned phase, const D &head) {
     Report r;
     r.binding = o.binding;
@@ -246,7 +267,10 @@ Report projection(const Order &o, const Report &before, unsigned phase, const D 
     r.phase = static_cast<uint8_t>(phase == 0 ? 1 : std::min(phase, 4u));
     for (const auto &i : o.items) {
         auto row = observed(i);
+        row.policy = o.policy;
         advance(row, phase);
+        if (o.policy == scanPolicy && phase >= 3)
+            copyObservation(row, before.rows.at(r.rows.size()));
         r.rows.push_back(row);
     }
     return r;
@@ -257,6 +281,7 @@ void reject(Report &r, const Order &o, std::size_t failed, const std::string &re
         if (untouched) {
             Row pending;
             pending.id = o.items[k].id;
+            pending.policy = o.policy;
             r.rows.push_back(pending);
         }
         auto &row = r.rows[k];
@@ -270,12 +295,13 @@ void reject(Report &r, const Order &o, std::size_t failed, const std::string &re
             row.reason = reason;
         } else if (failed != SIZE_MAX && k != failed) {
             row.outcome = 7;
-            row.reason = untouched ? "NOT_ATTEMPTED" : "SET_INCOMPLETE";
+            row.reason = (untouched || (o.policy == scanPolicy && k > failed))
+                             ? "NOT_ATTEMPTED" : "SET_INCOMPLETE";
         } else {
             const bool denied = reason == "UNSUPPORTED" || reason == "HASH" || reason == "POLICY" ||
                                 reason == "CONTROL" || reason == "UTF8" || reason == "MIME" ||
                                 reason == "UNAUTHORIZED";
-            if (denied)
+            if (denied && !row.malware_clearance)
                 row.decision = 3;
             row.outcome = denied ? 3 : 5;
             row.reason = reason;
@@ -290,10 +316,13 @@ void Exchange::receive() {
     auto c = decodeCaps(raw);
     const auto begin = expiry - seconds(30);
     expiry = begin + milliseconds(c.ttlMs);
-    Selection sel{c, io.fresh(), hash(raw), hash(std::string("local-dev-text-v1"))};
+    insist(c.mode == (io.policy.requiredScan ? 2 : 1), "POLICY");
+    const std::string policyName = io.policy.requiredScan ? scanPolicy : "local-dev-text-v1";
+    Selection sel{c, io.fresh(), hash(raw), hash(policyName)};
     auto reply = encode(sel);
     send(33, reply);
     order_ = decodeOrder(read(34));
+    insist(order_.policy == policyName, "POLICY");
     const auto &b = order_.binding;
     insist(b.correlation == cid && b.epoch == sel.epoch && b.profileHash == profile(raw, reply) &&
            b.previousJournalPin == peer.previous &&
@@ -303,16 +332,27 @@ void Exchange::receive() {
     latest.binding = b;
     latest.manifest = hash(encode(order_));
     latest.eventHead = report.eventHead;
+    insist(report.rows.size() == order_.items.size(), "SET_INCOMPLETE");
     for (const auto &i : order_.items) {
         auto r = observed(i);
+        r.policy = order_.policy;
         advance(r, 2);
+        if (io.policy.requiredScan)
+            copyObservation(r, report.rows[latest.rows.size()]);
         latest.rows.push_back(r);
     }
     insist(encode(latest) == offerBytes);
     offer = hash(offerBytes);
     start();
     expiry = std::min(expiry, begin + milliseconds(order_.ttlMs));
-    Receiver receiver(order_, offer, c.chunk, {true, true, [this] { poll(); }});
+    Receiver receiver(order_, offer, c.chunk, {true, true, [this] {
+        poll();
+        if (scans && sequence == 2 && io.controlPending && io.controlPending()) {
+            // read authenticates request, order, sequence and abort reason.
+            (void)read(39);
+            throw Error("SEQUENCE");
+        }
+    }, io.policy.requiredScan});
     try {
         preflight(order_, c);
         for (const auto &i : order_.items) {
@@ -335,11 +375,13 @@ void Exchange::receive() {
             }
             publish(0);
             publish(1);
-        });
+        }, scans.get());
         data = admitted.consume(b);
-        for (const auto &i : order_.items) {
-            journal->add("Scan", "OK", i.id, i.maxBytes, i.expectedHash);
-            journal->add("Decision", "OK", i.id, i.maxBytes, i.expectedHash);
+        if (!scans) {
+            for (const auto &i : order_.items) {
+                journal->add("Scan", "OK", i.id, i.maxBytes, i.expectedHash);
+                journal->add("Decision", "OK", i.id, i.maxBytes, i.expectedHash);
+            }
         }
         publish(2);
         publish(3);
@@ -357,8 +399,10 @@ void Exchange::publish(unsigned p, const std::string &reason) {
     const auto head =
         journal->add(phases[p], reason, {}, {}, p == 4 ? std::optional<D>(proof->stageDigest) : std::nullopt);
     auto next = projection(order_, latest, std::min(p, 4u), head);
+    if (scans && p == 2) scans->project(next.rows);
     if (p > 4) {
         next.rows = sequence ? latest.rows : std::vector<Row>{};
+        if (scans && sequence == 2) scans->project(next.rows);
         reject(next, order_, failed, reason);
     }
     auto a = receipt(next, p, offer, ++sequence, previous, proof);
@@ -377,12 +421,24 @@ void Exchange::accept(unsigned phase, uint64_t ticket, const Model *model) {
            r.prior == hash(encode(latest)) && r.manifest == manifest && r.binding == order_.binding &&
            r.revision == latest.revision + 1 && r.issuer == 1);
     insist(encode(receipt(r, a.phase, offer, sequence + 1, previous, a.proof)) == reply);
+    for (std::size_t k = 0; k < r.rows.size(); ++k) {
+        const auto &row = r.rows[k];
+        const auto &item = order_.items[k];
+        insist(row.policy == order_.policy && row.id == item.id &&
+               (!row.hash || row.hash == item.expectedHash) &&
+               (!row.bytes || row.bytes == item.declaredSize), "BINDING");
+    }
     if (a.phase >= 5) {
         insist(r.phase == 4);
         for (std::size_t j = 0; j < r.rows.size(); ++j)
             insist(r.rows[j].id == order_.items[j].id && r.rows[j].outcome > 1 && r.rows[j].reason != "OK");
         latest = r;
-        const auto reason = r.rows.front().reason;
+        auto reason = r.rows.front().reason;
+        for (const auto &row : r.rows)
+            if (row.outcome != 7) {
+                reason = row.reason;
+                break;
+            }
         cause = reason;
         journal->add(phases[a.phase], reason, {}, {}, hash(raw), hash(reply));
         previous = hash(reply);
@@ -393,7 +449,11 @@ void Exchange::accept(unsigned phase, uint64_t ticket, const Model *model) {
         }
         return;
     }
-    insist(a.phase == phase && encode(projection(order_, latest, phase, r.eventHead)) == raw);
+    auto expected = projection(order_, latest, phase, r.eventHead);
+    if (scans && phase == 2)
+        for (std::size_t i = 0; i < r.rows.size(); ++i)
+            copyObservation(expected.rows[i], r.rows[i]);
+    insist(a.phase == phase && encode(expected) == raw);
     if (phase == 4) {
         insist(model && a.proof && a.proof->backend == static_cast<uint8_t>(model->cuda));
         verifyProof(plan, *a.proof, callId(peer.session, manifest, ticket), model->digest, model->context,
@@ -510,6 +570,8 @@ void Exchange::close(const std::string &why) {
     }
     if (!r.phase && server)
         r.rows.clear();
+    if (scans && !r.phase && !server) scans->project(r.rows);
+    if (scans && server && sequence == 2) scans->project(r.rows);
     r.phase = 5;
     r.issuer = static_cast<std::uint8_t>(server);
     reject(r, order_, failed, why == "OK" ? "UNKNOWN" : why);

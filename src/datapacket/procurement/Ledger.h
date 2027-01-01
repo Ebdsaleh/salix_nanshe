@@ -19,6 +19,14 @@ public:
     static void maintain(const std::string& privateDirectory);
     void seal(const Bytes& terminalReport);
 
+    // Private scan metadata only, never cargo. The next append must be a
+    // Scan event with this item and the returned digest in its detail field.
+    D recordScan(const U& item, const Bytes& evidence);
+    // Verified terminal readback is historical evidence only, not a grant.
+    static std::optional<Bytes> scanRecord(const std::string& privateDirectory,
+                                            const Binding&, const D& manifest,
+                                            std::uint8_t actor, const U& item);
+
     // Reconciliation preserves original bytes and isolates torn suffixes.
     // Only an exact durable terminal projection may be
     // returned. Missing or unsettled orders give nullopt; never repeat inference.
