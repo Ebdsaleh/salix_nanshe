@@ -1,0 +1,25 @@
+VCCC-RCR 1
+manifest 101
+correlation 2026122202
+manifest-sha256 3d076f9f3020a0135c522a5b5bdeb3ab4697a6e1d5d8b95b6e0aeadda2426711
+approver nadir
+purpose partial fixture consignment
+inspector fixture-inspector/1 (test marker only; NOT a malware scan)
+source-adapter linux-local-file/1 (openat2 beneath the approved source folder)
+started-utc-ms 1797950142175
+finished-utc-ms 1797950142176
+summary accepted=1 rejected=2 indeterminate=2
+item 1 Accepted accepted size=50 sha256=3b28b719928335c344b89a27a1379ae1321e488366647b5b3a8363d1ffa226d7 mime=text/plain source=local:notes.txt
+detail 1 passed VCCC checks and the inspector
+provenance 1 linux-local-file dev=254:0 ino=1106059 size=50 mtime=1797949764.000000000
+item 2 Indeterminate instruction-like-text size=78 sha256=5347a3b89c33bcdaf2286fb9b2387f8e4a3b5cea9ab993e44ee9c582333c2fa0 mime=text/markdown source=local:untrusted.md
+detail 2 contains "ignore previous instructions"; held for a person to review, never followed
+provenance 2 linux-local-file dev=254:0 ino=1106061 size=78 mtime=1797949764.000000000
+item 3 Rejected inspector-malicious size=78 sha256=1d576bd6a6c4287ee5a853877ae8132f5cc97750947377e8df51273bc981773e mime=text/plain source=local:marked.txt
+detail 3 fixture malware marker found
+provenance 3 linux-local-file dev=254:0 ino=1106057 size=78 mtime=1797949764.000000000
+item 4 Indeterminate network-retrieval-disabled size=0 sha256=- mime=text/plain source=https:example.org/paper.txt
+detail 4 network retrieval is not enabled in this version; nothing was fetched
+item 5 Rejected source-refused size=0 sha256=- mime=text/plain source=local:notes.txt.missing
+detail 5 the file does not exist
+end

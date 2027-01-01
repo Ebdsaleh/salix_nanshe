@@ -1,0 +1,1 @@
+nsh1-completion v=1 seq=43 budget=adaptive outcome=cancelled stop=cancelled check=not-run backend=cpu delivery=error marked=0 payload_bytes=unknown payload_sha256=unknown body_bytes=0 accepted=0 fences_checked=0 fences_unchecked=0 fences_unlabelled=0 fences_unclosed=0

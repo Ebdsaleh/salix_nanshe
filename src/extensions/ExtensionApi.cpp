@@ -1,0 +1,2900 @@
+#include "ExtensionApi.h"
+#ifdef _WIN32
+#include <datapacket/windows/research/ExtensionHost.h>
+#include <windows.h>
+#endif
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <set>
+#include <sstream>
+#include <string>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+namespace nanshe::extensions {
+namespace {
+
+namespace fs = std::filesystem;
+
+struct Handler {
+    ExtensionRecord descriptor;
+    AvailabilityFn available;
+    InvokeFn invoke;
+};
+
+std::vector<Handler>& handlers() {
+    static std::vector<Handler> items;
+    return items;
+}
+
+bool read_text(const fs::path& path, std::string& text) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    return true;
+}
+
+bool write_text(const fs::path& path, const std::string& text) {
+    std::error_code ec;
+    fs::create_directories(path.parent_path(), ec);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    return static_cast<bool>(out);
+}
+
+std::map<std::string, bool> default_enabled() {
+    return {{kPdfWorkspace, true},
+            {kLocalNotes, true},
+            {kOnlineResearch, false},
+            {kLocalFiles, true},
+            {kProjectContext, true},
+            {kGitWorkspace, true},
+            {kBuildEvidence, true}};
+}
+
+bool load_enabled(const std::string& state_dir, std::map<std::string, bool>& enabled) {
+    enabled = default_enabled();
+    std::string text;
+    if (!read_text(fs::path(state_dir) / "extensions.txt", text)) return true;
+    std::istringstream in(text);
+    std::string magic;
+    if (!(in >> magic) || magic != "NSEXT1") return false;
+    std::string id;
+    int flag = 1;
+    while (in >> id >> flag) enabled[id] = flag != 0;
+    return true;
+}
+
+bool persist_enabled(const std::string& state_dir, const std::map<std::string, bool>& enabled) {
+    std::ostringstream out;
+    out << "NSEXT1\n";
+    const char* order[] = {kPdfWorkspace, kLocalNotes, kOnlineResearch, kLocalFiles, kProjectContext,
+                           kGitWorkspace, kBuildEvidence};
+    std::map<std::string, bool> written;
+    for (const char* id : order) {
+        const auto it = enabled.find(id);
+        const bool flag = it == enabled.end() ? default_enabled()[id] : it->second;
+        out << id << " " << (flag ? 1 : 0) << "\n";
+        written[id] = true;
+    }
+    for (const auto& item : enabled) {
+        if (!written[item.first]) out << item.first << " " << (item.second ? 1 : 0) << "\n";
+    }
+    return write_text(fs::path(state_dir) / "extensions.txt", out.str());
+}
+
+#ifdef _WIN32
+std::wstring utf8_to_wide(const std::string& text) {
+    if (text.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+                                      nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<std::size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), out.data(), n);
+    return out;
+}
+#endif
+
+bool pdf_available() {
+#ifdef _WIN32
+    const auto listed = nanshe::win_research::list_extensions(L"");
+    for (const auto& info : listed) {
+        if (info.id == kPdfWorkspace) return info.available;
+    }
+#endif
+    return false;
+}
+
+ExtensionResponse notes_invoke(const ExtensionRequest& request) {
+    ExtensionResponse response;
+    response.id = request.id;
+    const auto workspace = request.args.find("workspace");
+    if (workspace == request.args.end() || workspace->second.empty()) {
+        response.status = "error";
+        response.detail = "local_notes requires workspace";
+        return response;
+    }
+    const fs::path notes_path = fs::path(workspace->second) / "notes.txt";
+    std::vector<std::pair<unsigned, std::string>> notes;
+    std::string text;
+    if (read_text(notes_path, text)) {
+        std::istringstream in(text);
+        std::string magic;
+        if (!(in >> magic) || magic != "NSNOTE1") {
+            response.status = "error";
+            response.detail = "local_notes workspace unreadable";
+            return response;
+        }
+        std::string key;
+        while (in >> key) {
+            if (key != "NOTE") {
+                std::string skip;
+                std::getline(in, skip);
+                continue;
+            }
+            unsigned index = 0;
+            in >> index;
+            std::string line;
+            std::getline(in >> std::ws, line);
+            notes.push_back({index, line});
+        }
+    }
+    std::ostringstream payload;
+    if (request.op == "add") {
+        const auto value = request.args.find("text");
+        if (value == request.args.end() || value->second.empty()) {
+            response.status = "error";
+            response.detail = "local_notes add requires text";
+            return response;
+        }
+        notes.push_back({static_cast<unsigned>(notes.size()), value->second});
+        std::ostringstream stored;
+        stored << "NSNOTE1\n";
+        for (const auto& note : notes) stored << "NOTE " << note.first << " " << note.second << "\n";
+        if (!write_text(notes_path, stored.str())) {
+            response.status = "error";
+            response.detail = "local_notes persist failed";
+            return response;
+        }
+        payload << "NOTE added index=" << notes.back().first << " text=" << notes.back().second << "\n";
+        response.ok = true;
+        response.status = "ok";
+        response.detail = "completed";
+        response.payload = payload.str();
+        response.exit_code = 0;
+        return response;
+    }
+    if (request.op == "list") {
+        payload << "NOTES count=" << notes.size() << "\n";
+        for (const auto& note : notes) payload << "NOTE " << note.first << " " << note.second << "\n";
+        response.ok = true;
+        response.status = "ok";
+        response.detail = "completed";
+        response.payload = payload.str();
+        response.exit_code = 0;
+        return response;
+    }
+    if (request.op == "search") {
+        const auto query = request.args.find("query");
+        if (query == request.args.end() || query->second.empty()) {
+            response.status = "error";
+            response.detail = "local_notes search requires query";
+            return response;
+        }
+        int matches = 0;
+        for (const auto& note : notes) {
+            if (note.second.find(query->second) != std::string::npos) {
+                payload << "MATCH note=" << note.first << " text=" << note.second << "\n";
+                ++matches;
+            }
+        }
+        payload << "SEARCH matches=" << matches << " query=" << query->second << "\n";
+        response.ok = matches > 0;
+        response.status = matches > 0 ? "ok" : "held";
+        response.detail = matches > 0 ? "completed" : "no matching notes";
+        response.payload = payload.str();
+        response.exit_code = matches > 0 ? 0 : 2;
+        return response;
+    }
+    response.status = "error";
+    response.detail = "local_notes unknown operation";
+    return response;
+}
+
+ExtensionResponse pdf_invoke(const ExtensionRequest& request) {
+    ExtensionResponse response;
+    response.id = request.id;
+#ifdef _WIN32
+    std::vector<std::wstring> owned;
+    if (!request.op.empty()) owned.push_back(utf8_to_wide(request.op));
+    for (int i = 0;; ++i) {
+        const auto it = request.args.find("argv" + std::to_string(i));
+        if (it == request.args.end()) break;
+        owned.push_back(utf8_to_wide(it->second));
+    }
+    if (owned.empty()) {
+        response.status = "error";
+        response.detail = "pdf_workspace requires an operator command";
+        return response;
+    }
+    std::vector<wchar_t*> argv;
+    for (auto& arg : owned) argv.push_back(arg.data());
+    const auto host = nanshe::win_research::invoke_extension(
+        utf8_to_wide(request.state_dir), request.id, static_cast<int>(argv.size()), argv.data());
+    response.ok = host.ok;
+    response.status = host.status;
+    response.detail = host.detail;
+    response.exit_code = host.exit_code;
+    return response;
+#else
+    response.status = "held";
+    response.detail = "pdf_workspace is a Windows development extension";
+    response.exit_code = 2;
+    return response;
+#endif
+}
+
+constexpr std::size_t kFilesMaxVisit = 256;
+constexpr int kFilesMaxDepth = 8;
+constexpr std::uintmax_t kFilesMaxBytes = 65536;
+constexpr std::size_t kFilesMaxRead = 8192;
+constexpr std::size_t kFilesMaxMatches = 32;
+constexpr std::size_t kFilesMaxQuery = 128;
+constexpr std::size_t kFilesMaxList = 128;
+
+std::string fold_path_text(std::string text) {
+#ifdef _WIN32
+    for (char& c : text) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+        if (c == '/') c = '\\';
+    }
+#endif
+    return text;
+}
+
+bool is_reparse_path(const fs::path& path) {
+    std::error_code ec;
+    const auto status = fs::symlink_status(path, ec);
+    if (!ec && fs::is_symlink(status)) return true;
+#ifdef _WIN32
+    const DWORD attr = GetFileAttributesW(path.wstring().c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) return fs::exists(path, ec);
+    if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return true;
+#endif
+    return false;
+}
+
+bool credential_name(const fs::path& path) {
+    std::string name = path.filename().string();
+    for (char& c : name) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+    }
+    return name == ".env" || name == "id_rsa" || name == "id_ed25519" || name == "credentials" ||
+           name == "credentials.json" || name == ".git-credentials";
+}
+
+std::string relative_display(const fs::path& root, const fs::path& path) {
+    std::error_code ec;
+    auto rel = fs::relative(path, root, ec);
+    if (ec || rel.empty()) return path.filename().generic_string();
+    return rel.generic_string();
+}
+
+std::int64_t mtime_seconds(const fs::path& path) {
+    std::error_code ec;
+    const auto stamp = fs::last_write_time(path, ec);
+    if (ec) return 0;
+    const auto sys = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+        stamp - decltype(stamp)::clock::now() + std::chrono::system_clock::now());
+    return std::chrono::duration_cast<std::chrono::seconds>(sys.time_since_epoch()).count();
+}
+
+bool confine_path(const fs::path& root, const fs::path& requested, fs::path& canonical, std::string& error) {
+    std::error_code ec;
+    if (root.empty() || !fs::exists(root, ec) || !fs::is_directory(fs::symlink_status(root, ec))) {
+        error = "authorised root unreadable";
+        return false;
+    }
+    if (is_reparse_path(root)) {
+        error = "authorised root is a reparse point";
+        return false;
+    }
+    const auto root_can = fs::weakly_canonical(root, ec);
+    if (ec) {
+        error = "authorised root unreadable";
+        return false;
+    }
+    const fs::path candidate = requested.is_absolute() ? requested : (root_can / requested);
+    const auto cand_can = fs::weakly_canonical(candidate, ec);
+    if (ec) {
+        error = "path unreadable";
+        return false;
+    }
+    const std::string root_text = fold_path_text(root_can.string());
+    const std::string cand_text = fold_path_text(cand_can.string());
+    const bool same = cand_text == root_text;
+    const bool nested = cand_text.size() > root_text.size() &&
+                        cand_text.compare(0, root_text.size(), root_text) == 0 &&
+                        (cand_text[root_text.size()] == '\\' || cand_text[root_text.size()] == '/');
+    if (!same && !nested) {
+        error = "path outside authorised workspace";
+        return false;
+    }
+    fs::path cursor = cand_can;
+    while (true) {
+        if (is_reparse_path(cursor) && fold_path_text(cursor.string()) != root_text) {
+            error = "reparse point refused";
+            return false;
+        }
+        if (fold_path_text(cursor.string()) == root_text) break;
+        const auto parent = cursor.parent_path();
+        if (parent == cursor) break;
+        cursor = parent;
+    }
+    canonical = cand_can;
+    return true;
+}
+
+bool parse_line_bound(const std::map<std::string, std::string>& args, const char* key, unsigned& value,
+                      bool& present) {
+    present = false;
+    const auto it = args.find(key);
+    if (it == args.end() || it->second.empty()) return true;
+    present = true;
+    try {
+        const unsigned long parsed = std::stoul(it->second);
+        if (parsed == 0 || parsed > 100000) return false;
+        value = static_cast<unsigned>(parsed);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool looks_binary(const std::string& text) {
+    return text.find('\0') != std::string::npos;
+}
+
+ExtensionResponse files_error(const std::string& id, const std::string& detail) {
+    ExtensionResponse response;
+    response.id = id;
+    response.status = "error";
+    response.detail = detail;
+    response.exit_code = 1;
+    return response;
+}
+
+ExtensionResponse files_ok(const std::string& id, const std::string& payload) {
+    ExtensionResponse response;
+    response.id = id;
+    response.ok = true;
+    response.status = "ok";
+    response.detail = "completed";
+    response.payload = payload;
+    response.exit_code = 0;
+    return response;
+}
+
+std::string folded_name(const fs::path& path) {
+    std::string name = path.filename().string();
+    for (char& c : name) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+    }
+    return name;
+}
+
+bool excluded_dir_name(const fs::path& path) {
+    const std::string name = folded_name(path);
+    return name == ".git" || name == ".svn" || name == "build" || name == "cmake-build" ||
+           name == "node_modules" || name == "__pycache__" || name == ".vs" || name == "out" ||
+           name == "dist" || name == "vendor";
+}
+
+bool excluded_file_name(const fs::path& path) {
+    const std::string name = folded_name(path);
+    const auto dot = name.find_last_of('.');
+    const std::string ext = dot == std::string::npos ? std::string() : name.substr(dot);
+    return ext == ".exe" || ext == ".dll" || ext == ".obj" || ext == ".o" || ext == ".lib" ||
+           ext == ".png" || ext == ".jpg" || ext == ".pdf" || ext == ".zip" || ext == ".pyc";
+}
+
+bool collect_entries(const fs::path& root, const fs::path& start, std::vector<fs::path>& out, std::string& error,
+                     bool* truncated = nullptr, std::size_t max_visit = kFilesMaxVisit,
+                     std::size_t max_list = kFilesMaxList) {
+    std::vector<std::pair<fs::path, int>> stack{{start, 0}};
+    std::size_t visits = 0;
+    while (!stack.empty()) {
+        const auto current = stack.back();
+        stack.pop_back();
+        if (++visits > max_visit) {
+            if (truncated) {
+                *truncated = true;
+                break;
+            }
+            error = "traversal limit reached";
+            return false;
+        }
+        std::error_code ec;
+        if (!fs::is_directory(fs::symlink_status(current.first, ec))) continue;
+        for (fs::directory_iterator it(current.first, fs::directory_options::skip_permission_denied, ec), end;
+             it != end; it.increment(ec)) {
+            if (ec) {
+                error = "directory unreadable";
+                return false;
+            }
+            const auto child = it->path();
+            if (is_reparse_path(child)) continue;
+            if (excluded_dir_name(child) || credential_name(child)) continue;
+            fs::path confined;
+            std::string confine_error;
+            if (!confine_path(root, child, confined, confine_error)) continue;
+            out.push_back(confined);
+            if (out.size() > max_list) {
+                if (truncated) {
+                    *truncated = true;
+                    out.resize(max_list);
+                    std::sort(out.begin(), out.end());
+                    return true;
+                }
+                error = "list limit reached";
+                return false;
+            }
+            if (fs::is_directory(fs::symlink_status(child, ec)) && current.second + 1 < kFilesMaxDepth) {
+                stack.push_back({child, current.second + 1});
+            }
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return true;
+}
+
+ExtensionResponse local_files_invoke(const ExtensionRequest& request) {
+    const auto root_it = request.args.find("root") != request.args.end() ? request.args.find("root")
+                                                                        : request.args.find("workspace");
+    if (root_it == request.args.end() || root_it->second.empty()) {
+        return files_error(request.id, "local_files requires root");
+    }
+    const fs::path root = root_it->second;
+    const auto path_it = request.args.find("path");
+    const fs::path requested = (path_it == request.args.end() || path_it->second.empty())
+                                   ? fs::path(".")
+                                   : fs::path(path_it->second);
+    fs::path canonical;
+    std::string error;
+    if (!confine_path(root, requested, canonical, error)) return files_error(request.id, error);
+    if (credential_name(canonical) && request.op != "list") {
+        return files_error(request.id, "credential path refused");
+    }
+
+    std::error_code ec;
+    if (request.op == "list") {
+        if (!fs::exists(canonical, ec)) return files_error(request.id, "path not found");
+        std::vector<fs::path> entries;
+        if (fs::is_directory(fs::symlink_status(canonical, ec))) {
+            if (!collect_entries(root, canonical, entries, error)) return files_error(request.id, error);
+        } else {
+            entries.push_back(canonical);
+        }
+        std::ostringstream payload;
+        payload << "LIST count=" << entries.size()
+                << " path=" << relative_display(fs::weakly_canonical(root), canonical) << "\n";
+        const auto root_can = fs::weakly_canonical(root);
+        for (const auto& entry : entries) {
+            const auto status = fs::symlink_status(entry, ec);
+            const char* type = fs::is_directory(status) ? "dir" : (fs::is_regular_file(status) ? "file" : "other");
+            const auto size = fs::is_regular_file(status) ? fs::file_size(entry, ec) : 0;
+            payload << "ENTRY type=" << type << " path=" << relative_display(root_can, entry) << " size=" << size
+                    << " mtime=" << mtime_seconds(entry) << "\n";
+        }
+        return files_ok(request.id, payload.str());
+    }
+
+    if (request.op == "inspect") {
+        if (!fs::exists(canonical, ec)) return files_error(request.id, "path not found");
+        const auto status = fs::symlink_status(canonical, ec);
+        const char* type = fs::is_directory(status) ? "dir" : (fs::is_regular_file(status) ? "file" : "other");
+        const auto size = fs::is_regular_file(status) ? fs::file_size(canonical, ec) : 0;
+        std::ostringstream payload;
+        payload << "META path=" << relative_display(fs::weakly_canonical(root), canonical) << " type=" << type
+                << " size=" << size << " mtime=" << mtime_seconds(canonical) << "\n";
+        return files_ok(request.id, payload.str());
+    }
+
+    if (request.op == "read") {
+        if (!fs::is_regular_file(fs::symlink_status(canonical, ec))) {
+            return files_error(request.id, "path is not a readable file");
+        }
+        const auto size = fs::file_size(canonical, ec);
+        if (ec || size > kFilesMaxBytes) return files_error(request.id, "file exceeds size limit");
+        std::string text;
+        if (!read_text(canonical, text)) return files_error(request.id, "file unreadable");
+        if (looks_binary(text)) return files_error(request.id, "binary file refused");
+        unsigned start = 1;
+        unsigned end = 0;
+        bool has_start = false;
+        bool has_end = false;
+        if (!parse_line_bound(request.args, "start", start, has_start) ||
+            !parse_line_bound(request.args, "end", end, has_end)) {
+            return files_error(request.id, "invalid line range");
+        }
+        if (has_end && end < start) return files_error(request.id, "invalid line range");
+        (void)has_start;
+        std::istringstream in(text);
+        std::string line;
+        unsigned number = 0;
+        std::ostringstream payload;
+        std::size_t emitted = 0;
+        unsigned last = 0;
+        while (std::getline(in, line)) {
+            ++number;
+            if (number < start) continue;
+            if (has_end && number > end) break;
+            if (emitted + line.size() + 16 > kFilesMaxRead) {
+                return files_error(request.id, "read exceeds size limit");
+            }
+            payload << "LINE " << number << " " << line << "\n";
+            emitted += line.size() + 16;
+            last = number;
+        }
+        if (last == 0 && number < start) return files_error(request.id, "line range outside file");
+        std::ostringstream header;
+        header << "READ path=" << relative_display(fs::weakly_canonical(root), canonical) << " start=" << start
+               << " end=" << (last == 0 ? start : last) << "\n"
+               << payload.str();
+        return files_ok(request.id, header.str());
+    }
+
+    if (request.op == "search") {
+        const auto query_it = request.args.find("query");
+        if (query_it == request.args.end() || query_it->second.empty() || query_it->second.size() > kFilesMaxQuery) {
+            return files_error(request.id, "local_files search requires query");
+        }
+        if (!fs::exists(canonical, ec)) return files_error(request.id, "path not found");
+        std::vector<fs::path> entries;
+        if (fs::is_directory(fs::symlink_status(canonical, ec))) {
+            if (!collect_entries(root, canonical, entries, error)) return files_error(request.id, error);
+        } else {
+            entries.push_back(canonical);
+        }
+        const auto root_can = fs::weakly_canonical(root);
+        std::ostringstream payload;
+        std::size_t matches = 0;
+        for (const auto& entry : entries) {
+            if (matches >= kFilesMaxMatches) break;
+            const auto rel = relative_display(root_can, entry);
+            if (rel.find(query_it->second) != std::string::npos) {
+                payload << "MATCH kind=name path=" << rel << "\n";
+                ++matches;
+            }
+            if (!fs::is_regular_file(fs::symlink_status(entry, ec)) || credential_name(entry)) continue;
+            const auto size = fs::file_size(entry, ec);
+            if (ec || size > kFilesMaxBytes) continue;
+            std::string text;
+            if (!read_text(entry, text) || looks_binary(text)) continue;
+            std::istringstream in(text);
+            std::string line;
+            unsigned number = 0;
+            while (std::getline(in, line) && matches < kFilesMaxMatches) {
+                ++number;
+                if (line.find(query_it->second) != std::string::npos) {
+                    payload << "MATCH kind=content path=" << rel << " line=" << number << " text=" << line << "\n";
+                    ++matches;
+                }
+            }
+        }
+        payload << "SEARCH matches=" << matches << " query=" << query_it->second << "\n";
+        if (matches == 0) {
+            ExtensionResponse held;
+            held.id = request.id;
+            held.status = "held";
+            held.detail = "no matching files";
+            held.payload = payload.str();
+            held.exit_code = 2;
+            return held;
+        }
+        return files_ok(request.id, payload.str());
+    }
+
+    return files_error(request.id, "local_files unknown operation");
+}
+
+constexpr std::size_t kContextMaxVisit = 1024;
+constexpr std::size_t kContextMaxList = 512;
+constexpr std::size_t kContextMaxExcerpts = 8;
+constexpr std::size_t kContextMaxRelated = 6;
+constexpr std::size_t kContextExcerptRadius = 2;
+constexpr std::size_t kContextMaxPayload = 6144;
+
+bool source_like(const fs::path& path) {
+    const std::string name = folded_name(path);
+    const auto dot = name.find_last_of('.');
+    const std::string ext = dot == std::string::npos ? std::string() : name.substr(dot);
+    return ext == ".cpp" || ext == ".h" || ext == ".hpp" || ext == ".c" || ext == ".cc" || ext == ".py" ||
+           ext == ".md" || ext == ".txt" || ext == ".cmake" || name == "cmakelists.txt" || name == "readme.md";
+}
+
+std::vector<std::string> split_lines(const std::string& text) {
+    std::vector<std::string> lines;
+    std::istringstream in(text);
+    std::string line;
+    while (std::getline(in, line)) lines.push_back(line);
+    return lines;
+}
+
+bool append_bounded(std::ostringstream& payload, const std::string& line, bool& truncated) {
+    if (payload.tellp() >= 0 && static_cast<std::size_t>(payload.tellp()) + line.size() + 1 > kContextMaxPayload) {
+        truncated = true;
+        return false;
+    }
+    payload << line;
+    return true;
+}
+
+ExtensionResponse project_context_invoke(const ExtensionRequest& request) {
+    const auto root_it = request.args.find("root") != request.args.end() ? request.args.find("root")
+                                                                        : request.args.find("workspace");
+    if (root_it == request.args.end() || root_it->second.empty()) {
+        return files_error(request.id, "project_context requires root");
+    }
+    const fs::path root = root_it->second;
+    const auto path_it = request.args.find("path");
+    const fs::path requested = (path_it == request.args.end() || path_it->second.empty())
+                                   ? fs::path(".")
+                                   : fs::path(path_it->second);
+    fs::path canonical;
+    std::string error;
+    if (!confine_path(root, requested, canonical, error)) return files_error(request.id, error);
+
+    std::error_code ec;
+    const auto root_can = fs::weakly_canonical(root);
+    bool truncated = false;
+    std::vector<fs::path> entries;
+    if (fs::is_directory(fs::symlink_status(canonical, ec))) {
+        if (!collect_entries(root, canonical, entries, error, &truncated, kContextMaxVisit, kContextMaxList)) {
+            return files_error(request.id, error);
+        }
+    } else {
+        entries.push_back(canonical);
+    }
+
+    if (request.op == "overview") {
+        std::ostringstream payload;
+        append_bounded(payload, "OVERVIEW root=.\n", truncated);
+        append_bounded(payload, "ANALYSIS mode=text-match semantic=unsupported\n", truncated);
+        const char* manifests[] = {"CMakeLists.txt", "README.md", "package.json", "Cargo.toml",
+                                   "go.mod",         "pyproject.toml", "Makefile"};
+        for (const char* name : manifests) {
+            const auto candidate = root_can / name;
+            if (fs::is_regular_file(fs::symlink_status(candidate, ec)) && !credential_name(candidate)) {
+                append_bounded(payload, std::string("MANIFEST path=") + name + "\n", truncated);
+            }
+        }
+        const char* dirs[] = {"src", "include", "docs", "tests", "integration"};
+        for (const char* name : dirs) {
+            const auto candidate = root_can / name;
+            if (fs::is_directory(fs::symlink_status(candidate, ec)) && !is_reparse_path(candidate)) {
+                append_bounded(payload, std::string("DIR path=") + name + "\n", truncated);
+            }
+        }
+        std::size_t sources = 0;
+        std::size_t docs = 0;
+        for (const auto& entry : entries) {
+            if (!fs::is_regular_file(fs::symlink_status(entry, ec)) || excluded_file_name(entry)) continue;
+            const auto rel = relative_display(root_can, entry);
+            const std::string name = folded_name(entry);
+            if (name.size() >= 3 && name.substr(name.size() - 3) == ".md") {
+                if (docs < 8) append_bounded(payload, "DOC path=" + rel + "\n", truncated);
+                ++docs;
+            } else if (source_like(entry)) {
+                if (sources < 12) append_bounded(payload, "SOURCE path=" + rel + "\n", truncated);
+                ++sources;
+            }
+        }
+        if (sources > 12 || docs > 8) truncated = true;
+        append_bounded(payload, std::string("COUNTS sources=") + std::to_string(sources) +
+                                    " docs=" + std::to_string(docs) + " entries=" + std::to_string(entries.size()) +
+                                    "\n",
+                       truncated);
+        append_bounded(payload, truncated ? "TRUNCATED yes\n" : "TRUNCATED no\n", truncated);
+        return files_ok(request.id, payload.str());
+    }
+
+    if (request.op == "lookup" || request.op == "context") {
+        auto query_it = request.args.find("query");
+        if (query_it == request.args.end() || query_it->second.empty()) query_it = request.args.find("symbol");
+        if (query_it == request.args.end() || query_it->second.empty() || query_it->second.size() > kFilesMaxQuery) {
+            return files_error(request.id, "project_context lookup requires query");
+        }
+        std::ostringstream payload;
+        append_bounded(payload, "LOOKUP query=" + query_it->second + "\n", truncated);
+        append_bounded(payload, "ANALYSIS mode=text-match semantic=unsupported\n", truncated);
+        std::size_t excerpts = 0;
+        std::set<std::string> related;
+        std::set<std::string> matched_dirs;
+        std::vector<fs::path> ordered = entries;
+        std::stable_sort(ordered.begin(), ordered.end(), [&](const fs::path& left, const fs::path& right) {
+            const auto rank = [&](const fs::path& path) {
+                const std::string name = folded_name(path);
+                std::string query = query_it->second;
+                for (char& c : query) {
+                    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+                }
+                int score = 3;
+                if (name.find(query) != std::string::npos) score = 0;
+                else if (name.size() >= 4 && (name.substr(name.size() - 4) == ".cpp" ||
+                                              name.substr(name.size() - 2) == ".h" ||
+                                              name.substr(name.size() - 4) == ".hpp")) {
+                    score = 1;
+                } else if (name.size() >= 3 && name.substr(name.size() - 3) == ".md") {
+                    score = 2;
+                }
+                return score;
+            };
+            return rank(left) < rank(right);
+        });
+        for (const auto& entry : ordered) {
+            if (excerpts >= kContextMaxExcerpts) {
+                truncated = true;
+                break;
+            }
+            if (!fs::is_regular_file(fs::symlink_status(entry, ec)) || excluded_file_name(entry) ||
+                credential_name(entry) || !source_like(entry)) {
+                continue;
+            }
+            const auto size = fs::file_size(entry, ec);
+            if (ec || size > kFilesMaxBytes) {
+                truncated = true;
+                continue;
+            }
+            std::string text;
+            if (!read_text(entry, text) || looks_binary(text)) continue;
+            const auto lines = split_lines(text);
+            const auto rel = relative_display(root_can, entry);
+            bool emitted_file = false;
+            for (std::size_t i = 0; i < lines.size(); ++i) {
+                if (lines[i].find(query_it->second) == std::string::npos) continue;
+                if (emitted_file) {
+                    truncated = true;
+                    break;
+                }
+                const unsigned line_no = static_cast<unsigned>(i + 1);
+                const std::size_t begin = i > kContextExcerptRadius ? i - kContextExcerptRadius : 0;
+                const std::size_t end = std::min(lines.size(), i + kContextExcerptRadius + 1);
+                if (!append_bounded(payload,
+                                    "EXCERPT path=" + rel + " line=" + std::to_string(line_no) + "\n", truncated)) {
+                    break;
+                }
+                for (std::size_t j = begin; j < end; ++j) {
+                    if (!append_bounded(payload, "LINE " + std::to_string(j + 1) + " " + lines[j] + "\n", truncated)) {
+                        break;
+                    }
+                }
+                ++excerpts;
+                emitted_file = true;
+                matched_dirs.insert(entry.parent_path().string());
+                related.insert(rel);
+                if (excerpts >= kContextMaxExcerpts) {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+        std::size_t related_count = 0;
+        const fs::path readme = root_can / "README.md";
+        if (fs::is_regular_file(fs::symlink_status(readme, ec))) {
+            append_bounded(payload, "RELATED path=README.md reason=project-doc\n", truncated);
+            ++related_count;
+        }
+        for (const auto& entry : entries) {
+            if (related_count >= kContextMaxRelated) {
+                truncated = true;
+                break;
+            }
+            if (!fs::is_regular_file(fs::symlink_status(entry, ec)) || !source_like(entry)) continue;
+            const auto rel = relative_display(root_can, entry);
+            if (related.count(rel)) continue;
+            if (!matched_dirs.count(entry.parent_path().string())) continue;
+            append_bounded(payload, "RELATED path=" + rel + " reason=same-directory\n", truncated);
+            ++related_count;
+        }
+        append_bounded(payload, "MATCHES excerpts=" + std::to_string(excerpts) + "\n", truncated);
+        append_bounded(payload, truncated ? "TRUNCATED yes\n" : "TRUNCATED no\n", truncated);
+        if (excerpts == 0) {
+            ExtensionResponse held;
+            held.id = request.id;
+            held.status = "held";
+            held.detail = "no matching project context";
+            held.payload = payload.str();
+            held.exit_code = 2;
+            return held;
+        }
+        auto response = files_ok(request.id, payload.str());
+        if (truncated) response.detail = "completed with truncation";
+        return response;
+    }
+
+    return files_error(request.id, "project_context unknown operation");
+}
+
+constexpr std::size_t kGitMaxPayload = 6144;
+constexpr std::size_t kGitMaxOutput = 65536;
+constexpr std::size_t kGitMaxLog = 8;
+constexpr std::size_t kGitMaxPaths = 32;
+constexpr std::size_t kGitMaxDiffLines = 80;
+#ifdef _WIN32
+constexpr DWORD kGitTimeoutMs = 8000;
+#endif
+
+bool append_git_bounded(std::ostringstream& payload, const std::string& line, bool& truncated) {
+    if (payload.tellp() >= 0 && static_cast<std::size_t>(payload.tellp()) + line.size() + 1 > kGitMaxPayload) {
+        truncated = true;
+        return false;
+    }
+    payload << line;
+    return true;
+}
+
+std::string trim_copy(std::string text) {
+    while (!text.empty() && (text.back() == '\r' || text.back() == '\n' || text.back() == ' ')) text.pop_back();
+    std::size_t start = 0;
+    while (start < text.size() && (text[start] == ' ' || text[start] == '\t')) ++start;
+    return text.substr(start);
+}
+
+bool hex_revision(const std::string& text) {
+    if (text.size() < 4 || text.size() > 40) return false;
+    for (char c : text) {
+        const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!hex) return false;
+    }
+    return true;
+}
+
+bool allow_revision(const std::string& text) {
+    if (text == "HEAD" || text == "WORKTREE" || text == "STAGED") return true;
+    if (text.size() >= 6 && text.compare(0, 5, "HEAD~") == 0) {
+        if (text.size() > 7) return false;
+        for (std::size_t i = 5; i < text.size(); ++i) {
+            if (text[i] < '0' || text[i] > '9') return false;
+        }
+        return true;
+    }
+    return hex_revision(text);
+}
+
+#ifdef _WIN32
+std::wstring quote_win_arg(const std::wstring& value) {
+    std::wstring out = L"\"";
+    for (wchar_t c : value) {
+        if (c == L'"') out += L'\\';
+        out += c;
+    }
+    out += L'"';
+    return out;
+}
+
+std::wstring find_git_exe() {
+    const wchar_t* candidates[] = {L"C:\\Program Files\\Git\\bin\\git.exe",
+                                   L"C:\\Program Files\\Git\\cmd\\git.exe",
+                                   L"C:\\Program Files (x86)\\Git\\bin\\git.exe",
+                                   L"C:\\Program Files (x86)\\Git\\cmd\\git.exe"};
+    for (const wchar_t* candidate : candidates) {
+        const DWORD attr = GetFileAttributesW(candidate);
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) return candidate;
+    }
+    return {};
+}
+
+std::wstring git_environment(const fs::path& root) {
+    LPWCH raw = GetEnvironmentStringsW();
+    std::wstring block;
+    if (raw) {
+        for (LPWCH cursor = raw; *cursor; cursor += wcslen(cursor) + 1) {
+            std::wstring entry = cursor;
+            const auto eq = entry.find(L'=');
+            std::wstring key = eq == std::wstring::npos ? entry : entry.substr(0, eq);
+            for (wchar_t& c : key) {
+                if (c >= L'a' && c <= L'z') c = static_cast<wchar_t>(c - L'a' + L'A');
+            }
+            if (key == L"GIT_DIR" || key == L"GIT_WORK_TREE" || key == L"GIT_OBJECT_DIRECTORY" ||
+                key == L"GIT_INDEX_FILE" || key == L"GIT_COMMON_DIR" || key == L"GIT_ASKPASS" ||
+                key == L"SSH_ASKPASS" || key == L"GIT_OPTIONAL_LOCKS" || key == L"GIT_TERMINAL_PROMPT" ||
+                key == L"GIT_PAGER" || key == L"GIT_CEILING_DIRECTORIES" ||
+                key == L"GIT_DISCOVERY_ACROSS_FILESYSTEM") {
+                continue;
+            }
+            block.append(entry);
+            block.push_back(L'\0');
+        }
+        FreeEnvironmentStringsW(raw);
+    }
+    const auto parent = root.parent_path();
+    const std::wstring extras[] = {L"GIT_OPTIONAL_LOCKS=0",
+                                   L"GIT_TERMINAL_PROMPT=0",
+                                   L"GIT_PAGER=cat",
+                                   L"GIT_DISCOVERY_ACROSS_FILESYSTEM=0",
+                                   L"GIT_CEILING_DIRECTORIES=" + parent.wstring(),
+                                   L"GCM_INTERACTIVE=never"};
+    for (const auto& extra : extras) {
+        block.append(extra);
+        block.push_back(L'\0');
+    }
+    block.push_back(L'\0');
+    return block;
+}
+
+bool run_git(const fs::path& root, const std::vector<std::string>& args, std::string& output, std::string& error,
+             bool& truncated, int& exit_code) {
+    truncated = false;
+    output.clear();
+    exit_code = 1;
+    const auto git = find_git_exe();
+    if (git.empty()) {
+        error = "git executable unavailable";
+        return false;
+    }
+    std::wstring cmd = quote_win_arg(git);
+    const std::wstring fixed[] = {L"--no-pager",
+                                  L"--no-optional-locks",
+                                  L"-c",
+                                  L"core.hooksPath=NUL",
+                                  L"-c",
+                                  L"core.fsmonitor=false",
+                                  L"-c",
+                                  L"credential.helper=",
+                                  L"-c",
+                                  L"protocol.allow=never",
+                                  L"-C",
+                                  root.wstring()};
+    for (const auto& item : fixed) {
+        cmd.push_back(L' ');
+        cmd += quote_win_arg(item);
+    }
+    for (const auto& arg : args) {
+        cmd.push_back(L' ');
+        cmd += quote_win_arg(utf8_to_wide(arg));
+    }
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE read_pipe = nullptr;
+    HANDLE write_pipe = nullptr;
+    if (!CreatePipe(&read_pipe, &write_pipe, &sa, 0)) {
+        error = "git pipe failed";
+        return false;
+    }
+    SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = write_pipe;
+    si.hStdError = write_pipe;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    PROCESS_INFORMATION pi{};
+    std::wstring env = git_environment(root);
+    std::vector<wchar_t> mutable_cmd(cmd.begin(), cmd.end());
+    mutable_cmd.push_back(L'\0');
+    const BOOL started = CreateProcessW(git.c_str(), mutable_cmd.data(), nullptr, nullptr, TRUE,
+                                        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, env.data(),
+                                        root.wstring().c_str(), &si, &pi);
+    CloseHandle(write_pipe);
+    if (!started) {
+        CloseHandle(read_pipe);
+        error = "git process failed";
+        return false;
+    }
+    std::string collected;
+    char buffer[1024];
+    DWORD got = 0;
+    const DWORD started_at = GetTickCount();
+    while (true) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(read_pipe, nullptr, 0, nullptr, &avail, nullptr)) break;
+        if (avail > 0) {
+            if (!ReadFile(read_pipe, buffer, sizeof(buffer), &got, nullptr) || got == 0) break;
+            if (collected.size() + got > kGitMaxOutput) {
+                collected.append(buffer, kGitMaxOutput - collected.size());
+                truncated = true;
+                TerminateProcess(pi.hProcess, 1);
+                break;
+            }
+            collected.append(buffer, got);
+            continue;
+        }
+        const DWORD wait = WaitForSingleObject(pi.hProcess, 20);
+        if (wait == WAIT_OBJECT_0) {
+            while (ReadFile(read_pipe, buffer, sizeof(buffer), &got, nullptr) && got > 0) {
+                if (collected.size() + got > kGitMaxOutput) {
+                    collected.append(buffer, kGitMaxOutput - collected.size());
+                    truncated = true;
+                    break;
+                }
+                collected.append(buffer, got);
+            }
+            break;
+        }
+        if (GetTickCount() - started_at > kGitTimeoutMs) {
+            TerminateProcess(pi.hProcess, 1);
+            error = "git inspection timed out";
+            CloseHandle(read_pipe);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            return false;
+        }
+    }
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(read_pipe);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    output = collected;
+    exit_code = static_cast<int>(code);
+    return true;
+}
+#else
+bool run_git(const fs::path&, const std::vector<std::string>&, std::string&, std::string& error, bool&, int&) {
+    error = "git inspection unavailable";
+    return false;
+}
+#endif
+
+bool git_text(const fs::path& root, const std::vector<std::string>& args, std::string& output, std::string& error,
+              bool& truncated) {
+    int exit_code = 1;
+    if (!run_git(root, args, output, error, truncated, exit_code)) return false;
+    if (exit_code != 0) {
+        error = "git inspection failed";
+        return false;
+    }
+    return true;
+}
+
+bool confine_git_dir(const fs::path& root, const fs::path& git_dir, std::string& error) {
+    fs::path canonical;
+    if (!confine_path(root, git_dir, canonical, error)) {
+        error = "git directory outside authorised workspace";
+        return false;
+    }
+    if (is_reparse_path(canonical)) {
+        error = "reparse point refused";
+        return false;
+    }
+    return true;
+}
+
+bool inspect_git_layout(const fs::path& root, fs::path& toplevel, std::string& error, bool& nongit) {
+    nongit = false;
+    std::error_code ec;
+    const auto git_marker = root / ".git";
+    if (fs::exists(git_marker, ec) && is_reparse_path(git_marker)) {
+        error = "reparse point refused";
+        return false;
+    }
+    if (fs::is_regular_file(fs::symlink_status(git_marker, ec))) {
+        std::string text;
+        if (!read_text(git_marker, text)) {
+            error = "git directory unreadable";
+            return false;
+        }
+        const auto pos = text.find("gitdir:");
+        if (pos == std::string::npos) {
+            error = "git directory unreadable";
+            return false;
+        }
+        fs::path pointed = trim_copy(text.substr(pos + 7));
+        if (pointed.is_relative()) pointed = root / pointed;
+        if (!confine_git_dir(root, pointed, error)) return false;
+    }
+    std::string output;
+    bool truncated = false;
+    if (!git_text(root, {"rev-parse", "--show-toplevel"}, output, error, truncated)) {
+        nongit = true;
+        return false;
+    }
+    toplevel = trim_copy(output);
+    fs::path confined;
+    if (!confine_path(root, toplevel, confined, error)) {
+        error = "repository root outside authorised workspace";
+        return false;
+    }
+    toplevel = confined;
+    std::string git_dir;
+    if (!git_text(root, {"rev-parse", "--git-dir"}, git_dir, error, truncated)) return false;
+    fs::path git_path = trim_copy(git_dir);
+    if (git_path.is_relative()) git_path = toplevel / git_path;
+    if (!confine_git_dir(root, git_path, error)) return false;
+    std::string common;
+    if (git_text(root, {"rev-parse", "--git-common-dir"}, common, error, truncated)) {
+        fs::path common_path = trim_copy(common);
+        if (common_path.is_relative()) common_path = toplevel / common_path;
+        if (!confine_git_dir(root, common_path, error)) return false;
+    }
+    return true;
+}
+
+std::string redact_git_path(const std::string& path) {
+    if (credential_name(fs::path(path))) return "REDACTED";
+    return path;
+}
+
+void emit_status_paths(std::ostringstream& payload, const std::string& porcelain, bool& truncated, std::size_t& staged,
+                       std::size_t& unstaged, std::size_t& untracked) {
+    std::istringstream in(porcelain);
+    std::string line;
+    std::size_t emitted_staged = 0;
+    std::size_t emitted_unstaged = 0;
+    std::size_t emitted_untracked = 0;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.size() < 3 || line.compare(0, 2, "##") == 0) continue;
+        const char x = line[0];
+        const char y = line[1];
+        std::string path = line.substr(3);
+        const auto arrow = path.find(" -> ");
+        if (arrow != std::string::npos) path = path.substr(arrow + 4);
+        path = redact_git_path(path);
+        if (x == '?' && y == '?') {
+            ++untracked;
+            if (emitted_untracked < kGitMaxPaths) {
+                append_git_bounded(payload, "UNTRACKED path=" + path + "\n", truncated);
+                ++emitted_untracked;
+            } else {
+                truncated = true;
+            }
+            continue;
+        }
+        if (x != ' ' && x != '?') {
+            ++staged;
+            if (emitted_staged < kGitMaxPaths) {
+                append_git_bounded(payload, std::string("STAGED code=") + x + " path=" + path + "\n", truncated);
+                ++emitted_staged;
+            } else {
+                truncated = true;
+            }
+        }
+        if (y != ' ' && y != '?') {
+            ++unstaged;
+            if (emitted_unstaged < kGitMaxPaths) {
+                append_git_bounded(payload, std::string("UNSTAGED code=") + y + " path=" + path + "\n", truncated);
+                ++emitted_unstaged;
+            } else {
+                truncated = true;
+            }
+        }
+    }
+}
+
+ExtensionResponse git_workspace_invoke(const ExtensionRequest& request) {
+    const auto root_it = request.args.find("root") != request.args.end() ? request.args.find("root")
+                                                                        : request.args.find("workspace");
+    if (root_it == request.args.end() || root_it->second.empty()) {
+        return files_error(request.id, "git_workspace requires root");
+    }
+    const fs::path root = root_it->second;
+    fs::path canonical;
+    std::string error;
+    if (!confine_path(root, ".", canonical, error)) return files_error(request.id, error);
+    const auto path_it = request.args.find("path");
+    if (path_it != request.args.end() && !path_it->second.empty()) {
+        fs::path confined_path;
+        if (!confine_path(root, path_it->second, confined_path, error)) return files_error(request.id, error);
+        if (path_it->second.find("..") != std::string::npos) {
+            return files_error(request.id, "path outside authorised workspace");
+        }
+    }
+
+    fs::path toplevel;
+    bool nongit = false;
+    if (!inspect_git_layout(canonical, toplevel, error, nongit)) {
+        if (nongit) {
+            ExtensionResponse held;
+            held.id = request.id;
+            held.status = "held";
+            held.detail = "not a git repository";
+            held.payload = "STATE kind=non-git\nTRUNCATED no\n";
+            held.exit_code = 2;
+            return held;
+        }
+        return files_error(request.id, error);
+    }
+
+    bool truncated = false;
+    std::string head;
+    const bool have_head = git_text(toplevel, {"rev-parse", "HEAD"}, head, error, truncated);
+    head = trim_copy(head);
+    std::string branch = "HEAD";
+    bool detached = false;
+    std::string symbolic;
+    if (git_text(toplevel, {"symbolic-ref", "-q", "HEAD"}, symbolic, error, truncated)) {
+        branch = trim_copy(symbolic);
+        if (branch.compare(0, 11, "refs/heads/") == 0) branch = branch.substr(11);
+        detached = false;
+    } else {
+        detached = have_head;
+        branch = "HEAD";
+    }
+    std::string shallow_text;
+    bool shallow = false;
+    if (git_text(toplevel, {"rev-parse", "--is-shallow-repository"}, shallow_text, error, truncated)) {
+        shallow = trim_copy(shallow_text) == "true";
+    }
+    std::string porcelain;
+    if (!git_text(toplevel, {"status", "--porcelain=v1", "-b", "--untracked-files=normal"}, porcelain, error,
+                  truncated)) {
+        return files_error(request.id, "git status failed");
+    }
+
+    auto rev_arg = request.args.find("rev");
+    if (rev_arg == request.args.end() || rev_arg->second.empty()) rev_arg = request.args.find("query");
+    std::string revision = (rev_arg == request.args.end() || rev_arg->second.empty()) ? "HEAD" : rev_arg->second;
+    if (!allow_revision(revision)) return files_error(request.id, "invalid revision");
+
+    if (request.op == "status" || request.op == "identify" || request.op == "changes") {
+        std::ostringstream payload;
+        append_git_bounded(payload, "REPO root=.\n", truncated);
+        append_git_bounded(payload, std::string("BRANCH name=") + branch + "\n", truncated);
+        append_git_bounded(payload, std::string("DETACHED ") + (detached ? "yes" : "no") + "\n", truncated);
+        append_git_bounded(payload, std::string("SHALLOW ") + (shallow ? "yes" : "no") + "\n", truncated);
+        if (!have_head) {
+            append_git_bounded(payload, "STATE kind=unborn\n", truncated);
+            append_git_bounded(payload, "HEAD id=\n", truncated);
+        } else {
+            append_git_bounded(payload, "HEAD id=" + head + "\n", truncated);
+            append_git_bounded(payload, "HEAD short=" + head.substr(0, std::min<std::size_t>(12, head.size())) + "\n",
+                               truncated);
+        }
+        std::size_t staged = 0;
+        std::size_t unstaged = 0;
+        std::size_t untracked = 0;
+        emit_status_paths(payload, porcelain, truncated, staged, unstaged, untracked);
+        const bool clean = staged == 0 && unstaged == 0 && untracked == 0;
+        append_git_bounded(payload, std::string("CLEAN ") + (clean ? "yes" : "no") + "\n", truncated);
+        append_git_bounded(payload,
+                           "COUNTS staged=" + std::to_string(staged) + " unstaged=" + std::to_string(unstaged) +
+                               " untracked=" + std::to_string(untracked) + "\n",
+                           truncated);
+        append_git_bounded(payload, truncated ? "TRUNCATED yes\n" : "TRUNCATED no\n", truncated);
+        auto response = files_ok(request.id, payload.str());
+        if (truncated) response.detail = "completed with truncation";
+        return response;
+    }
+
+    if (request.op == "log") {
+        if (!have_head) {
+            ExtensionResponse held;
+            held.id = request.id;
+            held.status = "held";
+            held.detail = "repository has no commits";
+            held.payload = "STATE kind=unborn\nTRUNCATED no\n";
+            held.exit_code = 2;
+            return held;
+        }
+        std::string log;
+        if (!git_text(toplevel, {"log", "-n", "12", "--format=%H%x09%h%x09%s"}, log, error, truncated)) {
+            return files_error(request.id, "git log failed");
+        }
+        std::ostringstream payload;
+        append_git_bounded(payload, "LOG\n", truncated);
+        std::istringstream in(log);
+        std::string line;
+        std::size_t count = 0;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            if (count >= kGitMaxLog) {
+                truncated = true;
+                break;
+            }
+            append_git_bounded(payload, "COMMIT " + line + "\n", truncated);
+            ++count;
+        }
+        append_git_bounded(payload, "COUNTS commits=" + std::to_string(count) + "\n", truncated);
+        append_git_bounded(payload, truncated ? "TRUNCATED yes\n" : "TRUNCATED no\n", truncated);
+        auto response = files_ok(request.id, payload.str());
+        if (truncated) response.detail = "completed with truncation";
+        return response;
+    }
+
+    if (request.op == "show" || request.op == "diff") {
+        const bool worktree = revision == "WORKTREE" || revision == "STAGED";
+        if (!worktree) {
+            if (!have_head) return files_error(request.id, "invalid revision");
+            std::string resolved;
+            if (!git_text(toplevel, {"rev-parse", "--verify", revision + "^{commit}"}, resolved, error, truncated)) {
+                return files_error(request.id, "invalid revision");
+            }
+            revision = trim_copy(resolved);
+        } else if (!have_head && revision != "WORKTREE" && revision != "STAGED") {
+            return files_error(request.id, "invalid revision");
+        }
+        std::ostringstream payload;
+        append_git_bounded(payload, "INSPECT rev=" + revision + "\n", truncated);
+        std::string names;
+        if (request.op == "show" && !worktree) {
+            if (!git_text(toplevel, {"diff-tree", "--root", "--no-commit-id", "--name-status", "-r", revision}, names,
+                          error, truncated)) {
+                return files_error(request.id, "invalid revision");
+            }
+        } else if (revision == "STAGED") {
+            git_text(toplevel, {"diff", "--cached", "--name-status", "--no-ext-diff", "--no-textconv"}, names, error,
+                     truncated);
+        } else if (revision == "WORKTREE" || request.op == "diff") {
+            if (revision == "WORKTREE" || revision == "STAGED") {
+                git_text(toplevel, {"diff", "--name-status", "--no-ext-diff", "--no-textconv"}, names, error, truncated);
+            } else {
+                git_text(toplevel, {"diff-tree", "--root", "--no-commit-id", "--name-status", "-r", revision}, names,
+                         error, truncated);
+            }
+        }
+        std::istringstream name_in(names);
+        std::string line;
+        std::size_t files = 0;
+        while (std::getline(name_in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            if (files >= kGitMaxPaths) {
+                truncated = true;
+                break;
+            }
+            append_git_bounded(payload, "FILE " + line + "\n", truncated);
+            ++files;
+        }
+        std::vector<std::string> diff_args;
+        if (revision == "STAGED") {
+            diff_args = {"diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=2"};
+        } else if (revision == "WORKTREE") {
+            diff_args = {"diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=2"};
+        } else {
+            diff_args = {"show", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=2", "--format=", revision};
+        }
+        if (path_it != request.args.end() && !path_it->second.empty() && !credential_name(fs::path(path_it->second))) {
+            diff_args.push_back("--");
+            diff_args.push_back(path_it->second);
+        }
+        std::string diff;
+        git_text(toplevel, diff_args, diff, error, truncated);
+        std::istringstream diff_in(diff);
+        std::size_t lines = 0;
+        while (std::getline(diff_in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (lines >= kGitMaxDiffLines) {
+                truncated = true;
+                break;
+            }
+            if (!append_git_bounded(payload, "DIFF " + line + "\n", truncated)) break;
+            ++lines;
+        }
+        append_git_bounded(payload, "COUNTS files=" + std::to_string(files) + " lines=" + std::to_string(lines) + "\n",
+                           truncated);
+        append_git_bounded(payload, truncated ? "TRUNCATED yes\n" : "TRUNCATED no\n", truncated);
+        auto response = files_ok(request.id, payload.str());
+        if (truncated) response.detail = "completed with truncation";
+        return response;
+    }
+
+    return files_error(request.id, "git_workspace unknown operation");
+}
+
+constexpr std::size_t kEvidenceMaxPayload = 6144;
+constexpr std::size_t kEvidenceMaxVisit = 1024;
+constexpr std::size_t kEvidenceMaxFiles = 64;
+constexpr std::size_t kEvidenceMaxItems = 24;
+constexpr std::uintmax_t kEvidenceMaxBytes = 262144;
+constexpr std::int64_t kEvidenceStaleSeconds = 7 * 24 * 60 * 60;
+
+bool append_evidence_bounded(std::ostringstream& payload, const std::string& line, bool& truncated) {
+    if (payload.tellp() >= 0 &&
+        static_cast<std::size_t>(payload.tellp()) + line.size() + 1 > kEvidenceMaxPayload) {
+        truncated = true;
+        return false;
+    }
+    payload << line;
+    return true;
+}
+
+std::string folded_text(std::string text) {
+    for (char& c : text) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+    }
+    return text;
+}
+
+bool xml_unsafe(const std::string& text) {
+    const std::string folded = folded_text(text);
+    return folded.find("<!doctype") != std::string::npos || folded.find("<!entity") != std::string::npos ||
+           folded.find("<!element") != std::string::npos || folded.find("system \"") != std::string::npos ||
+           folded.find("public \"") != std::string::npos;
+}
+
+std::string xml_attr(const std::string& tag, const std::string& key) {
+    const std::string needle = key + "=\"";
+    auto pos = tag.find(needle);
+    char quote = '"';
+    if (pos == std::string::npos) {
+        const std::string alt = key + "='";
+        pos = tag.find(alt);
+        quote = '\'';
+        if (pos == std::string::npos) return {};
+        pos += alt.size();
+    } else {
+        pos += needle.size();
+    }
+    const auto end = tag.find(quote, pos);
+    if (end == std::string::npos) return {};
+    return tag.substr(pos, end - pos);
+}
+
+std::string xml_inner(const std::string& text, const std::string& open, const std::string& close, std::size_t from) {
+    const auto start = text.find(open, from);
+    if (start == std::string::npos) return {};
+    const auto content = start + open.size();
+    const auto end = text.find(close, content);
+    if (end == std::string::npos) return {};
+    return text.substr(content, end - content);
+}
+
+bool read_evidence_file(const fs::path& path, std::string& text, bool& truncated, std::string& error) {
+    truncated = false;
+    std::error_code ec;
+    const auto size = fs::file_size(path, ec);
+    if (ec) {
+        error = "evidence unreadable";
+        return false;
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        error = "evidence unreadable";
+        return false;
+    }
+    const auto take = size > kEvidenceMaxBytes ? kEvidenceMaxBytes : size;
+    text.assign(static_cast<std::size_t>(take), '\0');
+    in.read(text.data(), static_cast<std::streamsize>(take));
+    text.resize(static_cast<std::size_t>(in.gcount()));
+    truncated = size > kEvidenceMaxBytes;
+    return true;
+}
+
+bool evidence_name(const fs::path& path) {
+    const std::string name = folded_name(path);
+    if (name == "test.xml" || name == "lasttest.log" || name == "cmakeerror.log" || name == "cmakeoutput.log" ||
+        name == "cmakecache.txt") {
+        return true;
+    }
+    if (name.size() >= 10 && name.compare(name.size() - 10, 10, ".junit.xml") == 0) return true;
+    if (name.find("junit") != std::string::npos && name.size() >= 4 &&
+        name.compare(name.size() - 4, 4, ".xml") == 0) {
+        return true;
+    }
+    if (name.size() >= 4 && name.compare(name.size() - 4, 4, ".log") == 0 &&
+        (name.find("build") != std::string::npos || name.find("cmake") != std::string::npos ||
+         name.find("compile") != std::string::npos || name.find("ctest") != std::string::npos)) {
+        return true;
+    }
+    return false;
+}
+
+bool collect_evidence(const fs::path& root, const fs::path& start, std::vector<fs::path>& out, std::string& error,
+                      bool& truncated) {
+    std::vector<std::pair<fs::path, int>> stack{{start, 0}};
+    std::size_t visits = 0;
+    while (!stack.empty()) {
+        const auto current = stack.back();
+        stack.pop_back();
+        if (++visits > kEvidenceMaxVisit) {
+            truncated = true;
+            break;
+        }
+        std::error_code ec;
+        if (!fs::is_directory(fs::symlink_status(current.first, ec))) continue;
+        for (fs::directory_iterator it(current.first, fs::directory_options::skip_permission_denied, ec), end;
+             it != end; it.increment(ec)) {
+            if (ec) {
+                error = "directory unreadable";
+                return false;
+            }
+            const auto child = it->path();
+            if (is_reparse_path(child) || credential_name(child)) continue;
+            const std::string name = folded_name(child);
+            if (name == ".git" || name == ".svn" || name == "node_modules" || name == "vendor") continue;
+            fs::path confined;
+            std::string confine_error;
+            if (!confine_path(root, child, confined, confine_error)) continue;
+            if (fs::is_directory(fs::symlink_status(child, ec))) {
+                if (current.second + 1 < 8) stack.push_back({child, current.second + 1});
+                continue;
+            }
+            if (!fs::is_regular_file(fs::symlink_status(child, ec)) || !evidence_name(child)) continue;
+            out.push_back(confined);
+            if (out.size() >= kEvidenceMaxFiles) {
+                truncated = true;
+                std::sort(out.begin(), out.end());
+                return true;
+            }
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return true;
+}
+
+std::string evidence_kind(const fs::path& path) {
+    const std::string name = folded_name(path);
+    if (name == "test.xml") return "ctest-xml";
+    if (name.find("junit") != std::string::npos ||
+        (name.size() >= 10 && name.compare(name.size() - 10, 10, ".junit.xml") == 0)) {
+        return "junit-xml";
+    }
+    if (name == "lasttest.log") return "ctest-log";
+    return "build-log";
+}
+
+std::string evidence_freshness(const fs::path& path) {
+    const auto stamp = mtime_seconds(path);
+    if (stamp <= 0) return "missing-timestamp";
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    if (now > stamp && now - stamp > kEvidenceStaleSeconds) return "stale";
+    return "fresh";
+}
+
+struct TestCase {
+    std::string name;
+    std::string status;
+    std::string excerpt;
+};
+
+bool parse_ctest_xml(const std::string& text, std::vector<TestCase>& tests, std::string& completeness) {
+    if (xml_unsafe(text)) {
+        completeness = "malformed";
+        return false;
+    }
+    if (text.find("<Site") == std::string::npos && text.find("<Testing") == std::string::npos) {
+        completeness = "malformed";
+        return false;
+    }
+    completeness = (text.find("</Site>") == std::string::npos && text.find("</Testing>") == std::string::npos)
+                       ? "partial"
+                       : "complete";
+    std::size_t pos = 0;
+    while (tests.size() < 256) {
+        const auto start = text.find("<Test ", pos);
+        if (start == std::string::npos) break;
+        const auto tag_end = text.find('>', start);
+        if (tag_end == std::string::npos) {
+            completeness = "partial";
+            break;
+        }
+        const std::string tag = text.substr(start, tag_end - start + 1);
+        TestCase item;
+        item.status = folded_text(xml_attr(tag, "Status"));
+        if (item.status == "notrun" || item.status == "skipped") item.status = "skipped";
+        const auto block_end = text.find("</Test>", tag_end);
+        const std::string block =
+            text.substr(tag_end + 1, block_end == std::string::npos ? std::string::npos : block_end - tag_end - 1);
+        item.name = trim_copy(xml_inner(block, "<Name>", "</Name>", 0));
+        item.excerpt = trim_copy(xml_inner(block, "<Value>", "</Value>", 0));
+        if (item.excerpt.size() > 240) item.excerpt.resize(240);
+        if (!item.name.empty()) tests.push_back(item);
+        if (block_end == std::string::npos) {
+            completeness = "partial";
+            break;
+        }
+        pos = block_end + 7;
+    }
+    return true;
+}
+
+bool parse_junit_xml(const std::string& text, std::vector<TestCase>& tests, std::string& completeness) {
+    if (xml_unsafe(text)) {
+        completeness = "malformed";
+        return false;
+    }
+    if (text.find("<testsuite") == std::string::npos && text.find("<testsuites") == std::string::npos) {
+        completeness = "malformed";
+        return false;
+    }
+    completeness = (text.find("</testsuite>") == std::string::npos && text.find("</testsuites>") == std::string::npos)
+                       ? "partial"
+                       : "complete";
+    std::size_t pos = 0;
+    while (tests.size() < 256) {
+        const auto start = text.find("<testcase", pos);
+        if (start == std::string::npos) break;
+        const auto tag_end = text.find('>', start);
+        if (tag_end == std::string::npos) {
+            completeness = "partial";
+            break;
+        }
+        const std::string tag = text.substr(start, tag_end - start + 1);
+        TestCase item;
+        item.name = xml_attr(tag, "name");
+        item.status = "passed";
+        const bool self_closing = tag.size() >= 2 && tag[tag.size() - 2] == '/';
+        std::size_t block_end = tag_end;
+        std::string block;
+        if (!self_closing) {
+            block_end = text.find("</testcase>", tag_end);
+            if (block_end == std::string::npos) {
+                completeness = "partial";
+                block = text.substr(tag_end + 1);
+            } else {
+                block = text.substr(tag_end + 1, block_end - tag_end - 1);
+            }
+        }
+        if (block.find("<skipped") != std::string::npos) item.status = "skipped";
+        if (block.find("<failure") != std::string::npos || block.find("<error") != std::string::npos) {
+            item.status = "failed";
+            item.excerpt = xml_attr(block, "message");
+            if (item.excerpt.empty()) item.excerpt = trim_copy(xml_inner(block, "<failure>", "</failure>", 0));
+            if (item.excerpt.empty()) item.excerpt = trim_copy(xml_inner(block, "<error>", "</error>", 0));
+            if (item.excerpt.size() > 240) item.excerpt.resize(240);
+        }
+        if (!item.name.empty()) tests.push_back(item);
+        pos = self_closing ? tag_end + 1 : (block_end == std::string::npos ? text.size() : block_end + 11);
+        if (!self_closing && block_end == std::string::npos) break;
+    }
+    return true;
+}
+
+void parse_ctest_log(const std::string& text, std::vector<TestCase>& tests, std::string& completeness) {
+    completeness = text.find("End testing:") == std::string::npos ? "partial" : "complete";
+    std::istringstream in(text);
+    std::string line;
+    TestCase current;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto testing = line.find(" Testing: ");
+        if (testing != std::string::npos) {
+            if (!current.name.empty()) tests.push_back(current);
+            current = {};
+            current.name = trim_copy(line.substr(testing + 10));
+            current.status = "unknown";
+            continue;
+        }
+        if (current.name.empty()) continue;
+        if (line.find("Test Passed.") != std::string::npos) current.status = "passed";
+        if (line.find("Test Failed.") != std::string::npos) current.status = "failed";
+        if (line.find("***Not Run") != std::string::npos || line.find("Test Skipped") != std::string::npos) {
+            current.status = "skipped";
+        }
+        if (current.status == "failed" && current.excerpt.size() < 240 && !line.empty() &&
+            line.find("Test Failed.") == std::string::npos) {
+            if (!current.excerpt.empty()) current.excerpt += " | ";
+            current.excerpt += line;
+            if (current.excerpt.size() > 240) current.excerpt.resize(240);
+        }
+    }
+    if (!current.name.empty()) tests.push_back(current);
+}
+
+bool parse_diag_line(const std::string& line, std::string& file, std::string& number, std::string& kind) {
+    const std::string folded = folded_text(line);
+    if (folded.find("no error") != std::string::npos) return false;
+    if (folded.find(": error") != std::string::npos || folded.find(" error ") != std::string::npos ||
+        folded.find("error c") != std::string::npos || folded.find("fatal error") != std::string::npos) {
+        kind = "error";
+    } else if (folded.find(": warning") != std::string::npos || folded.find(" warning ") != std::string::npos ||
+               folded.find("warning c") != std::string::npos) {
+        kind = "warning";
+    } else {
+        return false;
+    }
+    const auto msvc = line.find("): ");
+    const auto paren = line.find('(');
+    if (paren != std::string::npos && msvc != std::string::npos && msvc > paren) {
+        file = line.substr(0, paren);
+        number = line.substr(paren + 1, msvc - paren - 1);
+        const auto comma = number.find(',');
+        if (comma != std::string::npos) number = number.substr(0, comma);
+        return !file.empty() && !number.empty();
+    }
+    const auto colon = line.find(':');
+    if (colon != std::string::npos) {
+        const auto colon2 = line.find(':', colon + 1);
+        if (colon2 != std::string::npos) {
+            file = line.substr(0, colon);
+            number = line.substr(colon + 1, colon2 - colon - 1);
+            bool digits = !number.empty();
+            for (char c : number) {
+                if (c < '0' || c > '9') digits = false;
+            }
+            if (digits) return true;
+        }
+    }
+    file.clear();
+    number.clear();
+    return true;
+}
+
+bool safe_source_path(const fs::path& root, const std::string& file) {
+    if (file.empty() || file.find("..") != std::string::npos) return false;
+    fs::path confined;
+    std::string error;
+    const fs::path requested = fs::path(file).is_absolute() ? fs::path(file) : (root / file);
+    return confine_path(root, requested, confined, error);
+}
+
+ExtensionResponse build_evidence_invoke(const ExtensionRequest& request) {
+    const auto root_it = request.args.find("root") != request.args.end() ? request.args.find("root")
+                                                                        : request.args.find("workspace");
+    if (root_it == request.args.end() || root_it->second.empty()) {
+        return files_error(request.id, "build_evidence requires root");
+    }
+    const fs::path root = root_it->second;
+    const auto path_it = request.args.find("path");
+    const fs::path requested = (path_it == request.args.end() || path_it->second.empty())
+                                   ? fs::path(".")
+                                   : fs::path(path_it->second);
+    fs::path canonical;
+    std::string error;
+    if (!confine_path(root, requested, canonical, error)) return files_error(request.id, error);
+
+    std::vector<fs::path> files;
+    bool truncated = false;
+    std::error_code ec;
+    if (fs::is_regular_file(fs::symlink_status(canonical, ec))) {
+        files.push_back(canonical);
+    } else if (!collect_evidence(root, canonical, files, error, truncated)) {
+        return files_error(request.id, error);
+    }
+    const auto root_can = fs::weakly_canonical(root);
+
+    if (request.op == "discover") {
+        std::ostringstream payload;
+        append_evidence_bounded(payload, "DISCOVER count=" + std::to_string(files.size()) + "\n", truncated);
+        for (const auto& file : files) {
+            const auto rel = relative_display(root_can, file);
+            append_evidence_bounded(payload,
+                                    "EVIDENCE kind=" + evidence_kind(file) + " path=" + rel +
+                                        " mtime=" + std::to_string(mtime_seconds(file)) +
+                                        " freshness=" + evidence_freshness(file) + "\n",
+                                    truncated);
+        }
+        if (files.empty()) {
+            ExtensionResponse held;
+            held.id = request.id;
+            held.status = "held";
+            held.detail = "no build or test evidence";
+            held.payload = "STATE kind=missing\nTRUNCATED no\n";
+            held.exit_code = 2;
+            return held;
+        }
+        append_evidence_bounded(payload, truncated ? "TRUNCATED yes\n" : "TRUNCATED no\n", truncated);
+        auto response = files_ok(request.id, payload.str());
+        if (truncated) response.detail = "completed with truncation";
+        return response;
+    }
+
+    if (request.op == "summary" || request.op == "failures") {
+        std::ostringstream payload;
+        std::size_t passed = 0;
+        std::size_t failed = 0;
+        std::size_t skipped = 0;
+        std::size_t unknown = 0;
+        std::size_t sources = 0;
+        std::size_t emitted = 0;
+        bool any_partial = false;
+        bool any_malformed = false;
+        bool any_stale = false;
+        for (const auto& file : files) {
+            const std::string kind = evidence_kind(file);
+            if (kind == "build-log") continue;
+            std::string text;
+            bool file_trunc = false;
+            if (!read_evidence_file(file, text, file_trunc, error)) continue;
+            if (file_trunc) truncated = true;
+            if (looks_binary(text)) continue;
+            std::vector<TestCase> tests;
+            std::string completeness = "complete";
+            bool parsed = false;
+            if (kind == "ctest-xml") parsed = parse_ctest_xml(text, tests, completeness);
+            else if (kind == "junit-xml") parsed = parse_junit_xml(text, tests, completeness);
+            else {
+                parse_ctest_log(text, tests, completeness);
+                parsed = true;
+            }
+            const auto rel = relative_display(root_can, file);
+            if (!parsed || completeness == "malformed") {
+                any_malformed = true;
+                append_evidence_bounded(payload, "SOURCE path=" + rel + " state=malformed\n", truncated);
+                continue;
+            }
+            if (file_trunc) completeness = "partial";
+            if (completeness == "partial") any_partial = true;
+            const std::string freshness = evidence_freshness(file);
+            if (freshness == "stale") any_stale = true;
+            append_evidence_bounded(payload,
+                                    "SOURCE path=" + rel + " kind=" + kind + " state=" + completeness +
+                                        " freshness=" + freshness + " tests=" + std::to_string(tests.size()) + "\n",
+                                    truncated);
+            ++sources;
+            for (const auto& test : tests) {
+                if (test.status == "passed") ++passed;
+                else if (test.status == "failed") ++failed;
+                else if (test.status == "skipped") ++skipped;
+                else ++unknown;
+                if (request.op == "failures" && test.status == "failed" && emitted < kEvidenceMaxItems) {
+                    append_evidence_bounded(payload,
+                                            "FAIL name=" + test.name + " source=" + rel +
+                                                (test.excerpt.empty() ? "" : " excerpt=" + test.excerpt) + "\n",
+                                            truncated);
+                    ++emitted;
+                } else if (request.op == "failures" && test.status == "failed") {
+                    truncated = true;
+                }
+                if (request.op == "summary" && test.status == "skipped" && emitted < kEvidenceMaxItems) {
+                    append_evidence_bounded(payload, "SKIP name=" + test.name + " source=" + rel + "\n", truncated);
+                    ++emitted;
+                }
+            }
+        }
+        if (sources == 0 && !any_malformed) {
+            ExtensionResponse held;
+            held.id = request.id;
+            held.status = "held";
+            held.detail = "no test evidence";
+            held.payload = "STATE kind=missing\nTRUNCATED no\n";
+            held.exit_code = 2;
+            return held;
+        }
+        std::string state = "complete";
+        if (any_malformed) state = "malformed";
+        else if (any_partial) state = "partial";
+        else if (any_stale) state = "stale";
+        append_evidence_bounded(payload, "STATE kind=" + state + "\n", truncated);
+        append_evidence_bounded(payload,
+                                "COUNTS passed=" + std::to_string(passed) + " failed=" + std::to_string(failed) +
+                                    " skipped=" + std::to_string(skipped) + " unknown=" + std::to_string(unknown) +
+                                    " sources=" + std::to_string(sources) + "\n",
+                                truncated);
+        append_evidence_bounded(payload, truncated ? "TRUNCATED yes\n" : "TRUNCATED no\n", truncated);
+        if (any_malformed && sources == 0) return files_error(request.id, "malformed test evidence");
+        auto response = files_ok(request.id, payload.str());
+        if (truncated) response.detail = "completed with truncation";
+        return response;
+    }
+
+    if (request.op == "diagnostics") {
+        std::ostringstream payload;
+        std::size_t errors = 0;
+        std::size_t warnings = 0;
+        std::size_t emitted = 0;
+        bool any_partial = false;
+        bool any_success_marker = false;
+        bool saw_log = false;
+        for (const auto& file : files) {
+            if (evidence_kind(file) != "build-log") continue;
+            saw_log = true;
+            std::string text;
+            bool file_trunc = false;
+            if (!read_evidence_file(file, text, file_trunc, error)) continue;
+            if (file_trunc) {
+                truncated = true;
+                any_partial = true;
+            }
+            if (looks_binary(text)) continue;
+            const auto rel = relative_display(root_can, file);
+            append_evidence_bounded(payload,
+                                    "SOURCE path=" + rel + " freshness=" + evidence_freshness(file) +
+                                        (file_trunc ? " state=partial\n" : " state=complete\n"),
+                                    truncated);
+            const std::string folded = folded_text(text);
+            if (folded.find("build succeeded") != std::string::npos ||
+                folded.find("ninja: no work to do") != std::string::npos) {
+                any_success_marker = true;
+            }
+            std::istringstream in(text);
+            std::string line;
+            while (std::getline(in, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                std::string src;
+                std::string number;
+                std::string kind;
+                if (!parse_diag_line(line, src, number, kind)) continue;
+                if (kind == "error") ++errors;
+                else ++warnings;
+                if (emitted >= kEvidenceMaxItems) {
+                    truncated = true;
+                    continue;
+                }
+                std::string loc;
+                if (!src.empty() && safe_source_path(root, src)) {
+                    loc = " file=" + src + " line=" + number;
+                }
+                append_evidence_bounded(payload, "DIAG kind=" + kind + loc + " text=" + line + "\n", truncated);
+                ++emitted;
+            }
+        }
+        if (!saw_log) {
+            ExtensionResponse held;
+            held.id = request.id;
+            held.status = "held";
+            held.detail = "no build log evidence";
+            held.payload = "STATE kind=missing\nBUILD observed=unknown\nTRUNCATED no\n";
+            held.exit_code = 2;
+            return held;
+        }
+        std::string observed = "unknown";
+        if (errors > 0) observed = "failed";
+        else if (any_partial) observed = "partial";
+        else if (any_success_marker) observed = "succeeded";
+        append_evidence_bounded(payload, "BUILD observed=" + observed + "\n", truncated);
+        append_evidence_bounded(payload,
+                                "COUNTS errors=" + std::to_string(errors) + " warnings=" + std::to_string(warnings) +
+                                    "\n",
+                                truncated);
+        append_evidence_bounded(payload, truncated ? "TRUNCATED yes\n" : "TRUNCATED no\n", truncated);
+        auto response = files_ok(request.id, payload.str());
+        if (truncated) response.detail = "completed with truncation";
+        return response;
+    }
+
+    return files_error(request.id, "build_evidence unknown operation");
+}
+
+void ensure_builtins() {
+    if (!handlers().empty()) return;
+    Handler pdf;
+    pdf.descriptor.id = kPdfWorkspace;
+    pdf.descriptor.name = "PDF workspace";
+    pdf.descriptor.description = "Import, list, search and consume local PDFs as untrusted document data.";
+    pdf.available = pdf_available;
+    pdf.invoke = pdf_invoke;
+    handlers().push_back(std::move(pdf));
+
+    Handler notes;
+    notes.descriptor.id = kLocalNotes;
+    notes.descriptor.name = "Local notes";
+    notes.descriptor.description = "Keep short local notes, list them and search their text.";
+    notes.available = [] { return true; };
+    notes.invoke = notes_invoke;
+    handlers().push_back(std::move(notes));
+
+    Handler files;
+    files.descriptor.id = kLocalFiles;
+    files.descriptor.name = "Local files";
+    files.descriptor.description = "List, inspect, read and search files inside an authorised workspace.";
+    files.available = [] { return true; };
+    files.invoke = local_files_invoke;
+    handlers().push_back(std::move(files));
+
+    Handler context;
+    context.descriptor.id = kProjectContext;
+    context.descriptor.name = "Project context";
+    context.descriptor.description = "Assemble bounded source and documentation context from an authorised project.";
+    context.available = [] { return true; };
+    context.invoke = project_context_invoke;
+    handlers().push_back(std::move(context));
+
+    Handler git;
+    git.descriptor.id = kGitWorkspace;
+    git.descriptor.name = "Git workspace";
+    git.descriptor.description = "Inspect an authorised local Git repository without modifying it.";
+    git.available = [] { return true; };
+    git.invoke = git_workspace_invoke;
+    handlers().push_back(std::move(git));
+
+    Handler evidence;
+    evidence.descriptor.id = kBuildEvidence;
+    evidence.descriptor.name = "Build evidence";
+    evidence.descriptor.description = "Inspect existing build and test evidence without running builds or tests.";
+    evidence.available = [] { return true; };
+    evidence.invoke = build_evidence_invoke;
+    handlers().push_back(std::move(evidence));
+}
+
+Handler* find_handler(const std::string& id) {
+    ensure_builtins();
+    for (auto& handler : handlers()) {
+        if (handler.descriptor.id == id) return &handler;
+    }
+    return nullptr;
+}
+
+ExtensionRecord materialize(const Handler& handler, const std::map<std::string, bool>& enabled) {
+    ExtensionRecord record = handler.descriptor;
+    record.available = handler.available ? handler.available() : false;
+    const auto it = enabled.find(record.id);
+    record.enabled = it == enabled.end() ? default_enabled()[record.id] : it->second;
+    if (record.id == kOnlineResearch && !record.available) record.availability = "unregistered";
+    else record.availability = record.available ? "available" : "held";
+    return record;
+}
+
+const char* arg_value(int argc, char** argv, const char* name) {
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::string(argv[i]) == name) return argv[i + 1];
+    }
+    return nullptr;
+}
+
+void print_help() {
+    std::cout
+        << "nanshe_extension_adapter — nanshe.extensions/1 Core-facing bridge\n"
+        << "This wraps the M01 registry. It is not a second framework.\n"
+        << "No inference model is loaded. Production PDF intake remains HELD.\n\n"
+        << "Usage:\n"
+        << "  nanshe_extension_adapter help\n"
+        << "  nanshe_extension_adapter list --state <dir>\n"
+        << "  nanshe_extension_adapter inspect --state <dir> --id <id>\n"
+        << "  nanshe_extension_adapter enable --state <dir> --id <id>\n"
+        << "  nanshe_extension_adapter disable --state <dir> --id <id>\n"
+        << "  nanshe_extension_adapter invoke --state <dir> --id <id> --op <op> [--workspace <dir>] [--root <dir>] [--path <path>] [--text <text>] [--query <text>] [--rev <rev>] [--start <n>] [--end <n>]\n"
+        << "  nanshe_extension_adapter status --state <dir>\n"
+        << "  nanshe_extension_adapter demo --state <dir> --workspace <dir>\n"
+        << "  nanshe_extension_adapter files-demo --state <dir> --workspace <dir>\n"
+        << "  nanshe_extension_adapter context-demo --state <dir> --workspace <dir>\n"
+        << "  nanshe_extension_adapter git-demo --state <dir> --workspace <dir>\n"
+        << "  nanshe_extension_adapter evidence-demo --state <dir> --workspace <dir>\n";
+}
+
+int cmd_demo(const std::string& state, const std::string& workspace) {
+    std::cout << "DEMO begin Core-facing adapter workflow\n";
+    const auto listed = list_extensions(state);
+    std::cout << "LIST count=" << listed.size() << "\n";
+    for (const auto& item : listed) {
+        std::cout << "EXT id=" << item.id
+                  << " available=" << (item.available ? "yes" : "no")
+                  << " enabled=" << (item.enabled ? "yes" : "no")
+                  << " availability=" << item.availability << "\n";
+    }
+    ExtensionRequest add;
+    add.id = kLocalNotes;
+    add.op = "add";
+    add.state_dir = state;
+    add.args["workspace"] = workspace;
+    add.args["text"] = "Willow research note";
+    auto added = invoke_extension(add);
+    std::cout << render_response(added);
+    if (!added.ok) return 1;
+
+    auto disabled = set_extension_enabled(state, kLocalNotes, false);
+    std::cout << render_response(disabled);
+    if (!disabled.ok) return 1;
+    ExtensionRequest list;
+    list.id = kLocalNotes;
+    list.op = "list";
+    list.state_dir = state;
+    list.args["workspace"] = workspace;
+    auto refused = invoke_extension(list);
+    std::cout << render_response(refused);
+    if (refused.ok || refused.status != "refused") return 1;
+
+    auto enabled = set_extension_enabled(state, kLocalNotes, true);
+    std::cout << render_response(enabled);
+    if (!enabled.ok) return 1;
+    auto again = invoke_extension(list);
+    std::cout << render_response(again);
+    if (!again.ok) return 1;
+    std::cout << status_text(state);
+    std::cout << "DEMO complete Core-facing local_notes invoke, refuse and re-enable\n";
+    std::cout << "BOUNDARY inference model not loaded\n";
+    return 0;
+}
+
+int cmd_files_demo(const std::string& state, const std::string& workspace) {
+    std::cout << "DEMO begin Core-facing local_files workflow\n";
+    const fs::path root = workspace;
+    std::error_code ec;
+    fs::create_directories(root / "src", ec);
+    fs::create_directories(root / "docs", ec);
+    if (!write_text(root / "src" / "widget.cpp",
+                    "// WillowInspect is the authorised demo symbol.\n"
+                    "int WillowInspect() { return 1; }\n") ||
+        !write_text(root / "src" / "util.cpp",
+                    "int WillowInspect();\n"
+                    "int UseWidget() { return WillowInspect(); }\n") ||
+        !write_text(root / "docs" / "README.md",
+                    "WillowInspect is documented here for the local_files demo.\n")) {
+        std::cout << "ERROR demo workspace unwritable\n";
+        return 1;
+    }
+    const auto listed_ext = list_extensions(state);
+    std::cout << "LIST count=" << listed_ext.size() << "\n";
+    for (const auto& item : listed_ext) {
+        std::cout << "EXT id=" << item.id
+                  << " available=" << (item.available ? "yes" : "no")
+                  << " enabled=" << (item.enabled ? "yes" : "no")
+                  << " availability=" << item.availability << "\n";
+    }
+
+    ExtensionRequest list;
+    list.id = kLocalFiles;
+    list.op = "list";
+    list.state_dir = state;
+    list.args["root"] = workspace;
+    auto listed = invoke_extension(list);
+    std::cout << render_response(listed);
+    if (!listed.ok || listed.payload.find("src/widget.cpp") == std::string::npos) return 1;
+
+    ExtensionRequest read;
+    read.id = kLocalFiles;
+    read.op = "read";
+    read.state_dir = state;
+    read.args["root"] = workspace;
+    read.args["path"] = "src/widget.cpp";
+    auto opened = invoke_extension(read);
+    std::cout << render_response(opened);
+    if (!opened.ok || opened.payload.find("WillowInspect") == std::string::npos) return 1;
+
+    ExtensionRequest search;
+    search.id = kLocalFiles;
+    search.op = "search";
+    search.state_dir = state;
+    search.args["root"] = workspace;
+    search.args["query"] = "WillowInspect";
+    auto found = invoke_extension(search);
+    std::cout << render_response(found);
+    if (!found.ok || found.payload.find("src/widget.cpp") == std::string::npos ||
+        found.payload.find("src/util.cpp") == std::string::npos ||
+        found.payload.find("line=") == std::string::npos) {
+        return 1;
+    }
+
+    ExtensionRequest escape;
+    escape.id = kLocalFiles;
+    escape.op = "read";
+    escape.state_dir = state;
+    escape.args["root"] = workspace;
+    escape.args["path"] = "../outside.txt";
+    auto rejected = invoke_extension(escape);
+    std::cout << render_response(rejected);
+    if (rejected.ok || rejected.detail.find("outside") == std::string::npos) return 1;
+
+    auto disabled = set_extension_enabled(state, kLocalFiles, false);
+    std::cout << render_response(disabled);
+    if (!disabled.ok) return 1;
+    auto refused = invoke_extension(list);
+    std::cout << render_response(refused);
+    if (refused.ok || refused.status != "refused") return 1;
+
+    auto enabled = set_extension_enabled(state, kLocalFiles, true);
+    std::cout << render_response(enabled);
+    if (!enabled.ok) return 1;
+    auto again = invoke_extension(list);
+    std::cout << render_response(again);
+    if (!again.ok) return 1;
+    std::cout << status_text(state);
+    std::cout << "DEMO complete Core-facing local_files list, read, search, refuse and re-enable\n";
+    std::cout << "BOUNDARY inference model not loaded\n";
+    return 0;
+}
+
+int cmd_context_demo(const std::string& state, const std::string& workspace) {
+    std::cout << "DEMO begin Core-facing project_context workflow\n";
+    const fs::path root = workspace;
+    std::error_code ec;
+    fs::create_directories(root / "src", ec);
+    fs::create_directories(root / "docs", ec);
+    if (!write_text(root / "CMakeLists.txt", "project(WillowFixture)\nadd_library(widget src/widget.cpp src/util.cpp)\n") ||
+        !write_text(root / "README.md", "WillowInspect is the fixture symbol used by project_context.\n") ||
+        !write_text(root / "src" / "widget.cpp",
+                    "// WillowInspect is the authorised demo symbol.\n"
+                    "int WillowInspect() { return 1; }\n") ||
+        !write_text(root / "src" / "widget.h", "int WillowInspect();\n") ||
+        !write_text(root / "src" / "util.cpp",
+                    "int WillowInspect();\n"
+                    "int UseWidget() { return WillowInspect(); }\n") ||
+        !write_text(root / "docs" / "README.md",
+                    "WillowInspect is documented here for the project_context demo.\n")) {
+        std::cout << "ERROR demo workspace unwritable\n";
+        return 1;
+    }
+    for (int i = 0; i < 6; ++i) {
+        if (!write_text(root / "src" / ("extra" + std::to_string(i) + ".cpp"),
+                        "int WillowInspect();\n// extra WillowInspect reference\n")) {
+            std::cout << "ERROR demo workspace unwritable\n";
+            return 1;
+        }
+    }
+
+    ExtensionRequest overview;
+    overview.id = kProjectContext;
+    overview.op = "overview";
+    overview.state_dir = state;
+    overview.args["root"] = workspace;
+    auto viewed = invoke_extension(overview);
+    std::cout << render_response(viewed);
+    if (!viewed.ok || viewed.payload.find("MANIFEST path=CMakeLists.txt") == std::string::npos ||
+        viewed.payload.find("DIR path=src") == std::string::npos) {
+        return 1;
+    }
+
+    ExtensionRequest lookup;
+    lookup.id = kProjectContext;
+    lookup.op = "lookup";
+    lookup.state_dir = state;
+    lookup.args["root"] = workspace;
+    lookup.args["query"] = "WillowInspect";
+    auto found = invoke_extension(lookup);
+    std::cout << render_response(found);
+    if (!found.ok || found.payload.find("EXCERPT path=src/widget.cpp") == std::string::npos ||
+        found.payload.find("EXCERPT path=") == std::string::npos ||
+        found.payload.find("LINE ") == std::string::npos ||
+        found.payload.find("TRUNCATED yes") == std::string::npos) {
+        return 1;
+    }
+
+    ExtensionRequest missing;
+    missing.id = kProjectContext;
+    missing.op = "lookup";
+    missing.state_dir = state;
+    missing.args["root"] = workspace;
+    missing.args["query"] = "NoSuchSymbolXYZ";
+    auto unknown = invoke_extension(missing);
+    std::cout << render_response(unknown);
+    if (unknown.ok || unknown.status != "held") return 1;
+
+    ExtensionRequest escape;
+    escape.id = kProjectContext;
+    escape.op = "overview";
+    escape.state_dir = state;
+    escape.args["root"] = workspace;
+    escape.args["path"] = "../outside";
+    auto rejected = invoke_extension(escape);
+    std::cout << render_response(rejected);
+    if (rejected.ok || rejected.detail.find("outside") == std::string::npos) return 1;
+
+    auto disabled = set_extension_enabled(state, kProjectContext, false);
+    std::cout << render_response(disabled);
+    if (!disabled.ok) return 1;
+    auto refused = invoke_extension(overview);
+    std::cout << render_response(refused);
+    if (refused.ok || refused.status != "refused") return 1;
+
+    auto enabled = set_extension_enabled(state, kProjectContext, true);
+    std::cout << render_response(enabled);
+    if (!enabled.ok) return 1;
+    auto again = invoke_extension(overview);
+    std::cout << render_response(again);
+    if (!again.ok) return 1;
+    std::cout << status_text(state);
+    std::cout << "DEMO complete Core-facing project_context overview, lookup, truncation, refuse and re-enable\n";
+    std::cout << "BOUNDARY inference model not loaded\n";
+    return 0;
+}
+
+#ifdef _WIN32
+bool run_git_setup(const fs::path& root, const std::vector<std::string>& args) {
+    const auto git = find_git_exe();
+    if (git.empty()) return false;
+    std::wstring cmd = quote_win_arg(git);
+    cmd += L" -C " + quote_win_arg(root.wstring());
+    for (const auto& arg : args) {
+        cmd.push_back(L' ');
+        cmd += quote_win_arg(utf8_to_wide(arg));
+    }
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> mutable_cmd(cmd.begin(), cmd.end());
+    mutable_cmd.push_back(L'\0');
+    if (!CreateProcessW(git.c_str(), mutable_cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                        root.wstring().c_str(), &si, &pi)) {
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, 15000);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code == 0;
+}
+#endif
+
+int cmd_git_demo(const std::string& state, const std::string& workspace) {
+    std::cout << "DEMO begin Core-facing git_workspace workflow\n";
+#ifndef _WIN32
+    (void)state;
+    (void)workspace;
+    std::cout << "ERROR git demo unavailable\n";
+    return 1;
+#else
+    const fs::path root = workspace;
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+    if (!write_text(root / "README.md", "Willow Git fixture\n") ||
+        !run_git_setup(root, {"init", "-b", "main"}) ||
+        !run_git_setup(root, {"config", "user.name", "Nanshe Fixture"}) ||
+        !run_git_setup(root, {"config", "user.email", "nanshe-fixture@local"}) ||
+        !run_git_setup(root, {"add", "README.md"}) ||
+        !run_git_setup(root, {"commit", "-m", "initial fixture commit"}) ||
+        !write_text(root / "src.cpp", "int WillowInspect() { return 1; }\n") ||
+        !run_git_setup(root, {"add", "src.cpp"}) ||
+        !run_git_setup(root, {"commit", "-m", "add WillowInspect source"})) {
+        std::cout << "ERROR demo repository unwritable\n";
+        return 1;
+    }
+    for (int i = 0; i < 10; ++i) {
+        if (!write_text(root / ("extra" + std::to_string(i) + ".txt"), "commit " + std::to_string(i) + "\n") ||
+            !run_git_setup(root, {"add", "extra" + std::to_string(i) + ".txt"}) ||
+            !run_git_setup(root, {"commit", "-m", "extra commit " + std::to_string(i)})) {
+            std::cout << "ERROR demo repository unwritable\n";
+            return 1;
+        }
+    }
+
+    ExtensionRequest status;
+    status.id = kGitWorkspace;
+    status.op = "status";
+    status.state_dir = state;
+    status.args["root"] = workspace;
+    auto identified = invoke_extension(status);
+    std::cout << render_response(identified);
+    if (!identified.ok || identified.payload.find("BRANCH name=main") == std::string::npos ||
+        identified.payload.find("HEAD id=") == std::string::npos ||
+        identified.payload.find("CLEAN yes") == std::string::npos) {
+        return 1;
+    }
+
+    ExtensionRequest log;
+    log.id = kGitWorkspace;
+    log.op = "log";
+    log.state_dir = state;
+    log.args["root"] = workspace;
+    auto history = invoke_extension(log);
+    std::cout << render_response(history);
+    if (!history.ok || history.payload.find("COMMIT ") == std::string::npos ||
+        history.payload.find("TRUNCATED yes") == std::string::npos) {
+        return 1;
+    }
+
+    ExtensionRequest show;
+    show.id = kGitWorkspace;
+    show.op = "show";
+    show.state_dir = state;
+    show.args["root"] = workspace;
+    show.args["rev"] = "HEAD";
+    auto inspected = invoke_extension(show);
+    std::cout << render_response(inspected);
+    if (!inspected.ok || inspected.payload.find("FILE ") == std::string::npos ||
+        inspected.payload.find("DIFF ") == std::string::npos) {
+        return 1;
+    }
+
+    if (!write_text(root / "src.cpp", "int WillowInspect() { return 2; }\n") ||
+        !write_text(root / "staged.txt", "staged change\n") ||
+        !run_git_setup(root, {"add", "staged.txt"}) ||
+        !write_text(root / "untracked.txt", "untracked change\n")) {
+        std::cout << "ERROR demo working tree unwritable\n";
+        return 1;
+    }
+
+    const auto index_path = root / ".git" / "index";
+    const auto index_size_before = fs::file_size(index_path, ec);
+    const auto index_time_before = fs::last_write_time(index_path, ec);
+    std::string head_before;
+    bool truncated = false;
+    std::string error;
+    git_text(root, {"rev-parse", "HEAD"}, head_before, error, truncated);
+    std::string porcelain_before;
+    git_text(root, {"status", "--porcelain=v1"}, porcelain_before, error, truncated);
+
+    ExtensionRequest changes;
+    changes.id = kGitWorkspace;
+    changes.op = "changes";
+    changes.state_dir = state;
+    changes.args["root"] = workspace;
+    auto dirty = invoke_extension(changes);
+    std::cout << render_response(dirty);
+    if (!dirty.ok || dirty.payload.find("STAGED ") == std::string::npos ||
+        dirty.payload.find("UNSTAGED ") == std::string::npos ||
+        dirty.payload.find("UNTRACKED path=untracked.txt") == std::string::npos ||
+        dirty.payload.find("CLEAN no") == std::string::npos) {
+        return 1;
+    }
+
+    ExtensionRequest diff;
+    diff.id = kGitWorkspace;
+    diff.op = "diff";
+    diff.state_dir = state;
+    diff.args["root"] = workspace;
+    diff.args["rev"] = "WORKTREE";
+    auto excerpt = invoke_extension(diff);
+    std::cout << render_response(excerpt);
+    if (!excerpt.ok || excerpt.payload.find("DIFF ") == std::string::npos) return 1;
+
+    ExtensionRequest bad;
+    bad.id = kGitWorkspace;
+    bad.op = "show";
+    bad.state_dir = state;
+    bad.args["root"] = workspace;
+    bad.args["rev"] = "not-a-revision";
+    auto invalid = invoke_extension(bad);
+    std::cout << render_response(invalid);
+    if (invalid.ok || invalid.detail.find("invalid revision") == std::string::npos) return 1;
+
+    ExtensionRequest escape;
+    escape.id = kGitWorkspace;
+    escape.op = "status";
+    escape.state_dir = state;
+    escape.args["root"] = workspace;
+    escape.args["path"] = "../outside";
+    auto rejected = invoke_extension(escape);
+    std::cout << render_response(rejected);
+    if (rejected.ok || rejected.detail.find("outside") == std::string::npos) return 1;
+
+    const fs::path nongit = fs::path(workspace).parent_path() / "nongit";
+    fs::create_directories(nongit, ec);
+    ExtensionRequest plain;
+    plain.id = kGitWorkspace;
+    plain.op = "status";
+    plain.state_dir = state;
+    plain.args["root"] = nongit.string();
+    auto missing = invoke_extension(plain);
+    std::cout << render_response(missing);
+    if (missing.ok || missing.payload.find("STATE kind=non-git") == std::string::npos) return 1;
+
+    std::string head_after;
+    git_text(root, {"rev-parse", "HEAD"}, head_after, error, truncated);
+    std::string porcelain_after;
+    git_text(root, {"status", "--porcelain=v1"}, porcelain_after, error, truncated);
+    const auto index_size_after = fs::file_size(index_path, ec);
+    const auto index_time_after = fs::last_write_time(index_path, ec);
+    const bool mutated = trim_copy(head_before) != trim_copy(head_after) || porcelain_before != porcelain_after ||
+                         index_size_before != index_size_after || index_time_before != index_time_after;
+    std::cout << "MUTATION " << (mutated ? "yes" : "no") << "\n";
+    if (mutated) return 1;
+
+    if (!run_git_setup(root, {"checkout", "--detach", "HEAD"})) {
+        std::cout << "ERROR demo detach failed\n";
+        return 1;
+    }
+    auto detached = invoke_extension(status);
+    std::cout << render_response(detached);
+    if (!detached.ok || detached.payload.find("DETACHED yes") == std::string::npos) return 1;
+    if (!run_git_setup(root, {"checkout", "main"})) {
+        std::cout << "ERROR demo reattach failed\n";
+        return 1;
+    }
+
+    auto disabled = set_extension_enabled(state, kGitWorkspace, false);
+    std::cout << render_response(disabled);
+    if (!disabled.ok) return 1;
+    auto refused = invoke_extension(status);
+    std::cout << render_response(refused);
+    if (refused.ok || refused.status != "refused") return 1;
+    auto enabled = set_extension_enabled(state, kGitWorkspace, true);
+    std::cout << render_response(enabled);
+    if (!enabled.ok) return 1;
+    auto again = invoke_extension(status);
+    std::cout << render_response(again);
+    if (!again.ok) return 1;
+
+    std::cout << status_text(state);
+    std::cout << "DEMO complete Core-facing git_workspace identify, history, changes, refuse and re-enable\n";
+    std::cout << "BOUNDARY inference model not loaded\n";
+    return 0;
+#endif
+}
+
+int cmd_evidence_demo(const std::string& state, const std::string& workspace) {
+    std::cout << "DEMO begin Core-facing build_evidence workflow\n";
+    const fs::path root = workspace;
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "Testing" / "20261226-1200", ec);
+    fs::create_directories(root / "Testing" / "partial", ec);
+    fs::create_directories(root / "logs", ec);
+    const std::string pass_xml =
+        "<?xml version=\"1.0\"?>\n<Site>\n<Testing>\n"
+        "<Test Status=\"passed\"><Name>willow.pass</Name><Results><Measurement><Value>ok</Value>"
+        "</Measurement></Results></Test>\n"
+        "<Test Status=\"notrun\"><Name>willow.skip</Name><Results></Results></Test>\n"
+        "</Testing>\n</Site>\n";
+    const std::string fail_xml =
+        "<?xml version=\"1.0\"?>\n<testsuite tests=\"2\" failures=\"1\" skipped=\"0\">\n"
+        "<testcase name=\"willow.ok\" classname=\"willow\"/>\n"
+        "<testcase name=\"willow.fail\" classname=\"willow\">"
+        "<failure message=\"expected 2\">WillowInspect returned 1</failure></testcase>\n"
+        "</testsuite>\n";
+    const std::string incomplete = "<?xml version=\"1.0\"?>\n<Site>\n<Testing>\n"
+                                   "<Test Status=\"passed\"><Name>willow.partial</Name>\n";
+    const std::string malformed =
+        "<?xml version=\"1.0\"?>\n<!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]>\n"
+        "<testsuite><testcase name=\"bad\"/></testsuite>\n";
+    std::string oversized(300000, 'x');
+    oversized += "\nwidget.cpp(12): error C2065: undeclared identifier\n";
+    if (        !write_text(root / "Testing" / "20261226-1200" / "Test.xml", pass_xml) ||
+        !write_text(root / "fail.junit.xml", fail_xml) ||
+        !write_text(root / "Testing" / "partial" / "Test.xml", incomplete) ||
+        !write_text(root / "malformed.junit.xml", malformed) ||
+        !write_text(root / "logs" / "build.log",
+                    "CMake configure\nwidget.cpp(12): error C2065: undeclared identifier\n"
+                    "util.cpp:8:3: warning: unused variable\n") ||
+        !write_text(root / "logs" / "partial-build.log", "compiling widget.cpp\nno errors yet\n") ||
+        !write_text(root / "logs" / "huge-build.log", oversized)) {
+        std::cout << "ERROR demo evidence unwritable\n";
+        return 1;
+    }
+    const auto marker = root / "fail.junit.xml";
+    const auto size_before = fs::file_size(marker, ec);
+    const auto time_before = fs::last_write_time(marker, ec);
+
+    ExtensionRequest discover;
+    discover.id = kBuildEvidence;
+    discover.op = "discover";
+    discover.state_dir = state;
+    discover.args["root"] = workspace;
+    auto found = invoke_extension(discover);
+    std::cout << render_response(found);
+    if (!found.ok || found.payload.find("EVIDENCE ") == std::string::npos ||
+        found.payload.find("fail.junit.xml") == std::string::npos) {
+        return 1;
+    }
+
+    ExtensionRequest summary;
+    summary.id = kBuildEvidence;
+    summary.op = "summary";
+    summary.state_dir = state;
+    summary.args["root"] = workspace;
+    auto counted = invoke_extension(summary);
+    std::cout << render_response(counted);
+    if (!counted.ok || counted.payload.find("COUNTS passed=") == std::string::npos ||
+        counted.payload.find("failed=") == std::string::npos ||
+        counted.payload.find("SKIP name=willow.skip") == std::string::npos ||
+        counted.payload.find("state=malformed") == std::string::npos ||
+        counted.payload.find("state=partial") == std::string::npos) {
+        return 1;
+    }
+
+    ExtensionRequest failures;
+    failures.id = kBuildEvidence;
+    failures.op = "failures";
+    failures.state_dir = state;
+    failures.args["root"] = workspace;
+    auto failed = invoke_extension(failures);
+    std::cout << render_response(failed);
+    if (!failed.ok || failed.payload.find("FAIL name=willow.fail") == std::string::npos ||
+        failed.payload.find("expected 2") == std::string::npos) {
+        return 1;
+    }
+
+    ExtensionRequest diagnostics;
+    diagnostics.id = kBuildEvidence;
+    diagnostics.op = "diagnostics";
+    diagnostics.state_dir = state;
+    diagnostics.args["root"] = workspace;
+    auto diags = invoke_extension(diagnostics);
+    std::cout << render_response(diags);
+    if (!diags.ok || diags.payload.find("DIAG kind=error") == std::string::npos ||
+        diags.payload.find("file=widget.cpp") == std::string::npos ||
+        diags.payload.find("line=12") == std::string::npos ||
+        diags.payload.find("BUILD observed=failed") == std::string::npos ||
+        diags.payload.find("TRUNCATED yes") == std::string::npos) {
+        return 1;
+    }
+
+    ExtensionRequest partial;
+    partial.id = kBuildEvidence;
+    partial.op = "diagnostics";
+    partial.state_dir = state;
+    partial.args["root"] = workspace;
+    partial.args["path"] = "logs/partial-build.log";
+    auto incomplete_log = invoke_extension(partial);
+    std::cout << render_response(incomplete_log);
+    if (!incomplete_log.ok || incomplete_log.payload.find("BUILD observed=unknown") == std::string::npos) {
+        return 1;
+    }
+
+    ExtensionRequest bad;
+    bad.id = kBuildEvidence;
+    bad.op = "summary";
+    bad.state_dir = state;
+    bad.args["root"] = workspace;
+    bad.args["path"] = "malformed.junit.xml";
+    auto rejected_xml = invoke_extension(bad);
+    std::cout << render_response(rejected_xml);
+    if (rejected_xml.ok || rejected_xml.detail.find("malformed") == std::string::npos) return 1;
+
+    ExtensionRequest escape;
+    escape.id = kBuildEvidence;
+    escape.op = "discover";
+    escape.state_dir = state;
+    escape.args["root"] = workspace;
+    escape.args["path"] = "../outside";
+    auto rejected = invoke_extension(escape);
+    std::cout << render_response(rejected);
+    if (rejected.ok || rejected.detail.find("outside") == std::string::npos) return 1;
+
+    auto disabled = set_extension_enabled(state, kBuildEvidence, false);
+    std::cout << render_response(disabled);
+    if (!disabled.ok) return 1;
+    auto refused = invoke_extension(discover);
+    std::cout << render_response(refused);
+    if (refused.ok || refused.status != "refused") return 1;
+    auto enabled = set_extension_enabled(state, kBuildEvidence, true);
+    std::cout << render_response(enabled);
+    if (!enabled.ok) return 1;
+    auto again = invoke_extension(discover);
+    std::cout << render_response(again);
+    if (!again.ok) return 1;
+
+    const auto size_after = fs::file_size(marker, ec);
+    const auto time_after = fs::last_write_time(marker, ec);
+    const bool mutated = size_before != size_after || time_before != time_after;
+    std::cout << "MUTATION " << (mutated ? "yes" : "no") << "\n";
+    if (mutated) return 1;
+    std::cout << status_text(state);
+    std::cout << "DEMO complete Core-facing build_evidence discover, summary, failures, diagnostics and refuse\n";
+    std::cout << "BOUNDARY inference model not loaded\n";
+    return 0;
+}
+
+} // namespace
+
+bool register_extension(const ExtensionRecord& descriptor, AvailabilityFn available, InvokeFn invoke) {
+    if (descriptor.id.empty() || !invoke) return false;
+    ensure_builtins();
+    if (descriptor.id == kPdfWorkspace || descriptor.id == kLocalNotes || descriptor.id == kLocalFiles ||
+        descriptor.id == kProjectContext || descriptor.id == kGitWorkspace ||
+        descriptor.id == kBuildEvidence) {
+        return false;
+    }
+    for (auto& handler : handlers()) {
+        if (handler.descriptor.id == descriptor.id) {
+            handler.descriptor = descriptor;
+            handler.available = std::move(available);
+            handler.invoke = std::move(invoke);
+            return true;
+        }
+    }
+    handlers().push_back({descriptor, std::move(available), std::move(invoke)});
+    return true;
+}
+
+std::vector<ExtensionRecord> list_extensions(const std::string& state_dir) {
+    ensure_builtins();
+    std::map<std::string, bool> enabled;
+    load_enabled(state_dir, enabled);
+    std::vector<ExtensionRecord> out;
+    for (const auto& handler : handlers()) out.push_back(materialize(handler, enabled));
+    if (!find_handler(kOnlineResearch)) {
+        ExtensionRecord reserved;
+        reserved.id = kOnlineResearch;
+        reserved.name = "Online research";
+        reserved.description = "Reserved Claudia registration slot for automatic search, read and cited answer.";
+        reserved.available = false;
+        reserved.enabled = enabled[kOnlineResearch];
+        reserved.availability = "unregistered";
+        out.push_back(reserved);
+    }
+    return out;
+}
+
+bool inspect_extension(const std::string& state_dir, const std::string& id, ExtensionRecord& out) {
+    for (const auto& item : list_extensions(state_dir)) {
+        if (item.id == id) {
+            out = item;
+            return true;
+        }
+    }
+    return false;
+}
+
+ExtensionResponse set_extension_enabled(const std::string& state_dir, const std::string& id, bool enabled) {
+    ExtensionResponse response;
+    response.id = id;
+    ExtensionRecord info;
+    if (!inspect_extension(state_dir, id, info)) {
+        response.status = "error";
+        response.detail = "unknown extension";
+        return response;
+    }
+    std::map<std::string, bool> flags;
+    if (!load_enabled(state_dir, flags)) {
+        response.status = "error";
+        response.detail = "extension state unreadable";
+        return response;
+    }
+    flags[id] = enabled;
+    if (!persist_enabled(state_dir, flags)) {
+        response.status = "error";
+        response.detail = "extension state persist failed";
+        return response;
+    }
+    response.ok = true;
+    response.status = "ok";
+    response.detail = enabled ? "enabled" : "disabled";
+    response.exit_code = 0;
+    return response;
+}
+
+ExtensionResponse invoke_extension(const ExtensionRequest& request) {
+    ExtensionResponse response;
+    response.id = request.id;
+    if (request.contract != kContract) {
+        response.status = "error";
+        response.detail = "unsupported contract";
+        return response;
+    }
+    ExtensionRecord info;
+    if (!inspect_extension(request.state_dir, request.id, info)) {
+        response.status = "error";
+        response.detail = "unknown extension";
+        return response;
+    }
+    if (!info.enabled) {
+        response.status = "refused";
+        response.detail = "extension disabled";
+        response.exit_code = 2;
+        return response;
+    }
+    if (!info.available) {
+        response.status = "held";
+        response.detail = info.availability == "unregistered" ? "extension unregistered" : "extension unavailable";
+        response.exit_code = 2;
+        return response;
+    }
+    Handler* handler = find_handler(request.id);
+    if (!handler || !handler->invoke) {
+        response.status = "held";
+        response.detail = "extension unregistered";
+        response.exit_code = 2;
+        return response;
+    }
+    return handler->invoke(request);
+}
+
+std::string status_text(const std::string& state_dir) {
+    std::ostringstream out;
+    out << kContract << "\n";
+    for (const auto& item : list_extensions(state_dir)) {
+        out << "id=" << item.id
+            << " available=" << (item.available ? "yes" : "no")
+            << " enabled=" << (item.enabled ? "yes" : "no")
+            << " availability=" << item.availability << "\n";
+    }
+    return out.str();
+}
+
+std::string render_response(const ExtensionResponse& response) {
+    std::ostringstream out;
+    out << response.contract << "\n"
+        << "ok=" << (response.ok ? "yes" : "no") << "\n"
+        << "status=" << response.status << "\n"
+        << "id=" << response.id << "\n"
+        << "detail=" << response.detail << "\n"
+        << "exit_code=" << response.exit_code << "\n";
+    if (!response.payload.empty()) out << "payload:\n" << response.payload;
+    return out.str();
+}
+
+int run_extension_adapter(int argc, char** argv) {
+    if (argc < 2) {
+        print_help();
+        return 1;
+    }
+    const std::string cmd = argv[1];
+    if (cmd == "help" || cmd == "--help") {
+        print_help();
+        return 0;
+    }
+    const char* state = arg_value(argc, argv, "--state");
+    if (cmd == "demo") {
+        const char* workspace = arg_value(argc, argv, "--workspace");
+        if (!state || !workspace) {
+            print_help();
+            return 1;
+        }
+        return cmd_demo(state, workspace);
+    }
+    if (cmd == "files-demo") {
+        const char* workspace = arg_value(argc, argv, "--workspace");
+        if (!state || !workspace) {
+            print_help();
+            return 1;
+        }
+        return cmd_files_demo(state, workspace);
+    }
+    if (cmd == "context-demo") {
+        const char* workspace = arg_value(argc, argv, "--workspace");
+        if (!state || !workspace) {
+            print_help();
+            return 1;
+        }
+        return cmd_context_demo(state, workspace);
+    }
+    if (cmd == "git-demo") {
+        const char* workspace = arg_value(argc, argv, "--workspace");
+        if (!state || !workspace) {
+            print_help();
+            return 1;
+        }
+        return cmd_git_demo(state, workspace);
+    }
+    if (cmd == "evidence-demo") {
+        const char* workspace = arg_value(argc, argv, "--workspace");
+        if (!state || !workspace) {
+            print_help();
+            return 1;
+        }
+        return cmd_evidence_demo(state, workspace);
+    }
+    if (!state) {
+        print_help();
+        return 1;
+    }
+    if (cmd == "list") {
+        const auto listed = list_extensions(state);
+        std::cout << "LIST count=" << listed.size() << "\n";
+        for (const auto& item : listed) {
+            std::cout << "EXT id=" << item.id
+                      << " available=" << (item.available ? "yes" : "no")
+                      << " enabled=" << (item.enabled ? "yes" : "no")
+                      << " availability=" << item.availability << "\n";
+        }
+        return 0;
+    }
+    if (cmd == "status") {
+        const std::string text = status_text(state);
+        std::cout << text;
+        write_text(fs::path(state) / "extensions.status", text);
+        return 0;
+    }
+    const char* id = arg_value(argc, argv, "--id");
+    if (!id) {
+        print_help();
+        return 1;
+    }
+    if (cmd == "inspect") {
+        ExtensionRecord info;
+        if (!inspect_extension(state, id, info)) {
+            std::cout << render_response(ExtensionResponse{kContract, false, "error", id, "unknown extension", {}, 1});
+            return 1;
+        }
+        std::cout << "EXT id=" << info.id
+                  << " available=" << (info.available ? "yes" : "no")
+                  << " enabled=" << (info.enabled ? "yes" : "no")
+                  << " availability=" << info.availability << "\n";
+        return 0;
+    }
+    if (cmd == "enable") {
+        const auto result = set_extension_enabled(state, id, true);
+        std::cout << render_response(result);
+        return result.exit_code;
+    }
+    if (cmd == "disable") {
+        const auto result = set_extension_enabled(state, id, false);
+        std::cout << render_response(result);
+        return result.exit_code;
+    }
+    if (cmd == "invoke") {
+        ExtensionRequest request;
+        request.id = id;
+        request.state_dir = state;
+        const char* op = arg_value(argc, argv, "--op");
+        if (op) request.op = op;
+        const char* workspace = arg_value(argc, argv, "--workspace");
+        const char* root = arg_value(argc, argv, "--root");
+        const char* path = arg_value(argc, argv, "--path");
+        const char* text = arg_value(argc, argv, "--text");
+        const char* query = arg_value(argc, argv, "--query");
+        const char* rev = arg_value(argc, argv, "--rev");
+        const char* start = arg_value(argc, argv, "--start");
+        const char* end = arg_value(argc, argv, "--end");
+        if (workspace) request.args["workspace"] = workspace;
+        if (root) request.args["root"] = root;
+        if (path) request.args["path"] = path;
+        if (text) request.args["text"] = text;
+        if (query) request.args["query"] = query;
+        if (rev) request.args["rev"] = rev;
+        if (start) request.args["start"] = start;
+        if (end) request.args["end"] = end;
+        const auto result = invoke_extension(request);
+        std::cout << render_response(result);
+        return result.exit_code;
+    }
+    print_help();
+    return 1;
+}
+
+} // namespace nanshe::extensions

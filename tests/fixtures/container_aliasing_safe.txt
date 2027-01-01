@@ -1,0 +1,6 @@
+// Fixture: aliasing-free patterns the lint must NOT flag.
+const AttestedHop proto = o.hops[0];
+o.hops.assign(MaxAttestedHops + 1, proto);
+other.assign(nine.begin(), nine.begin() + 8);
+f.st.hops.assign(6, good_hop());
+a.observed.hops.push_back(a.observed.hops[0]);   // push_back self-reference is required to work

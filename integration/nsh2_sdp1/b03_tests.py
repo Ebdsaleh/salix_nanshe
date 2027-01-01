@@ -1,0 +1,506 @@
+"""Drive the shipped CMD text, Git snapshots, parser, CMake, CTest and archive reader.
+Only a private copy has instrumented platform/PE substitutes. Never native credit.
+"""
+
+import hashlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+import qualify_b03 as q
+from delivery_tests import repository
+
+sys.path.insert(0, str(q.ROOT / "scripts/windows"))
+from nanshe_evidence_tests import launch
+
+# Fixture-only Python process. The real driver has no bypass environment flag.
+BOOT = r"""
+import os,sys,subprocess,uuid,ctypes
+from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+import driver as q
+import gate_evidence as ev
+case=os.environ["SCENARIO"]
+root=Path(os.environ["SYNTHETIC"])
+print("SYNTHETIC Windows boundary. No native result.")
+def ids(folder):
+    return tuple(subprocess.check_output(["git","-C",folder,"log","-1","--format=%H %T"], text=True).split())
+q.NANSHE=ids(q.ROOT)
+q.VCCC=ids(root/"VirtualCompanyCommandCentre")
+if case=="missing-peer":
+    q.VCCC=("1"*40,q.VCCC[1])
+if case=="bad-tree":
+    q.NANSHE=(q.NANSHE[0],"2"*40)
+def lookup():
+    path=root/"Redirected Desktop 日本語"
+    if case=="no-desktop":
+        raise q.Missing("Desktop unavailable")
+    return path
+q.desktop=lookup
+def tools():
+    if case=="missing-tools":
+        raise q.Missing("developer tool unavailable: cl.exe")
+q.host=tools
+run=q.Gate.run
+def invoke(self, stage, *a, **kw):
+    if stage=="parser-self-tests" and case=="empty-parser":
+        return run(self,stage,sys.executable,"-c","pass")
+    if stage=="configure":
+        if case=="setup":
+            return run(self,stage,sys.executable,"-c","import sys;print('error C1083: TOKEN=hidden-marker');sys.exit(9)")
+        if case=="timeout":
+            return run(self,stage,sys.executable,"-c","import time;print('partial output',flush=True);time.sleep(20)",timeout=1)
+        if case=="interrupt":
+            self.begin(stage,"cmake");raise KeyboardInterrupt
+    if stage in ("panel","inspector"):
+        message=q.JOURNEY if stage=="panel" else q.INSPECTOR
+        if case=="lost-"+stage:
+            message="receipt incomplete"
+        if stage=="panel" and case=="dirty-post":
+            (a[1].parent/"v"/"unexpected").write_text("dirty")
+        if stage=="panel" and case=="mutate":
+            a[0].write_bytes(b"changed")
+        return run(self,stage,sys.executable,"-c","print("+repr(message)+")")
+    return run(self,stage,*a,**kw)
+q.Gate.run=invoke
+q.source.VCCC=q.VCCC
+def desktop_process(folder,env,out,err):
+    assert "VCCC_RUN_ID" not in env and Path(env["VCCC_ARCHIVE_DIR"]).name=="instance"
+    assert (folder.parents[1]/"scripts/windows/archive_logs.cmake").is_file()
+    if case=="gui-timeout":
+        raise subprocess.TimeoutExpired("gui",1800)
+    return subprocess.Popen([sys.executable,"-B",folder.parents[1]/"fake_gui.py",q.VCCC[0]],
+              cwd=folder,env=env,stdout=out,stderr=err)
+q.gui.spawn=desktop_process
+if case=="collision":
+    genuine=uuid.uuid4
+    choices=iter([uuid.UUID(int=0)])
+    uuid.uuid4=lambda: next(choices,genuine())
+if case in ("zip","checksum","unwritable","desktop-write"):
+    real=ev.write_new
+    errors=0
+    def damage(path,data,rollback):
+        global errors
+        if case=="unwritable" or (case=="desktop-write" and path.parent==root/"Redirected Desktop 日本語"):
+            raise PermissionError(13,"hidden-marker")
+        if errors==0 and ((case=="zip" and path.suffix==".zip") or (case=="checksum" and path.suffix==".sha256")):
+            errors+=1
+            data=b"tampered"
+        return real(path,data,rollback)
+    ev.write_new=damage
+sys.exit(q.main())
+"""
+
+GUI = r"""
+import hashlib,os,sys,zipfile
+from pathlib import Path
+case=os.environ["SCENARIO"]
+if case=="gui-exit":
+    log=Path.cwd().parents[1]/"build/logs/VCCC-20261225-140000-df058b"
+    log.mkdir(parents=True)
+    (log/"session-events.txt").write_bytes(b"partial GUI log\nTOKEN=hidden-marker\n")
+    sys.exit(6)
+pid=os.getpid()
+run="VCCC-20261225-140000-df058b"
+box=Path(os.environ["VCCC_ARCHIVE_DIR"])
+archive=box/("VCCC-EVIDENCE-"+run+".zip")
+with zipfile.ZipFile(archive,"x") as z:
+    z.writestr(run+"/manifest.txt",f"run_id={run}\noutcome=RUN_EXIT\nsource_head={sys.argv[1]}\n")
+    z.writestr(run+"/session-events.txt",f"session\npid={pid}\nruntime-shutdown-complete\n")
+    z.writestr(run+"/session-exit.txt",f"exit_code=0\npid={pid}\nrun_id={run}\n")
+digest=hashlib.sha256(archive.read_bytes()).hexdigest() if case!="gui-damaged" else "0"*64
+Path(str(archive)+".sha256").write_bytes((digest+"  "+archive.name+"\n").encode())
+if case=="gui-other":pid+=1
+if case=="gui-change":Path("nanshe-packet.exe").write_bytes(b"altered")
+data={"uncertain":"2 1 0 0 1","no-context":"2 0 0 0 0","invalid-counts":"2 1 0 0 0\n2 1 0 0 0"}.get(case,"2 1 0 0 0")
+Path(f"receipt-{pid}.txt").write_bytes((data+"\n").encode())
+"""
+# Independent test transcript generated by real CTest, including the faulted subprocess.
+CHILD = r"""
+import os,sys
+name=sys.argv[1]
+case=os.environ["SCENARIO"]
+if name=="vccc":
+    for part in ("receive","server end","receipt","retire and verify private snapshot"):
+        print("PASS VCCC uncertain at "+part+", no history promoted")
+    for i,outcome in enumerate("11154311331"):
+        route="chat" if i<5 or i==10 else "search-open-first" if i<7 else "page"
+        if case=="lost-terminal" and i==10:break
+        print("VCCC",route,"settled outcome="+outcome,"committed="+str(int(outcome=="1")))
+elif name=="golden":
+    print("PASS complete and cancelled wire vectors")
+elif name=="vectors":
+    print("PASS NSH2 framing, SDP1 mutations, caps, cancellation and refusal vectors")
+elif name=="stop" and case=="ctest":
+    print("WinWitness.cpp(302) rejected, last Win32 status 5")
+    print("TOKEN=hidden-marker")
+    sys.exit(7)
+else:
+    print("PASS controller",name)
+"""
+
+
+class Launcher(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory(prefix="B03 launch ")
+        cls.addClassCleanup(temp.cleanup)
+        cls.base = Path(temp.name)
+        cls.repo = cls.base / "Nanshe"
+        cls.desktop = cls.base / "Redirected Desktop 日本語"
+        cls.desktop.mkdir()
+        cls.peer = cls.base / "VirtualCompanyCommandCentre"
+        cls.img = cls.base / "img"
+        cls.img.mkdir()
+        cls.here = cls.repo / "integration/nsh2_sdp1"
+        cls.here.mkdir(parents=True)
+        for name in (
+            "nanshe.bat",
+            "scripts/windows/nanshe.bat",
+            "scripts/windows/nanshe_evidence_inputs.py",
+        ):
+            dest = cls.repo / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(q.ROOT / name, dest)
+        for name in (
+            "b03_sources",
+            "b03_desktop",
+            "gate_tests",
+            "gate_privacy",
+            "gate_diagnostics",
+            "gate_evidence",
+            "eridu",
+        ):
+            shutil.copyfile(q.HERE / (name + ".py"), cls.here / (name + ".py"))
+        shutil.copyfile(q.HERE / "qualify_b03.py", cls.here / "driver.py")
+        (cls.here / "qualify_b03.py").write_text(BOOT, encoding="utf-8")
+        p = cls.peer / "scripts/windows/b02"
+        (p / "b02").mkdir(parents=True)
+        checks = ""
+        for i in range(14):
+            data = f"pinned input {i}\n".encode()
+            (cls.img / str(i)).write_bytes(data)
+            checks += f'vccc_check_imgui("{i}" "{q.source.blob(data)}")\n'
+        (cls.peer / "CMakeLists.txt").write_text(checks)
+        (p / "b02" / "child.py").write_text(CHILD)
+        (p / "b02" / "CMakeLists.txt").write_text(
+            "".join(
+                "add_test(NAME "
+                + name
+                + ' COMMAND "'
+                + chr(36)
+                + '{Python3_EXECUTABLE}" "'
+                + chr(36)
+                + '{CMAKE_CURRENT_SOURCE_DIR}/child.py" '
+                + name.split(".")[-1]
+                + ")\n"
+                for name in sorted(q.eridu.TESTS)
+            )
+        )
+        fake = bytearray(128)
+        fake[0:2] = b"MZ"
+        fake[60] = 64
+        fake[64:70] = b"PE\0\0\x64\x86"
+        fake[88:90] = b"\x0b\x02"
+        (p / "stub.bin").write_bytes(fake)
+        body = "cmake_minimum_required(VERSION 3.22)\nproject(witness NONE)\nenable_testing()\nadd_subdirectory(b02)\n"
+        body += 'if(NANSHE_ENABLE_LLAMA OR NOT VCCC_CLIENT_ROOT OR NOT B02_ROOT OR NOT B02_PIN OR NOT VCCC_IMGUI_DIR)\n message(FATAL_ERROR "wrong build")\nendif()\n'
+        for target in [
+            "windows_b02_gate",
+            "packet_vectors",
+            "packet_pair",
+            "packet_witness",
+        ]:
+            body += f"add_custom_target({target})\n"
+        for target in q.BINARIES + ("packet_vectors", "packet_pair", "packet_witness"):
+            folder = "bin/Release" if target in q.BINARIES else "b02"
+            body += f"configure_file(stub.bin {folder}/{target}.exe COPYONLY)\n"
+        (p / "CMakeLists.txt").write_text(body)
+        for tool in ("archive_logs.cmake", "publish_latest.cmake"):
+            (p.parent / tool).write_text("# fixture")
+        (cls.peer / "fake_gui.py").write_text(GUI)
+        (cls.peer / ".gitignore").write_text("bin/\n")
+        repository(cls.peer)
+        cls.pin, _ = repository(cls.repo)
+
+    def drive(self, case, code, args=None):
+        old = {p: p.read_bytes() for p in self.desktop.iterdir()}
+        env = dict(
+            os.environ,
+            VCCC_RUN_ID="inherited",
+            SCENARIO=case,
+            SYNTHETIC=str(self.base),
+            VCCC_ROOT=str(self.peer),
+            VCCC_IMGUI_DIR=str(self.img),
+            TMPDIR=str(self.base),
+            TEMP=str(self.base),
+            TMP=str(self.base),
+        )
+        rc, out = launch(
+            self.repo,
+            Path("nanshe.bat"),
+            ["qualify-b03", *(args if args is not None else [self.pin])],
+            env,
+        )
+        self.assertEqual(rc, code, out)
+        status = {0: "PASS", 1: "RED", 2: "BLOCKED", 130: "RED"}[code]
+        self.assertIn("NANSHE B03 " + status, out)
+        self.assertNotIn("hidden-marker", out)
+        for path, contents in old.items():
+            self.assertEqual(path.read_bytes(), contents)
+        new = set(self.desktop.iterdir()) - old.keys()
+        if case == "unwritable":
+            self.assertFalse(new)
+            self.assertIn("No verified ZIP", out)
+            self.assertNotIn("Attach only", out)
+            return out, {}, {}
+        if case in ("no-desktop", "desktop-write"):
+            self.assertFalse(new)
+            self.assertIn("Desktop unavailable", out)
+            paths = [
+                p
+                for p in self.base.glob("Nanshe-evidence-*/*.zip")
+                if str(p) in out.splitlines()
+            ]
+            (archive,) = paths
+        else:
+            self.assertEqual(len(new), 2, out)
+            (archive,) = [p for p in new if p.suffix == ".zip"]
+        self.assertIn(str(archive), out.splitlines())
+        side = Path(str(archive) + ".sha256")
+        self.assertIn(str(side), out)
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        self.assertIn(digest, out)
+        self.assertEqual(side.read_bytes(), f"{digest}  {archive.name}\n".encode())
+        with zipfile.ZipFile(archive) as z:
+            self.assertIsNone(z.testzip())
+            files = {k: z.read(k) for k in z.namelist()}
+            self.assertEqual(len(files), len(z.namelist()))
+
+            def index(items):
+                return {
+                    k: {"bytes": len(v), "sha256": hashlib.sha256(v).hexdigest()}
+                    for k, v in items.items()
+                }
+
+            self.assertEqual(json.loads(z.comment)["format"], "Nanshe-B03-evidence-v1")
+            self.assertEqual(json.loads(z.comment)["files"], index(files))
+        for data in files.values():
+            self.assertNotIn(b"hidden-marker", data)
+        meta = json.loads(files.pop("manifest.json"))
+        self.assertEqual(meta["files"], index(files))
+        self.assertEqual(meta["result"], status)
+        self.assertTrue(files["gate.txt"].decode().endswith("\n" + status + "\n"))
+        self.assertIn("NATIVE_RED", meta["historical"])
+        return out, meta, files
+
+    def test_success(self):
+        _, info, files = self.drive("positive", 0)
+        self.assertEqual(set(info["stages"].values()), {"PASS"})
+        self.assertEqual(len(info["binary_sha256"]), 7)
+        self.assertEqual(info["driver"], self.pin)
+        q.inventory(files["ctest.xml"])
+        self.assertEqual(
+            info["gui_counts"], "committed=2 supplied=1 cancelled=0 cited=0"
+        )
+        self.assertEqual(files["gui-receipt.txt"], b"2 1 0 0 0\n")
+        self.assertIn("runtime-shutdown-complete", files["gate.txt"].decode())
+
+    def test_gui_exit(self):
+        out, _, files = self.drive("gui-exit", 1)
+        self.assertIn("stage=gui exit=6", out)
+        self.assertIn("failed to finalize", out)
+        self.assertIn(b"partial GUI log", files["gate.txt"])
+
+    def test_gui_timeout(self):
+        self.assertIn("stage=gui exit=timeout", self.drive("gui-timeout", 1)[0])
+
+    def test_gui_receipts(self):
+        for case in (
+            "gui-other",
+            "uncertain",
+            "no-context",
+            "invalid-counts",
+            "gui-damaged",
+            "gui-change",
+        ):
+            with self.subTest(case=case):
+                self.assertIn("stage=receipt", self.drive(case, 1)[0])
+
+    def test_child_exit_8(self):
+        out, meta, files = self.drive("ctest", 1)
+        self.assertIn("stage=paired-tests exit=8", out)
+        self.assertIn("WinWitness.cpp(302)", out)
+        self.assertIn("sdp1.windows.stop", out)
+        self.assertIn("command: ctest", out)
+        self.assertEqual(meta["stages"]["panel"], "NOT RUN")
+        self.assertIn(b"<failure", files["ctest.xml"])
+
+    def test_collision(self):
+        p = self.desktop / "Nanshe-B03-2a18384-df058bc-0000000000.zip.sha256"
+        p.write_bytes(b"prior")
+        self.drive("collision", 0)
+        self.assertEqual(p.read_bytes(), b"prior")
+
+    def test_arguments(self):
+        for args in ([], ["12"], [self.pin, "extra"]):
+            with self.subTest(args=args):
+                self.assertIn("stage=arguments", self.drive("bad-args", 2, args)[0])
+
+    def test_wrong_driver(self):
+        self.assertIn(
+            "stage=driver-pre-identity", self.drive("wrong-pin", 1, ["0" * 40])[0]
+        )
+
+    def test_no_desktop(self):
+        self.drive("no-desktop", 2)
+
+    def test_missing_tools(self):
+        self.drive("missing-tools", 2)
+
+    def test_missing_peer(self):
+        self.drive("missing-peer", 2)
+
+    def test_setup(self):
+        self.assertIn("error C1083", self.drive("setup", 1)[0])
+
+    def test_timeout(self):
+        self.assertIn(b"partial output", self.drive("timeout", 1)[2]["gate.txt"])
+
+    def test_interruption(self):
+        self.drive("interrupt", 130)
+
+    def test_bad_tree(self):
+        self.drive("bad-tree", 1)
+
+    def test_panel(self):
+        self.assertIn("stage=panel", self.drive("lost-panel", 1)[0])
+
+    def test_inspector(self):
+        self.assertIn("stage=inspector", self.drive("lost-inspector", 1)[0])
+
+    def test_postflight(self):
+        self.assertIn("VCCC-postflight-clean", self.drive("dirty-post", 1)[0])
+
+    def test_postflight_binaries(self):
+        self.assertIn("binary-postflight", self.drive("mutate", 1)[0])
+
+    def test_zip(self):
+        self.assertIn("archive-verify", self.drive("zip", 1)[0])
+
+    def test_checksum(self):
+        self.assertIn("sidecar-verify", self.drive("checksum", 1)[0])
+
+    def test_desktop_write_failure(self):
+        self.drive("desktop-write", 1)
+
+    def test_no_storage(self):
+        self.drive("unwritable", 1)
+
+    def test_empty_parser(self):
+        self.assertIn(
+            "five native inventory parser checks", self.drive("empty-parser", 1)[0]
+        )
+
+    def test_incomplete_exchanges(self):
+        self.assertIn("VCCC exchanges", self.drive("lost-terminal", 1)[0])
+
+
+class Bootstrap(unittest.TestCase):
+    def test_known_folder(self):
+        import ctypes
+        import uuid
+        from unittest.mock import Mock, patch
+
+        # Keep the actual ctypes path, GUID and allocator contract. Only replace the DLLs.
+        with tempfile.TemporaryDirectory(prefix="redirection ") as folder:
+            memory = ctypes.create_unicode_buffer(folder)
+            shell, ole = Mock(), Mock()
+
+            def get(key, flags, user, dest):
+                actual = uuid.UUID(bytes_le=ctypes.string_at(key, 16))
+                self.assertEqual(str(actual), "b4bfcc3a-db2c-424c-b029-7fe99a87c641")
+                self.assertEqual((flags, user), (0, None))
+                ctypes.cast(dest, ctypes.POINTER(ctypes.c_void_p))[0] = (
+                    ctypes.addressof(memory)
+                )
+                return code
+
+            shell.SHGetKnownFolderPath.side_effect = get
+            with (
+                patch.object(sys, "platform", "win32"),
+                patch.object(
+                    ctypes,
+                    "WinDLL",
+                    create=True,
+                    side_effect=lambda name: {"shell32": shell, "ole32": ole}[name],
+                ),
+            ):
+                code = 0
+                self.assertEqual(q.desktop(), Path(folder))
+                code = -2147024891
+                with self.assertRaisesRegex(q.Missing, "80070005"):
+                    q.desktop()
+                self.assertEqual(ole.CoTaskMemFree.call_count, 2)
+                for call in ole.CoTaskMemFree.call_args_list:
+                    self.assertEqual(call.args[0].value, ctypes.addressof(memory))
+
+    def test_driver_missing_from_private_copy(self):
+        with tempfile.TemporaryDirectory(prefix="Setup blocked ") as tmp:
+            dest = Path(tmp) / "Redirected"
+            dest.mkdir()
+            stable = dest / "Nanshe_Evidence.zip"
+            stable.write_bytes(b"keep")
+            repo = Path(tmp) / "repo"
+            scripts = repo / "scripts/windows"
+            scripts.mkdir(parents=True)
+            for path in [
+                "nanshe.bat",
+                "scripts/windows/nanshe.bat",
+                "scripts/windows/new_run_id.cmake",
+                "scripts/windows/package_evidence.cmake",
+            ]:
+                shutil.copyfile(q.ROOT / path, repo / path)
+            # No access to a real Desktop even in a native developer test.
+            fallback = (q.ROOT / "scripts/windows/b03_setup.cmake").read_text()
+            start = fallback.index("execute_process(COMMAND")
+            end = fallback.index("if(NOT lookup_rc")
+            fallback = (
+                fallback[:start]
+                + 'set(folder "'
+                + dest.as_posix()
+                + '")\nset(lookup_rc "0")\n'
+                + fallback[end:]
+            )
+            (scripts / "b03_setup.cmake").write_text(fallback)
+            pin, _ = repository(repo)
+            env = dict(os.environ, TEMP=tmp)
+            for _ in range(2):
+                rc, text = launch(repo, Path("nanshe.bat"), ["qualify-b03", pin], env)
+                self.assertEqual(rc, 2, text)
+                self.assertIn("Verified Desktop ZIP", text)
+                self.assertNotIn("bootstrap-delivery", text)
+            self.assertEqual(stable.read_bytes(), b"keep")
+            zips = list(dest.glob("Nanshe_Evidence_*.zip"))
+            self.assertEqual(len(zips), 2)
+            for z in zips:
+                self.assertEqual(
+                    Path(str(z) + ".sha256").read_text(),
+                    hashlib.sha256(z.read_bytes()).hexdigest() + "  " + z.name + "\n",
+                )
+                with zipfile.ZipFile(z) as archive:
+                    self.assertIsNone(archive.testzip())
+                    (name,) = [
+                        k for k in archive.namelist() if k.endswith("/manifest.txt")
+                    ]
+                    self.assertIn(b"outcome=BLOCKED", archive.read(name))
+                    self.assertIn(pin.encode(), archive.read(name))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

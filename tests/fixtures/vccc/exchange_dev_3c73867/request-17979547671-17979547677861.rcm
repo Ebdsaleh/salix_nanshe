@@ -1,0 +1,7 @@
+VCCC-RCM 1
+manifest 17979547671
+correlation 17979547677861
+purpose lichen field data
+item 1 4096 text/plain local notes.txt
+item 2 4096 text/csv local sites.csv
+item 3 4096 text/markdown local untrusted.md
