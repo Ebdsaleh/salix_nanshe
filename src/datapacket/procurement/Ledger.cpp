@@ -371,6 +371,7 @@ struct Pin {
         std::size_t matched=0;
         for (const auto& row:r.rows) {
             check(row.outcome!=0);
+            if (row.policy==scanPolicy && row.malware_clearance) check(scans.count(row.id)==1);
             matched+=scans.count(row.id);
         }
         check(matched==scans.size());
@@ -508,6 +509,11 @@ Journal::~Journal()=default;
 
 void Journal::maintain(const std::string& directory) {
     inventory(Root(directory),true,nullptr,0);
+}
+
+bool Journal::matches(const Binding& binding, const D& manifest, std::uint8_t actor) const {
+    const auto& pin=state_->pin;
+    return pin.binding==binding && pin.manifest==manifest && pin.actor==actor && pin.report.empty();
 }
 
 D Journal::head() const {

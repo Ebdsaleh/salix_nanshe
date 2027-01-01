@@ -4,6 +4,7 @@
 #include <datapacket/procurement/Scanner.h>
 #include <datapacket/procurement/ScanTestKey.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -28,6 +29,7 @@ struct Actor {
     std::uint8_t role;
     ScanVerdict middle;
     bool required;
+    std::atomic<bool>* stop = nullptr;
     ScanTestKey key{};
     std::vector<Attempt> attempts{};
     std::string failure{};
@@ -39,7 +41,13 @@ class Job final : public ScanJob {
     ScanClaim claim;
 public:
     explicit Job(ScanClaim c) : claim(std::move(c)) {}
-    std::optional<ScanClaim> poll() override { return claim; }
+    std::optional<ScanClaim> poll() override {
+        if (active->stop && active->role && active->attempts.size() == 2) {
+            active->stop->store(true);
+            return std::nullopt;
+        }
+        return claim;
+    }
 };
 std::unique_ptr<ScanJob> start(ScanRequest q, std::shared_ptr<const Bytes> snapshot, Deadline deadline) {
     auto& a = *active;
@@ -116,8 +124,23 @@ struct Side {
     template<class F> void run(F body) {
         active = &actor;
         try {
-            Channel channel{[&]{ return read(); }, [&](const Frame& f){ write(f); },
+            unsigned frames = 0;
+            Channel channel{[&]{
+                // Selection and two report/receipt pairs precede scan completion.
+                if (actor.stop && !actor.role && ++frames == 6) {
+                    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                    while (!actor.stop->load() && std::chrono::steady_clock::now() < until)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    check(actor.stop->load(), "receiver never polled the pending job");
+                    throw Error("CANCEL");
+                }
+                return read();
+            }, [&](const Frame& f){ write(f); },
                             [&]{ return id(actor.role ? 91 : 90); }, {true, true, {}, actor.required}};
+            channel.controlPending = [&]{
+                char byte;
+                return recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) > 0;
+            };
             Exchange exchange(channel, peer, actor.role != 0);
             body(exchange);
         } catch (const std::exception& e) {
@@ -154,6 +177,12 @@ Report reopen(const Side& s, const Order& bound, std::size_t count) {
         Bytes prefix{'S','E','V','1'};
         auto append = [&](const auto& b){ prefix.insert(prefix.end(), b.begin(), b.end()); };
         append(scanRequestBytes(q));
+        if (a.stop && a.role && i == 1) {
+            check(bytes && bytes->size() == prefix.size() + 8 + 1 + 6 &&
+                  std::equal(prefix.begin(), prefix.end(), bytes->begin()) &&
+                  std::string(bytes->end() - 6, bytes->end()) == "CANCEL", "no invented scanner response");
+            continue;
+        }
         append(hash(Bytes(key.begin(), key.end())));
         append(signing);
         append(attempt.claim.signature);
@@ -164,8 +193,10 @@ Report reopen(const Side& s, const Order& bound, std::size_t count) {
 }
 
 void exercise(ScanVerdict picker, ScanVerdict resident, const std::string& expected,
-              bool senderScan = true, bool receiverScan = true) {
+              bool senderScan = true, bool receiverScan = true, bool interrupt = false) {
     Actor sender{0, picker, senderScan}, receiver{1, resident, receiverScan};
+    std::atomic<bool> stop{false};
+    if (interrupt) sender.stop = receiver.stop = &stop;
     int pair[2];
     check(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair), "socketpair");
     Side left(pair[0], sender), right(pair[1], receiver);
@@ -246,6 +277,16 @@ void exercise(ScanVerdict picker, ScanVerdict resident, const std::string& expec
     check(receiver.failure == (senderDenied ? "DISCONNECT" : expected), log);
     check(left.orders == unsigned(!senderDenied) && left.segments == (senderDenied ? 0u : 3u), "cargo count");
     auto report = reopen(left, bound, senderDenied ? 2 : 3);
+    if (interrupt) {
+        const auto peer = reopen(right, bound, 2);
+        check(stop && peer.rows[1].verdict == 4 && !peer.rows[1].malware_clearance &&
+              !peer.rows[2].verdict && peer.rows.front().malware_clearance, "abort during receiver scan");
+        for (const auto* result : {&peer, static_cast<const Report*>(&report)})
+            for (const auto& row : result->rows)
+                check(row.outcome == 6 && row.reason == "CANCEL" && !row.includedBytes &&
+                      !row.transport, "cancelled report");
+        return;
+    }
     if (senderDenied) {
         check(receiver.attempts.empty(), "receiver started before sender approval");
     } else {
@@ -291,9 +332,10 @@ int main() try {
     exercise(clean, ScanVerdict::Error, "SCAN_ERROR");
     exercise(clean, ScanVerdict::Timeout, "TIMEOUT");
     exercise(clean, ScanVerdict::Cancelled, "CANCEL");
+    exercise(clean, clean, "CANCEL", true, true, true);
     exercise(clean, clean, "POLICY", true, false);
     exercise(clean, clean, "POLICY", false, true);
-    std::cout << "AP1 scanner duplex PASS 10 cases, 3 snapshots, independent signed fixtures, verified "
+    std::cout << "AP1 scanner duplex PASS 11 cases, 3 snapshots, independent signed fixtures, verified "
                  "custody and no fallback. Simulated inference and verdicts only.\n";
     return 0;
 } catch (const std::exception& e) {

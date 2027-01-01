@@ -1,4 +1,5 @@
 """AP1 is separate from the verified ordinary capacity/1 controls."""
+import json
 import subprocess
 import sys
 
@@ -18,7 +19,15 @@ describe = probe("--describe-ap1")
 check((describe.returncode == 0) == (enabled == "ON"))
 if not describe.returncode:
     check(b"disabled-by-default" in describe.stdout)
-for mode in ["--resident-ap1", "--windows-resident-ap1"]:
+scan = probe("--describe-ap1-scan")
+check((scan.returncode == 0) == (enabled == "ON"))
+if not scan.returncode:
+    info = json.loads(scan.stdout)
+    check(info["contract"] == "nanshe.scan/1" and info["policy"] == "local-scan-text-v1")
+    check(info["mode"] == 2 and info["production"] is False)
+    check(bool(info["provider"]) == info["configured"])
+    check(len(info["pin_sha256"]) == (64 if info["configured"] else 0))
+for mode in ["--resident-ap1", "--windows-resident-ap1", "--resident-ap1-scan", "--windows-resident-ap1-scan"]:
     check(probe(mode, "invalid", "key", "new", "chat", "offline", "fixture").returncode != 0)
 check(probe("--describe-capacity").returncode == 0)
 legacy = subprocess.run([vectors], capture_output=True, timeout=10, check=True)

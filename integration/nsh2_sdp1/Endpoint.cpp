@@ -2,6 +2,9 @@
 // listener.
 #include "Turn.h"
 #include "ResidentIdle.h"
+#ifdef NANSHE_DEV_LOCAL_TEXT
+#include <datapacket/procurement/Scanner.h>
+#endif
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
@@ -570,6 +573,22 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
 
 int launch(int argc, char **argv) {
 #ifdef NANSHE_DEV_LOCAL_TEXT
+    if (argc == 2 && std::string(argv[1]) == "--describe-ap1-scan") {
+        const auto trust = ap1::installedScanTrust();
+        const bool configured = trust.begin && !trust.provider.empty() && trust.key != ap1::ScanPublicKey{};
+        std::string pin;
+        if (configured) {
+            constexpr char hex[] = "0123456789abcdef";
+            for (auto b : ap1::hash(ap1::Bytes(trust.key.begin(), trust.key.end()))) {
+                pin += hex[b >> 4];
+                pin += hex[b & 15];
+            }
+        }
+        std::printf(R"({"contract":"nanshe.scan/1","mode":2,"policy":"%s","configured":%s,)"
+                    R"("provider":"%s","pin_sha256":"%s","production":false})" "\n",
+                    ap1::scanPolicy, configured ? "true" : "false", trust.provider.c_str(), pin.c_str());
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--describe-ap1") {
         std::puts("AP1/1 disabled-by-default local-dev-text-v1 development only, not malware scanned");
         return 0;

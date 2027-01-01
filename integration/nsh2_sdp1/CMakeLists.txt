@@ -370,6 +370,12 @@ if(NANSHE_DEV_LOCAL_TEXT)
         add_test(NAME sdp1.ap1.scan.exchange COMMAND ap1_scan_exchange)
         set_tests_properties(sdp1.ap1.scan.admission sdp1.ap1.scan.exchange PROPERTIES TIMEOUT 30)
         ap1_executable(ap1_sender_fixture AttachmentSenderFixture.cpp)
+        if(NOT DEFINED NANSHE_AP1_SCANNER_TARGET)
+            add_test(NAME sdp1.ap1.scan.unavailable COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/ap1_demo.py" "$<TARGET_FILE:nanshe-packet>"
+                "$<TARGET_FILE:ap1_sender_fixture>" Unavailable)
+            set_tests_properties(sdp1.ap1.scan.unavailable PROPERTIES RUN_SERIAL TRUE TIMEOUT 100)
+        endif()
         foreach(case T07 T08)
             add_test(NAME sdp1.ap1.${case} COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/ap1_demo.py" "$<TARGET_FILE:nanshe-packet>"

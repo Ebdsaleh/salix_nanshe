@@ -16,6 +16,7 @@ public:
           std::optional<U> item = {}, std::optional<std::uint64_t> bytes = {},
           std::optional<D> digest = {}, std::optional<D> detail = {});
     D head() const;
+    bool matches(const Binding&, const D& manifest, std::uint8_t actor) const;
     static void maintain(const std::string& privateDirectory);
     void seal(const Bytes& terminalReport);
 

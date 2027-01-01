@@ -1,5 +1,5 @@
 #pragma once
-// Linux fixture only. No private key material is loaded or persisted.
+// Linux fixtures only. New ephemeral key or owned disposable test key.
 #include "ScanSignature.h"
 #include <cstring>
 #include <memory>
@@ -10,10 +10,11 @@
 namespace ap1 {
 class ScanTestKey {
     std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key{
-        EVP_EC_gen("prime256v1"), EVP_PKEY_free};
+        nullptr, EVP_PKEY_free};
 public:
-    ScanTestKey() {
-        if (!key) throw std::runtime_error("fixture key generation");
+    ScanTestKey() : ScanTestKey(EVP_EC_gen("prime256v1")) {}
+    explicit ScanTestKey(EVP_PKEY* owned) : key(owned, EVP_PKEY_free) {
+        if (!key || EVP_PKEY_is_a(key.get(), "EC") != 1 || EVP_PKEY_get_bits(key.get()) != 256) throw std::runtime_error("fixture key generation");
     }
     ScanPublicKey publicKey() const {
         unsigned char point[65];

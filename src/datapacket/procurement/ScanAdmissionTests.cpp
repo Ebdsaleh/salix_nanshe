@@ -197,6 +197,11 @@ void rejection(Case which, const std::string& reason, int verdict) {
 void controls() {
     fixture = {};
     Run run;
+    refused([&]{ ScanBatch wrongActor(run.order, 0, run.journal); }, "BINDING");
+    auto otherOrder = run.order;
+    otherOrder.items.front().expectedHash = hash("xyz");
+    refused([&]{ ScanBatch wrongManifest(otherOrder, 1, run.journal); }, "BINDING");
+    expect(!fixture.starts);
     const auto then = steady_clock::now();
     run.inspect();
     const auto request = fixture.request;

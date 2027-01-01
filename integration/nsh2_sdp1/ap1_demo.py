@@ -231,6 +231,12 @@ def relay(client, helper, mode, seen):
             if mode == "stop":
                 client.cancel()
             reply(str(client.ticket))
+        elif cmd == "DENIED":
+            check(client.ticket is None and (mode, value) in
+                  (("denied", "MALWARE"), ("unavailable", "SCAN_UNAVAILABLE")))
+            check(line() == "DONE" and helper.wait(timeout=5) == 0)
+            client.finish(2)
+            return
         elif cmd == "ABORTED":
             check(mode == "pre" and client.ticket is None and client.record() is None)
             client.finish(2)
@@ -295,6 +301,10 @@ def ordinary(test, model, text):
 
 
 def run(root, endpoint, fixture, mode, supplied=None, seen=None):
+    raw_mode = mode
+    scan = mode.startswith("scan-")
+    if scan:
+        mode = mode[5:]
     sender, receiver = root / "sender", root / "receiver"
     for p in (root, sender, receiver):
         p.mkdir(mode=0o700)
@@ -324,7 +334,7 @@ def run(root, endpoint, fixture, mode, supplied=None, seen=None):
     local, remote = pair()
     with controller, worker, local, remote:
         fd = remote.fileno()
-        argv = [endpoint, "--resident-ap1", receiver, KEY, prior, "chat", "offline", "qwen4", model,
+        argv = [endpoint, "--resident-ap1-scan" if scan else "--resident-ap1", receiver, KEY, prior, "chat", "offline", "qwen4", model,
                 str(fd), "--startup-v1", f"--threads={threads}", "--context=2048", f"--tokens={tokens}",
                 f"--generation-ms={generation}"]
         with process(argv, stdin=worker, pass_fds=(fd,), start_new_session=True,
@@ -340,9 +350,26 @@ def run(root, endpoint, fixture, mode, supplied=None, seen=None):
             client.generation_ms = generation
             client.start(BODY_BYTES, PROMPT_BYTES)
             client.deadline = time.monotonic() + 30
-            args = [fixture, sender, client.session.hex(), KEY, prior, identity, mode]
+            args = [fixture, sender, client.session.hex(), KEY, prior, identity, raw_mode]
             with process(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as helper:
                 relay(client, helper, mode, seen)
+            if mode in ("denied", "unavailable"):
+                check(not client.path.exists() and KEY not in test.pins)
+                pin(sender, "s")
+                if mode == "denied":
+                    pin(receiver, "c")
+                    log = next(receiver.glob("*.jev")).read_bytes()
+                    check(b"MALWARE" in log and b"Evaluate" not in log and b"Included" not in log)
+                else:
+                    check(not list(receiver.glob("*.jev")))
+                print("PASS", raw_mode, "no prompt, model invocation or history commit")
+                return
+            if scan:
+                for actor in (sender, receiver):
+                    signed = next(actor.glob("*.scn")).read_bytes()
+                    check(signed.count(b"SEV1SQR1") == 2 and signed.count(b"B05.FIXTURE") == 2)
+                    check(b"juniper_spark" not in signed)
+                print("PASS", raw_mode, "two signed fixture records per actor, no AV qualification")
             if mode not in ("lost", "pre", "late"):
                 retirement(controller, child)
             committed = mode in ("success", "chart", "markers")
@@ -374,6 +401,8 @@ def run(root, endpoint, fixture, mode, supplied=None, seen=None):
 
 if __name__ == "__main__":
     groups = {"T07": ("success", "chart", "budget"), "T08": ("pre", "stop", "lost", "late")}
+    groups["Signed"] = ("scan-success", "scan-denied", "scan-budget", "scan-stop", "scan-late")
+    groups["Unavailable"] = ("scan-unavailable",)
     with tempfile.TemporaryDirectory() as tmp:
         os.environ["HOME"] = tmp
         if sys.argv[3:4] == ["--trained"]:
@@ -396,6 +425,6 @@ if __name__ == "__main__":
                 signal.alarm(0)
             print("PASS rotated CPU marker witness only. Joint T12 qualification remains separate.")
         else:
-            for group in sys.argv[3:] or groups:
+            for group in sys.argv[3:] or ("T07", "T08"):
                 for mode in groups[group]:
                     run(Path(tmp) / mode, sys.argv[1], sys.argv[2], mode)

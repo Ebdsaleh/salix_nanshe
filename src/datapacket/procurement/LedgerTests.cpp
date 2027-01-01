@@ -108,6 +108,22 @@ void custody() {
     auto head=core.add("Purge","CANCEL");
     refuse([&] { core.seal(encode(cancelled(first))); });
     require(!Journal::recover(dir,b,manifest,1));
+    // A well-formed ACR1 assertion without a local scan record cannot
+    // become historical clearance, even on a cancelled order.
+    auto naked=cancelled(head);
+    auto& row=naked.rows.front();
+    row.policy=scanPolicy;
+    row.acquired=row.quarantine=1;
+    row.attempts=1;
+    row.bytes=9;
+    row.hash=hash("temporary");
+    row.observedMime="text/plain";
+    row.scanner="fixture";
+    row.scannerVersion="test+1";
+    row.verdict=row.scanner_executed=row.malware_clearance=1;
+    row.decision=2;
+    const auto assertion=encode(naked);
+    refuse([&]{ core.seal(assertion); });
     auto terminal=encode(cancelled(head));
     core.seal(terminal);
     refuse([&] { core.add("Ack"); });

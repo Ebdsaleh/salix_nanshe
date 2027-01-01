@@ -116,6 +116,7 @@ Bytes scanSigningBytes(const ScanClaim& c) {
 ScanBatch::ScanBatch(const Order& o, std::uint8_t actor, Journal& journal)
     : manifest_(hash(encode(o))), actor_(actor), journal_(journal) {
     if (actor > 1 || o.policy != scanPolicy) throw Error("POLICY");
+    if (!journal.matches(o.binding, manifest_, actor)) throw Error("BINDING");
 }
 
 void ScanBatch::inspect(const Order& o, std::size_t i, const Bytes& bytes, const Policy& p) {

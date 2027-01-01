@@ -1,5 +1,8 @@
 # AP1 v1 • development-only local snapshots
 
+For B05 required scanning, use [nanshe.scan/1](AP1-SCAN.md). The simulated
+mode below is a distinct, non-production policy. There is no automatic fallback.
+
 Use only on a jointly pinned, supervised local pair. Ordinary NSH2 stays unchanged.
 The private normative record layout is in VirtualCompany commit
 `38591c04f2bea86440e98b94172f14c33da1d6b3`, package
