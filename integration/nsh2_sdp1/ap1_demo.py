@@ -23,7 +23,7 @@ import time
 
 from resident import pair
 from tiny_model import write
-from witness import BODY_BYTES, PROMPT_BYTES, Client, Codec, Tests, check, digest, frame, unpack
+from witness import BODY_BYTES, PROMPT_BYTES, Client, Codec, Tests, check, digest, frame, snapshot_rows, unpack
 
 
 KEY = "56" * 16
@@ -279,6 +279,21 @@ def relay(client, helper, mode, seen):
     check(line() == "DONE" and helper.wait(timeout=5) == 0)
 
 
+def ordinary(test, model, text):
+    client = Client(test, key=KEY, model=model, profile="qwen4", supervised=True,
+                    settings=("--threads=1", "--tokens=16"))
+    try:
+        client.start(BODY_BYTES, PROMPT_BYTES)
+        client.prompt(text)
+        check(client.ticket and client.result() == 1 and client.body == b"Z")
+        client.ack()
+        return client.saved()
+    finally:
+        if client.proc.poll() is None:
+            client.proc.kill()
+        client.close()
+
+
 def run(root, endpoint, fixture, mode, supplied=None, seen=None):
     sender, receiver = root / "sender", root / "receiver"
     for p in (root, sender, receiver):
@@ -300,18 +315,23 @@ def run(root, endpoint, fixture, mode, supplied=None, seen=None):
                 check(str(e) == "synthetic GGUF refused for the marker trial")
             else:
                 raise ValueError("synthetic GGUF unexpectedly accepted")
+    test = Tests(receiver, endpoint, Codec())
+    before = None
+    if mode in ("success", "budget", "late"):
+        before = ordinary(test, model, "Previous ordinary prompt")
+    prior = test.pins.get(KEY, "new")
     controller, worker = pair()
     local, remote = pair()
     with controller, worker, local, remote:
         fd = remote.fileno()
-        argv = [endpoint, "--resident-ap1", receiver, KEY, "new", "chat", "offline", "qwen4", model,
+        argv = [endpoint, "--resident-ap1", receiver, KEY, prior, "chat", "offline", "qwen4", model,
                 str(fd), "--startup-v1", f"--threads={threads}", "--context=2048", f"--tokens={tokens}",
                 f"--generation-ms={generation}"]
         with process(argv, stdin=worker, pass_fds=(fd,), start_new_session=True,
                      stderr=subprocess.DEVNULL if supplied else None) as child:
             worker.close()
             remote.close()
-            bootstrap = Client(Tests(receiver, endpoint, Codec()), key=KEY, model=model,
+            bootstrap = Client(test, key=KEY, model=model,
                                connection=(child, controller))
             bootstrap.deadline = time.monotonic() + 120
             check(bootstrap.record() == b"\0" and controller.send(b"AP1") == 3)
@@ -320,13 +340,21 @@ def run(root, endpoint, fixture, mode, supplied=None, seen=None):
             client.generation_ms = generation
             client.start(BODY_BYTES, PROMPT_BYTES)
             client.deadline = time.monotonic() + 30
-            args = [fixture, sender, client.session.hex(), KEY, "new", identity, mode]
+            args = [fixture, sender, client.session.hex(), KEY, prior, identity, mode]
             with process(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as helper:
                 relay(client, helper, mode, seen)
             if mode not in ("lost", "pre", "late"):
                 retirement(controller, child)
             committed = mode in ("success", "chart", "markers")
-            check(client.path.exists() == committed and (KEY in client.test.pins) == committed)
+            if committed:
+                check(client.saved() != before and digest(client.saved()).hex() == test.pins[KEY])
+                check(all(marker not in client.saved() for marker in
+                          (b"START_CALDER", b"END_CAIRN", b"BRAMBLE_", b"juniper_spark")))
+            elif before:
+                check(client.saved() == before and test.pins[KEY] == prior)
+                print("PASS previous acknowledged snapshot byte-identical after", mode)
+            else:
+                check(not client.path.exists() and KEY not in test.pins)
             pin(receiver, "c", mode != "lost")
             pin(sender, "s", mode != "lost")
             if mode == "pre":
@@ -336,6 +364,12 @@ def run(root, endpoint, fixture, mode, supplied=None, seen=None):
             print("PASS AP1", mode, "CPU supplied pin, A1/A2 matched" if supplied else "CPU synthetic", "final", client.outcome, "stop", client.final[1],
                   "prompt", prompt, "sampled", sampled, "accepted", accepted, "committed", committed,
                   "CancelAck", client.acks, "journals verified", flush=True)
+    if mode == "success":
+        reopened = ordinary(test, model, "Follow-up without attachments")
+        rows = snapshot_rows(reopened, KEY, False)
+        check(len(rows) == 3 and rows[0][3] == b"Previous ordinary prompt" and
+              rows[1][3] == client.user and rows[2][3] == b"Follow-up without attachments")
+        print("PASS ordinary -> fresh AP1 -> ordinary restart, 3 acknowledged pairs, no raw source replay")
 
 
 if __name__ == "__main__":

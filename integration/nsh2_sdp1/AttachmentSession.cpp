@@ -395,7 +395,7 @@ void Exchange::accept(unsigned phase, uint64_t ticket, const Model *model) {
     }
     insist(a.phase == phase && encode(projection(order_, latest, phase, r.eventHead)) == raw);
     if (phase == 4) {
-        insist(model && a.proof && a.proof->backend == model->cuda);
+        insist(model && a.proof && a.proof->backend == static_cast<uint8_t>(model->cuda));
         verifyProof(plan, *a.proof, callId(peer.session, manifest, ticket), model->digest, model->context,
                     model->ceiling, false);
         proof = a.proof;
@@ -446,7 +446,7 @@ void Exchange::beforeModel() {
 }
 void Exchange::evaluated(Proof p, const Model &model, bool uncertain) {
     insist(server && evaluating && !settled && sequence == 4 && !proof && !uncertain &&
-               p.backend == model.cuda,
+               p.backend == static_cast<uint8_t>(model.cuda),
            "EVALUATION");
     proof = p;
     loaded = model;
