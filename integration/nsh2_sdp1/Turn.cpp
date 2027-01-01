@@ -1,5 +1,8 @@
 #include "Turn.h"
 #include "ResidentCuda.h"
+#ifdef NANSHE_DEV_LOCAL_TEXT
+#include "AttachmentStage.h"
+#endif
 #include <chrono>
 #include <core/GenerationTurn.h>
 #include <core/Utf8Path.h>
@@ -154,11 +157,21 @@ class Engine final : public IEngine, public ITypedEngine {
         auto pending = std::make_unique<GraniteConversationEngine>(
             profile, GpuOffloadPolicy{static_cast<int>(turn.policy.gpuLayers), false});
         demand(pending->set_thread_count(ledger.threads), Start::Backend);
+#ifdef NANSHE_DEV_LOCAL_TEXT
+        if (!turn.apRoot.empty()) {
+            turn.apModel = digestModel(file, footprint.bytes, turn.startup);
+            turn.apTemplate = footprint.chatTemplate;
+        }
+#endif
         CheckLoad observer(turn);
         if (!pending->load_supervised(path, observer))
             throw StartupError{observer.fault};
         turn.startup.check();
         demand(pending->residency().loaded, Start::ModelLoad);
+#ifdef NANSHE_DEV_LOCAL_TEXT
+        if (!turn.apRoot.empty())
+            demand(turn.apModel == digestModel(file, footprint.bytes, turn.startup), Start::Changed);
+#endif
         const auto usage = pending->usage();
         if (turn.policy.cudaKey)
             demand(cudaPlacement(turn.policy, ledger.deviceKey, pending->backend_diagnostics(), false),
@@ -220,6 +233,59 @@ class Engine final : public IEngine, public ITypedEngine {
         return turn.ledger.protect(opts.intent, [&] { return generate(prompt, opts); });
     }
     GenerationResult generate(std::string_view prompt, const TypedTurnOptions &opts) {
+#ifdef NANSHE_DEV_LOCAL_TEXT
+        if (turn.attachments) {
+            // Fresh KV, no historical pairs, tool dispatch, fallback or previews.
+            auto &exchange = *turn.attachments;
+            const auto &stage = exchange.stage();
+            require(model && turn.resident && turn.policy.qwen && turn.policy.generationMs &&
+                    turn.mode == Mode::Chat && !turn.permissions && !opts.preview &&
+                    ap1::hash(std::string(prompt)) == exchange.order().binding.questionHash);
+            try {
+                verifyFormatting(stage,turn.apTemplate);
+            } catch (const ap1::Error &e) {
+                exchange.failedCall(e.reason);
+                GenerationResult denied;
+                denied.outcome = TurnOutcome::Refused;
+                denied.stop = StopReason::AdmissionRefused;
+                denied.diagnostic = DiagnosticCode::UnsupportedProfile;
+                return denied;
+            }
+            poll(true);
+            auto settings=opts;
+            ResidentBudget budget{};
+            budget.context=turn.ledger.context;
+            budget.output=turn.policy.tokens;
+            budget.wall_ms=turn.policy.generationMs;
+            settings.resident_budget=&budget;
+            settings.resident_automatic=!opts.max_total_tokens;
+            settings.pressure=&probe;
+            settings.max_total_tokens=turn.ledger.tokenLimit(0);
+            turn.ledger.tokens=settings.max_total_tokens;
+            auto interrupted = [&](StopReason stop) {
+                GenerationResult r;
+                r.intent = settings.intent;
+                r.stop = stop;
+                r.outcome = stop == StopReason::Cancelled ? TurnOutcome::Cancelled : TurnOutcome::Failed;
+                exchange.failedCall(stop == StopReason::Deadline ? "TIMEOUT" : "BUDGET");
+                return r;
+            };
+            exchange.beforeModel();
+            if (settings.client_deadline_ms && SteadyMonoClock{}.now_ms() >= settings.client_deadline_ms)
+                return interrupted(StopReason::Deadline);
+            if (settings.cancel->load()) return interrupted(StopReason::Cancelled);
+            if (probe()) return interrupted(StopReason::ResourcePressure);
+            auto result=infer(stage.text,settings,prompt,stage.text);
+            // Profile 1 requires a nonzero refusal diagnostic. As in boundedStage,
+            // map context denial to BadInput. No retry or removal of sources.
+            if (result.outcome == TurnOutcome::Refused && result.failure == InferenceFailureCode::ContextLimit &&
+                result.stop == StopReason::AdmissionRefused && result.diagnostic == DiagnosticCode::None)
+                result.diagnostic = DiagnosticCode::BadInput;
+            checkOutput(result,false);
+            recordEvaluation(turn,result,budget);
+            return result;
+        }
+#endif
         std::string input(prompt);
 #ifdef NANSHE_EMBEDDED
         // Embedding grants inference only. No extension or network authority.
@@ -358,7 +424,11 @@ class Engine final : public IEngine, public ITypedEngine {
                            const std::string &input) {
 #ifdef PACKET_LLAMA
         if (model) {
-            auto result = model->generate_stage(systemText, composed, opts);
+            std::string_view system = systemText;
+#ifdef NANSHE_DEV_LOCAL_TEXT
+            if (turn.attachments) system = turn.attachments->stage().system;
+#endif
+            auto result = model->generate_stage(system, composed, opts);
             if (opts.resident_automatic && opts.intent == TaskIntent::QuickChat && !result.plan.empty())
                 std::fprintf(stderr, "NSH2 automatic QuickChat resource_cap=%u %s\n",
                              opts.max_total_tokens, result.plan.c_str());

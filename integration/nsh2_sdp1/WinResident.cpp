@@ -13,10 +13,11 @@ struct Operator {
     Child child;
     std::unique_ptr<Link> turn;
     std::atomic<bool> stopping{false};
+    bool attachments = false;
     bool startupFailed = false;
     std::future<void> connecting;
     Operator(const Options &o, bool defer)
-        : path(o.residentPath), file(o.key + ".sdp"), child(o) {
+        : path(o.residentPath), file(o.key + ".sdp"), child(o), attachments(o.attachments) {
         const auto limit = now() + o.policy.loadMs;
         if (defer) {
             connecting = std::async(std::launch::async, [this, limit] {
@@ -55,11 +56,12 @@ template<class F> int checked(F f) noexcept {
 static int start(bool defer, Operator **out, const wchar_t *exe, const wchar_t *path, const char *key,
                       const char *pin, const wchar_t *model, unsigned qwen, unsigned threads,
                       unsigned tokens, unsigned pool, DWORD *pid, unsigned layers = 0,
-                      unsigned pci = 0, unsigned vram = 0, unsigned context = 2048, unsigned wall = 0) noexcept {
+                      unsigned pci = 0, unsigned vram = 0, unsigned context = 2048, unsigned wall = 0, bool attachments = false) noexcept {
     return checked([&] {
         NSH_LOCAL_CHECK(out && !*out && exe && path && *path && key && pin && model && pid && qwen <= 1);
         Options o;
         o.executable = exe;
+        o.attachments = attachments;
         o.residentPath = utf8(path);
         o.key = key;
         o.pin = pin;
@@ -109,6 +111,16 @@ API_FN resident_longform_v1(Operator **out, const wchar_t *exe, const wchar_t *p
     return start(defer != 0, out, exe, path, key, pin, model, qwen, threads, tokens, pool,
                  pid, layers, pci, vram, context, generationMs);
 }
+#ifdef NANSHE_DEV_LOCAL_TEXT
+API_FN resident_ap1_v1(Operator **out, const wchar_t *exe, const wchar_t *path, const char *key,
+                     const char *pin, const wchar_t *model, unsigned qwen, unsigned threads,
+                     unsigned tokens, unsigned pool, unsigned layers, unsigned pci, unsigned vram,
+                     unsigned defer, unsigned context, unsigned generationMs, DWORD *pid) noexcept {
+    if (qwen != 1 || !generationMs || defer > 1 || layers > 128 || (layers != 0) != (pci != 0)) return -1;
+    return start(defer != 0, out, exe, path, key, pin, model, qwen, threads, tokens, pool,
+                 pid, layers, pci, vram, context, generationMs, true);
+}
+#endif
 // Buffer length is either input length or output capacity. Never share
 // ownership of a C++ object or a pending kernel buffer with Python.
 API_FN resident_io(Operator *op, char action, unsigned char *data, unsigned size, unsigned ms) noexcept {
@@ -137,10 +149,15 @@ API_FN resident_io(Operator *op, char action, unsigned char *data, unsigned size
         case 'C': return control.ready(0) ? 1 : 0;
         case 'R': return deliver(control.message(limit, size));
         case 'H': return deliver(Store::snapshot(op->path, op->file));
+#ifdef NANSHE_DEV_LOCAL_TEXT
+        case 'A':
+#endif
         case 'M':
         case 'N': {
             NSH_LOCAL_CHECK(!op->turn);
-            NSH_LOCAL_CHECK(action == 'N' || ((size == 2 || size == 3) && data[0] == 'N'));
+            NSH_LOCAL_CHECK((action == 'A') == op->attachments);
+            NSH_LOCAL_CHECK(action == 'A' ? (size == 3 && std::equal(data, data + 3, "AP1")) :
+                            action == 'N' || ((size == 2 || size == 3) && data[0] == 'N'));
             control.raw(action == 'N' ? Bytes{'N'} : Bytes(data, data + size), limit);
             auto b = control.message(limit, 32);
             op->turn = std::make_unique<Link>(control.copyPeer(), std::string(b.begin(), b.end()),

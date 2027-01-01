@@ -19,7 +19,8 @@ public:
     static void maintain(const std::string& privateDirectory);
     void seal(const Bytes& terminalReport);
 
-    // Read-only reconciliation. Only an exact durable terminal projection may be
+    // Reconciliation preserves original bytes and isolates torn suffixes.
+    // Only an exact durable terminal projection may be
     // returned. Missing or unsettled orders give nullopt; never repeat inference.
     static std::optional<Report> recover(const std::string& privateDirectory,
                                          const Binding&, const D&, std::uint8_t actor);

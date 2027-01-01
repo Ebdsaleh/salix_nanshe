@@ -97,11 +97,11 @@ class Link {
             require(poll(&p, 1, 5) >= 0);
         }
     }
-    Bytes record(Id limit, bool end = false, bool context = false) const {
+    Bytes record(Id limit, bool end = false, bool context = false, bool extension = false) const {
         while (!ready(5))
             check(limit);
         check(limit);
-        Bytes b(context ? 24 + 72 * 1024 + 88 : 24 + textOverhead + maxPrompt);
+        Bytes b(extension ? 24 + 32768 : context ? 24 + 72 * 1024 + 88 : 24 + textOverhead + maxPrompt);
         iovec io{b.data(), b.size()};
         alignas(cmsghdr) char control[CMSG_SPACE(sizeof(ucred))]{};
         msghdr msg{};
@@ -211,15 +211,58 @@ void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, 
     const bool supplied = history.supplied();
     if (supplied)
         history.receive(link.read(d.prompt, false, true), id);
+#ifdef NANSHE_DEV_LOCAL_TEXT
+    if (!turn.apRoot.empty()) {
+        require(warm && turn.mode == Mode::Chat && limits.prompt == maxPrompt &&
+                limits.body == maxBody && !turn.permissions && !turn.attachments);
+        ap1::Channel io;
+        io.fresh = [] {
+            const auto bytes = random16();
+            ap1::U u{};
+            require(bytes.size() == u.size());
+            std::copy(bytes.begin(), bytes.end(), u.begin());
+            return u;
+        };
+        io.policy = {true, true, [&] { check(d.prompt); }};
+        io.receive = [&] {
+            const Id limit = std::min<Id>(now() + 5000, d.prompt);
+#ifdef _WIN32
+            return unpack(link.message(limit, 24 + 32768));
+#else
+            return unpack(link.record(limit, false, false, true));
+#endif
+        };
+        io.send = [&](const Frame &msg) {
+            const Id limit = d.delivery == p1::TurnDeadlines::kNever ? d.prompt : d.delivery;
+            link.write(msg.type, msg.request, msg.sequence, msg.payload, limit);
+        };
+        turn.attachments = std::make_shared<ap1::Exchange>(std::move(io),
+            ap1::Peer{session, conversation, turn.apRoot, ap1::priorPin(turn.apPin)}, true);
+        turn.attachments->receive();
+    }
+#endif
     if (turn.mode == Mode::OpenPage) {
         const Frame url = link.read(d.prompt);
         require(url.request == 1 && url.type == Page && url.sequence == (supplied ? 2u : 1u));
         turn.url = text(url.payload, id, legacyPrompt);
     }
-    const Frame f = link.read(d.prompt);
+    Id promptDeadline = d.prompt;
+#ifdef NANSHE_DEV_LOCAL_TEXT
+    if (turn.attachments) promptDeadline = std::min<Id>(d.prompt, now() + 5000);
+#endif
+    const Frame f = link.read(promptDeadline);
+#ifdef NANSHE_DEV_LOCAL_TEXT
+    if (turn.attachments && f.type == 39) {
+        turn.attachments->stopBeforePrompt(f);
+        throw ap1::Error("CANCEL");
+    }
+#endif
     require(f.type == Prompt && f.request == 2 && !f.sequence);
     const auto admission = admitPrompt(f.payload, id, limits.prompt);
     const auto &user = admission.user;
+#ifdef NANSHE_DEV_LOCAL_TEXT
+    if (turn.attachments) turn.attachments->prompt(user);
+#endif
     check(d.prompt);
     turn.policy.promptComplete(d, connected, now());
     require(!link.ready(0));
@@ -251,6 +294,9 @@ void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, 
     Worker::SubmitOptions opts;
     opts.adaptive = true;
     opts.preview = warm ? &turn.preview : nullptr;
+#ifdef NANSHE_DEV_LOCAL_TEXT
+    if (turn.attachments) opts.preview = nullptr;
+#endif
     opts.token_ceiling = turn.policy.tokens;
     opts.client_deadline_ms = d.turn;
     opts.client_max_body_bytes = limits.body;
@@ -306,12 +352,25 @@ void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, 
             expires = turn.reservation.retireForReceipt(id);
         else
             turn.reservation.retire();
+#ifdef NANSHE_DEV_LOCAL_TEXT
+        bool lateStop = false;
+#endif
         auto drain = [&](const Frame &control) {
             validateCancel(control, nonce, t.id, input);
             ++input;
+#ifdef NANSHE_DEV_LOCAL_TEXT
+            lateStop = true;
+#endif
         };
         while (link.ready(0))
             drain(link.read(d.delivery));
+#ifdef NANSHE_DEV_LOCAL_TEXT
+        if (turn.attachments) {
+            turn.attachments->deliver(t.id, completed, result.typed.outcome == core::TurnOutcome::Cancelled);
+            require(answer.empty() || turn.attachments->evidence());
+            turn.attachments->output(final);
+        }
+#endif
         if (turn.mode != Mode::Chat && !answer.empty()) {
             require(!turn.source.empty());
             link.write(Source, 2, output++, packet(id, turn.source), d.delivery);
@@ -333,6 +392,15 @@ void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, 
         }
         link.read(d.receipt, true);
         require(!(final[36] & 8));
+#ifdef NANSHE_DEV_LOCAL_TEXT
+        if (turn.attachments) {
+            turn.attachments->ack();
+            if (completed && lateStop) {
+                turn.attachments->finish(false);
+                throw ap1::Error("CANCEL");
+            }
+        }
+#endif
         if (completed) {
             history.commit(id, user, answer, final, input, [&]() noexcept {
                 if (warm)
@@ -340,6 +408,9 @@ void serve(const Link &link, std::unique_ptr<Worker> &worker, History &history, 
                 return (turn.fixture || turn.reservation.consumeReceipt(id)) && now() < d.receipt;
             }, std::min(expires, d.receipt));
         }
+#ifdef NANSHE_DEV_LOCAL_TEXT
+        if (turn.attachments) turn.attachments->finish(completed);
+#endif
     } catch (...) {
         if (!worker) {
             turn.reservation.retire();
@@ -405,11 +476,17 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
             }
             if (ready) break;
         }
-        const auto command = control.record(now() + 5000);
+        auto command = control.record(now() + 5000);
         if (command == Bytes{'Q'}) {
             std::fputs("NANSHE resident retirement=controller_shutdown\n", stderr);
             return;
         }
+#ifdef NANSHE_DEV_LOCAL_TEXT
+        if (!turn.apRoot.empty()) {
+            require(command == Bytes{'A','P','1'});
+            command = Bytes{'N'};
+        }
+#endif
         require(turn.reservation.valid() && (command == Bytes{'N'} ||
                 ((command.size() == 2 || (command.size() == 3 && command[2] > 0 &&
                   command[2] <= 31 && (command[1] & 48) == 48)) && command[0] == 'N' && command[1] >= 16 && command[1] < 64 &&
@@ -488,6 +565,12 @@ void session(const Link &control, std::unique_ptr<Worker> &worker, History &hist
 } // namespace
 
 int launch(int argc, char **argv) {
+#ifdef NANSHE_DEV_LOCAL_TEXT
+    if (argc == 2 && std::string(argv[1]) == "--describe-ap1") {
+        std::puts("AP1/1 disabled-by-default local-dev-text-v1 development only, not malware scanned");
+        return 0;
+    }
+#endif
     if (argc == 2 && std::string(argv[1]) == "--describe-capacity") {
         std::printf(R"({"contract":"nanshe.capacity/1","prompt_bytes":%u,"body_bytes":%u,"snapshot_bytes":%u,"max_pairs":4,"mask":48})" "\n",
                     maxPrompt, maxBody, snapshotBytes);
@@ -592,16 +675,26 @@ int launch(int argc, char **argv) {
     // No options supplied by packet content. One explicit launch per user
     // gesture.
 #ifdef _WIN32
-    const bool resident = argc >= 11 && std::string(argv[1]) == "--windows-resident";
+#ifdef NANSHE_DEV_LOCAL_TEXT
+    const bool attachments = argc >= 11 && std::string(argv[1]) == "--windows-resident-ap1";
+#else
+    const bool attachments = false;
+#endif
+    const bool resident = attachments || (argc >= 11 && std::string(argv[1]) == "--windows-resident");
     require(argc >= 10 && argc <= 26 && (resident || std::string(argv[1]) == "--windows"));
     std::vector<int> channels;
     if (resident)
-        channels.resize(16);
+        channels.resize(attachments ? 1 : 16);
     auto parent = win::launcher(argv[9]);
     constexpr int modelIndex = 10;
 #else
     const bool switching = argc >= 10 && std::string(argv[1]) == "--resident-switch";
-    const bool resident = switching || (argc >= 10 && std::string(argv[1]) == "--resident");
+#ifdef NANSHE_DEV_LOCAL_TEXT
+    const bool attachments = argc >= 10 && std::string(argv[1]) == "--resident-ap1";
+#else
+    const bool attachments = false;
+#endif
+    const bool resident = attachments || switching || (argc >= 10 && std::string(argv[1]) == "--resident");
     require(argc >= 8 && argc <= 24 && (resident || std::string(argv[1]) == "--inherited"));
     constexpr int modelIndex = 8;
 #endif
@@ -652,6 +745,16 @@ int launch(int argc, char **argv) {
     require(!turn.policy.generationMs || resident);
     if (resident)
         turn.policy.validateResident(supervised, turn.ledger.report, !turn.fixture && route == "chat" && network == "offline");
+#ifdef NANSHE_DEV_LOCAL_TEXT
+    if (attachments) {
+        require(channels.size() == 1 && supervised && turn.policy.qwen && turn.policy.generationMs &&
+                route == "chat" && network == "offline");
+        turn.apRoot = argv[2];
+        turn.apPin = argv[4];
+        require(!turn.apRoot.empty());
+        ap1::Journal::maintain(turn.apRoot);
+    }
+#endif
     turn.online = network == "online";
     turn.scriptedWeb = network == "scripted";
     require(network == "offline" || (turn.mode != Mode::Chat &&
@@ -667,7 +770,7 @@ int launch(int argc, char **argv) {
 #endif
     turn.extensionDir = std::string(argv[2]) + "/extensions";
 #ifdef PACKET_NET
-    if (resident) registerResearch(turn);
+    if (resident && !attachments) registerResearch(turn);
 #endif
     History history(argv[2], argv[3], argv[4], turn.fixture);
 #ifdef _WIN32

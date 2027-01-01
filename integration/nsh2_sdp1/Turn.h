@@ -1,9 +1,17 @@
 #pragma once
 #include "History.h"
 #include "Reservations.h"
+#ifdef NANSHE_DEV_LOCAL_TEXT
+#include "AttachmentSession.h"
+#endif
 namespace interop {
 enum class Mode : unsigned { Chat, SearchAndOpenFirst, OpenPage };
 struct Turn {
+#ifdef NANSHE_DEV_LOCAL_TEXT
+    std::string apRoot, apPin, apTemplate;
+    ap1::D apModel{};
+    std::shared_ptr<ap1::Exchange> attachments;
+#endif
     std::function<void(const std::string &)> researchStatus;
     std::function<void(const std::string &)> diagnostic;
     void report(const std::string &row) const {

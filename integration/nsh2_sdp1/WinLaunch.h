@@ -17,6 +17,7 @@ struct Options {
     bool supervised = false;
     bool report = false;
     std::string residentPath; // Local operator only. Never delete persistent history.
+    bool attachments = false;
 };
 struct ModelSlot;
 class Child {

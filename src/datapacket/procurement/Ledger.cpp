@@ -310,6 +310,7 @@ struct Pin {
     std::size_t count=0, length=0;
     D head{};
     Bytes report{};
+    std::optional<D> consent{}; // derived only from the authenticated event sequence
     Bytes pack() const {
         Bytes bytes{'J','P','N','1'};
         const auto b=encode(binding);
@@ -372,6 +373,10 @@ Pin verify(const Root& root, const std::string& key) try {
         prior=hash(body);
         check(digestAt(log,i)==prior);
         elapsed=e.elapsedMs;
+        if (e.event=="Consent" && e.digest) {
+            check(!pin.consent);
+            pin.consent=e.digest;
+        }
         last=e.event;
     }
     check(i==pin.length && prior==pin.head);
@@ -404,7 +409,7 @@ void inventory(const Root& root, bool sweep, const Pin* incoming, std::size_t ex
             if (name.substr(39)==".jev" && info.expired) root.erase(name);
         files=root.files();
     }
-    std::size_t used=incoming ? overhead : 0;
+    std::size_t used=0;
     for (const auto& [name,info]:files) {
         const auto key=name.substr(0,39);
         if (name.substr(39)!=".jev") {
@@ -412,14 +417,20 @@ void inventory(const Root& root, bool sweep, const Pin* incoming, std::size_t ex
             continue;
         }
         check(info.size<=maxOrder-overhead && info.size+overhead<=maxProfile-used);
-        used+=info.size+overhead;
-        if (!sweep) continue;
-        if (incoming && key==stem(incoming->binding.order,incoming->actor)) throw Error("REPLAY");
-        const auto prior=verify(root,key);
-        if (incoming && incoming->actor==prior.actor && incoming->binding.message==prior.binding.message)
-            throw Error("REPLAY");
+        std::size_t charge=info.size+overhead;
+        if (sweep) {
+            if (incoming && key==stem(incoming->binding.order,incoming->actor)) throw Error("REPLAY");
+            const auto prior=verify(root,key);
+            if (incoming && incoming->actor==prior.actor && incoming->binding.message==prior.binding.message)
+                throw Error("REPLAY");
+            // Reserve a full order for every unsettled actor, even while
+            // another process is appending. Never admit against its room.
+            if (prior.report.empty()) charge=maxOrder;
+        }
+        check(charge<=maxProfile-used);
+        used+=charge;
     }
-    check(extra<=maxProfile-used);
+    check((incoming ? maxOrder : extra)<=maxProfile-used);
 }
 } // namespace
 
@@ -493,9 +504,19 @@ D Journal::add(const std::string& event,const std::string& reason,std::optional<
     append(frame,body);
     append(frame,next);
     check(frame.size()<=maxEvent && frame.size()<=maxOrder-overhead-s.log.size());
+    if (!closing) check(frame.size()+terminalRoom<=maxOrder-overhead-s.log.size());
     Root root(s.directory);
     s.current(root);
     inventory(root,false,nullptr,frame.size());
+    if (event=="Consent" && digest) {
+        // Compare and append under the same private profile lock. A fresh
+        // order/message pair cannot renew authority from a spent grant.
+        for (const auto& entry : root.files()) {
+            if (entry.first.substr(39)!=".jev") continue;
+            const auto prior=verify(root,entry.first.substr(0,39));
+            if (prior.actor==p.actor && prior.consent==digest) throw Error("REPLAY");
+        }
+    }
     // From the first mutating IO until verified publication, any failure
     // permanently poisons this writer. No append retry on ambiguous IO.
     s.failed=true;

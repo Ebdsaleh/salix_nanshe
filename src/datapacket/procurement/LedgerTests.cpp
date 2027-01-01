@@ -156,6 +156,26 @@ void corrupted() {
     }
 }
 
+void reservations() {
+    Store store;
+    const auto dir=store.name();
+    auto b=binding();
+    Journal first(dir,b,manifest,1);
+    for (std::uint8_t id=2;id<=16;++id) {
+        b.order[0]=id;
+        b.message[0]=id;
+        Journal next(dir,b,manifest,1);
+        next.add("Freeze");
+    }
+    b.order[0]=b.message[0]=17;
+    refuse([&] { Journal excess(dir,b,manifest,1); });
+    // A refused new acquisition must never consume terminal room.
+    first.add("Freeze");
+    first.add("Cancelled","CANCEL");
+    first.seal(encode(cancelled(first.add("Terminal","CANCEL"))));
+    require(Journal::recover(dir,binding(),manifest,1).has_value());
+}
+
 void expiration() {
     Store store;
     auto dir=store.name();
@@ -262,6 +282,7 @@ int main() {
         custody();
         corrupted();
         expiration();
+        reservations();
 #ifndef _WIN32
         permissions();
         interruptions();

@@ -111,7 +111,16 @@ Child::Child(const Options &o) : path(o.residentPath.empty() ? fresh() : o.resid
     const auto settings = o.policy.arguments(o.model.empty());
     auto parent = duplicate(GetCurrentProcess(), rights, true);
     HANDLE inherited = parent.get();
-    auto cmd = argument(o.executable) + (persistent ? L" --windows-resident " : L" --windows ") + argument(wide(path)) + L" " + wide(key) + L" " +
+    const wchar_t *mode = persistent ? L" --windows-resident " : L" --windows ";
+#ifdef NANSHE_DEV_LOCAL_TEXT
+    if (o.attachments) {
+        NSH_LOCAL_CHECK(persistent && !research && o.supervised && o.policy.qwen && o.policy.generationMs);
+        mode = L" --windows-resident-ap1 ";
+    }
+#else
+    NSH_LOCAL_CHECK(!o.attachments);
+#endif
+    auto cmd = argument(o.executable) + mode + argument(wide(path)) + L" " + wide(key) + L" " +
                wide(persistent || o.pin == "new" ? o.pin : "supply:" + o.pin) + L" " + argument(wide(o.route)) + L" " +
                argument(wide(o.network)) +
                (o.model.empty() ? L" fixture "
