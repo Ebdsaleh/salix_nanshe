@@ -7,7 +7,7 @@
 namespace ap1 {
 namespace {
 void discard(Snapshots& files) noexcept {
-    for (auto& file : files) std::fill(file.begin(),file.end(),0);
+    for (auto& file : files) std::fill(file.begin(),file.end(),std::uint8_t{0});
     files.clear();
 }
 D validate(const Order& order, const D& offer, std::uint32_t chunk, const Policy& policy) {
