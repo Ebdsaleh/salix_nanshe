@@ -144,7 +144,7 @@ Bytes Exchange::read(unsigned type) {
 }
 void Exchange::start() {
     manifest = hash(encode(order_));
-    journal = std::make_unique<Journal>(peer.directory, order_.binding, manifest, server ? 1 : 0);
+    journal = std::make_unique<Journal>(peer.directory, order_.binding, manifest, static_cast<std::uint8_t>(server));
     journal->add("Freeze", "OK", {}, {}, manifest, hash(peer.session));
     journal->add("Consent", "OK", {}, {}, hash(Bytes(order_.grant.begin(), order_.grant.end())));
 }
@@ -511,7 +511,7 @@ void Exchange::close(const std::string &why) {
     if (!r.phase && server)
         r.rows.clear();
     r.phase = 5;
-    r.issuer = server ? 1 : 0;
+    r.issuer = static_cast<std::uint8_t>(server);
     reject(r, order_, failed, why == "OK" ? "UNKNOWN" : why);
     data.clear();
     plan = {};
